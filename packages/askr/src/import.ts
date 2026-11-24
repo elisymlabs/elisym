@@ -170,6 +170,42 @@ export const NEGATION_MARKERS: Readonly<Record<string, readonly string[]>> = {
   // cspell:enable
 };
 
+/**
+ * Words that state a product has something (5.5): one must stand before the label in the same
+ * source part ("contains milk", "Allergens: milk, nuts"). A label with no such word before it, an
+ * empty or dashed table cell next to it, waits for the merchant: the rule accepts only what the
+ * source says outright, never what it fails to deny.
+ */
+export const POSITIVE_MARKERS: Readonly<Record<string, readonly string[]>> = {
+  en: [
+    'contains',
+    'contain',
+    'containing',
+    'with',
+    'includes',
+    'including',
+    'allergens',
+    'allergen',
+    'ingredients',
+  ],
+  // cspell:disable
+  ru: [
+    'содержит',
+    'содержат',
+    'с',
+    'со',
+    'состав',
+    'аллергены',
+    'аллерген',
+    'включает',
+    'ингредиенты',
+  ],
+  de: ['enthält', 'enthalten', 'mit', 'allergene', 'allergen', 'zutaten', 'beinhaltet'],
+  fr: ['contient', 'contiennent', 'avec', 'allergènes', 'allergène', 'ingrédients'],
+  es: ['contiene', 'contienen', 'con', 'alérgenos', 'alérgeno', 'ingredientes', 'incluye'],
+  // cspell:enable
+};
+
 /** How far a table cell next to a label is looked for on each side (5.5). */
 const NEGATION_WINDOW_WORDS = 3;
 const WORD_RE = /[\p{L}\p{N}]+/gu;
@@ -220,7 +256,8 @@ const GRID_CELL_RE = /^(?:\p{L}|0)$/u;
  * text layer; its evidence stands word for word in that row, block or line range only; the
  * evidence holds the value's label or an alias as the store's schema published them before the
  * import; the value is a positive enum value (never `none`, never a bool or number); the language
- * has a marker list and spaces between words; and nothing in the whole source part doubts or
+ * has marker lists and spaces between words; a word that states it ("contains", "allergens")
+ * stands before the label in the same source part; and nothing in that part doubts or
  * undoes it: no negation or doubt word anywhere in it, no "no" mark of a table, no one-letter or
  * `0` cell within 3 words of the label. The checks read the source itself, never only the words
  * the extractor chose. Everything else waits for the merchant. An accepted value never completes
@@ -238,8 +275,10 @@ export function autoAcceptStrict(input: StrictEvidence): boolean {
     return false;
   }
   const value = field.values.find((entry) => entry.id === valueId);
-  const markers = NEGATION_MARKERS[input.language.toLowerCase().split('-')[0] ?? ''];
-  if (value === undefined || markers === undefined) {
+  const language = input.language.toLowerCase().split('-')[0] ?? '';
+  const markers = NEGATION_MARKERS[language];
+  const positives = POSITIVE_MARKERS[language];
+  if (value === undefined || markers === undefined || positives === undefined) {
     return false;
   }
   const sourceWords = words(sourceText);
@@ -257,7 +296,10 @@ export function autoAcceptStrict(input: StrictEvidence): boolean {
   if (!labels.some((label) => phraseAt(evidenceWords, label).length > 0)) {
     return false;
   }
-  // Around every place the label stands in the source, not only inside the evidence.
+  // Around every place the label stands in the source, not only inside the evidence: no table
+  // cell next to any of them, and one of them stated outright by a word before it.
+  const positivePhrases = positives.map((marker) => words(marker));
+  let stated = false;
   for (const label of labels) {
     for (const start of phraseAt(sourceWords, label)) {
       const near = [
@@ -267,9 +309,13 @@ export function autoAcceptStrict(input: StrictEvidence): boolean {
       if (near.some((word) => GRID_CELL_RE.test(word))) {
         return false;
       }
+      const before = sourceWords.slice(0, start);
+      if (positivePhrases.some((phrase) => phraseAt(before, phrase).length > 0)) {
+        stated = true;
+      }
     }
   }
-  return true;
+  return stated;
 }
 
 /** Case-folded for matching titles (5.4). */

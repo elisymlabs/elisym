@@ -65,8 +65,12 @@ describe('strict values from an import (5.5)', () => {
         sourceText: 'Latte; 4.50; contains  MILK',
       }),
     ).toBe(true);
+    expect(
+      accept({ valueId: 'nuts', evidence: 'peanuts', sourceText: 'Satay; allergens: peanuts' }),
+    ).toBe(true);
+    // Named but never stated: a list of words is not "contains".
     expect(accept({ valueId: 'nuts', evidence: 'peanuts', sourceText: 'Satay, peanuts' })).toBe(
-      true,
+      false,
     );
   });
 
@@ -105,7 +109,12 @@ describe('strict values from an import (5.5)', () => {
       }),
     ).toBe(false);
     expect(
-      accept({ valueId: 'gluten', evidence: 'глютен', sourceText: 'Хлеб, глютен', language: 'ru' }),
+      accept({
+        valueId: 'gluten',
+        evidence: 'глютен',
+        sourceText: 'Хлеб, содержит глютен',
+        language: 'ru',
+      }),
     ).toBe(true);
     // cspell:enable
   });
@@ -129,10 +138,14 @@ describe('strict values from an import (5.5)', () => {
     ]) {
       expect(accept({ valueId: 'nuts', evidence: 'Nuts', sourceText }), sourceText).toBe(false);
     }
-    // Evidence that is not in the source word for word.
-    expect(accept({ valueId: 'nuts', evidence: 'nuts inside', sourceText: 'nuts, inside' })).toBe(
-      true,
-    );
+    // An empty or dashed cell next to the label states nothing.
+    for (const sourceText of ['Pad thai | Nuts: -', 'Pad thai | nuts \u2014', 'Pad thai, nuts:']) {
+      expect(accept({ valueId: 'nuts', evidence: 'nuts', sourceText }), sourceText).toBe(false);
+    }
+    // Evidence word for word in the source, punctuation aside.
+    expect(
+      accept({ valueId: 'nuts', evidence: 'with nuts inside', sourceText: 'with nuts, inside' }),
+    ).toBe(true);
     expect(accept({ valueId: 'nuts', evidence: 'peanut', sourceText: 'peanuts' })).toBe(false);
   });
 
