@@ -15,6 +15,8 @@ function item(overrides: Partial<CatalogItem> = {}): CatalogItem {
     topics: [],
     links: [],
     attrs: [],
+    rawAttrs: [],
+    droppedAttrNames: [],
     options: [
       { name: 'Size', values: ['S', 'M'] },
       { name: 'Color', values: ['Red', 'Blue'] },

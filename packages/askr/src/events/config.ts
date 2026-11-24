@@ -11,10 +11,27 @@ import {
   LONE_SURROGATE_RE,
   PRODUCT_SOURCES,
   type ProductSourceKind,
+  STOREFRONT_HANDOFFS,
+  STOREFRONT_ORIGIN,
+  type StorefrontHandoff,
 } from '../constants';
 
 const CURRENCY_RE = /^[A-Z]{3}$/;
 const LANGUAGE_RE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/** The hosted storefront's public settings (2.4). The slug lives on the server, never here. */
+export interface StorefrontConfig {
+  handoff: StorefrontHandoff;
+  /** Extra display languages; the plan's cap is applied by the server. */
+  languages: string[];
+  /** Shown under strict fields; a default text when absent. */
+  strictNote?: string;
+  /** Whether a `list` shows its total. */
+  listTotal: boolean;
+  /** Media id (sha256 hex) of the logo. */
+  logo?: string;
+}
 
 export interface ProductSource {
   kind: ProductSourceKind;
@@ -50,6 +67,8 @@ export interface StoreConfig {
   /** The key whose 30495 policies are read. */
   policyKey: string;
   contact?: string;
+  /** Present when the hosted storefront is enabled. */
+  storefront?: StorefrontConfig;
   /** Encrypted to the assistant key: voice, instructions, notes. */
   privateContent: string;
   createdAt: number;
@@ -73,6 +92,9 @@ const httpsOrigin = z.string().refine((value) => {
 }, 'an https origin without a path');
 
 const hexKey = z.string().regex(HEX_PUBKEY_RE);
+
+const notStorefrontOrigin = (origin: string) => origin !== STOREFRONT_ORIGIN;
+const STOREFRONT_ORIGIN_MESSAGE = 'the storefront origin is not a store site';
 
 /**
  * A connected shop URL in its one canonical form: https, no credentials, query
@@ -101,10 +123,28 @@ export function normalizeShopUrl(value: string): string | undefined {
   return `${url.origin}${url.pathname.replace(/\/+$/u, '')}`;
 }
 
-export const StoreConfigInputSchema = z.object({
+export const StoreConfigInputSchema = /* @__PURE__ */ z.object({
   assistant: hexKey,
-  origins: z.array(httpsOrigin).min(1).max(LIMITS.MAX_ORIGINS),
-  linkOrigins: z.array(httpsOrigin).max(LIMITS.MAX_ORIGINS).default([]),
+  /** At least one, unless the storefront is enabled (a store with no site of its own). */
+  origins: z
+    .array(httpsOrigin.refine(notStorefrontOrigin, STOREFRONT_ORIGIN_MESSAGE))
+    .max(LIMITS.MAX_ORIGINS),
+  linkOrigins: z
+    .array(httpsOrigin.refine(notStorefrontOrigin, STOREFRONT_ORIGIN_MESSAGE))
+    .max(LIMITS.MAX_ORIGINS)
+    .default([]),
+  storefront: z
+    .object({
+      handoff: z.enum(STOREFRONT_HANDOFFS).default('link'),
+      languages: z
+        .array(z.string().regex(LANGUAGE_RE).max(LIMITS.LOCALE_CHARS))
+        .max(LIMITS.MAX_SF_LANGS)
+        .default([]),
+      strictNote: z.string().min(1).max(LIMITS.SF_STRICT_NOTE_CHARS).optional(),
+      listTotal: z.boolean().default(true),
+      logo: z.string().regex(SHA256_HEX_RE).optional(),
+    })
+    .optional(),
   name: z.string().min(1).max(LIMITS.TITLE_CHARS),
   displayName: z.string().min(1).max(LIMITS.TITLE_CHARS).optional(),
   greeting: z.string().min(1).max(LIMITS.GREETING_CHARS).optional(),
@@ -195,6 +235,9 @@ function configTemplate(input: StoreConfigInput): {
   if (shopUrl !== undefined && !config.origins.includes(new URL(shopUrl).origin)) {
     throw new Error("The shop URL's origin must be one of the config's origins");
   }
+  if (config.origins.length === 0 && config.storefront === undefined) {
+    throw new Error('A store needs a site origin or the storefront');
+  }
   const privateJson = JSON.stringify(config.private);
   if (new TextEncoder().encode(privateJson).length > LIMITS.CONFIG_PRIVATE_BYTES) {
     throw new Error('The private part of the config is too large');
@@ -226,6 +269,19 @@ function configTemplate(input: StoreConfigInput): {
   }
   if (config.contact !== undefined) {
     tags.push(['contact', config.contact]);
+  }
+  if (config.storefront !== undefined) {
+    tags.push(['storefront', '1'], ['sf-handoff', config.storefront.handoff]);
+    for (const language of new Set(config.storefront.languages)) {
+      tags.push(['sf-lang', language]);
+    }
+    if (config.storefront.strictNote !== undefined) {
+      tags.push(['sf-strict-note', config.storefront.strictNote]);
+    }
+    tags.push(['sf-list-total', config.storefront.listTotal ? '1' : '0']);
+    if (config.storefront.logo !== undefined) {
+      tags.push(['sf-logo', config.storefront.logo]);
+    }
   }
   return {
     template: { kind: KIND_CONFIG, created_at: config.createdAt ?? nowSecs(), tags, content: '' },
@@ -270,9 +326,41 @@ export function isLauncherText(value: string): boolean {
   );
 }
 
+/** The storefront origin is never a store site: dropped, not fatal (2.4). */
 function originsFrom(values: string[]): string[] | undefined {
-  const parsed = z.array(httpsOrigin).max(LIMITS.MAX_ORIGINS).safeParse(values);
+  const parsed = z
+    .array(httpsOrigin)
+    .max(LIMITS.MAX_ORIGINS)
+    .safeParse(values.filter(notStorefrontOrigin));
   return parsed.success ? parsed.data : undefined;
+}
+
+/** The storefront block, or `undefined` when it is not enabled. Bad optional tags are ignored. */
+function storefrontFrom(tags: NostrEvent['tags']): StorefrontConfig | undefined {
+  if (single(tags, 'storefront') !== '1') {
+    return undefined;
+  }
+  const handoff = single(tags, 'sf-handoff');
+  const storefront: StorefrontConfig = {
+    handoff: STOREFRONT_HANDOFFS.find((value) => value === handoff) ?? 'link',
+    languages: [
+      ...new Set(
+        tagValues(tags, 'sf-lang').filter(
+          (language) => LANGUAGE_RE.test(language) && language.length <= LIMITS.LOCALE_CHARS,
+        ),
+      ),
+    ].slice(0, LIMITS.MAX_SF_LANGS),
+    listTotal: single(tags, 'sf-list-total') !== '0',
+  };
+  const strictNote = single(tags, 'sf-strict-note');
+  if (strictNote && strictNote.length <= LIMITS.SF_STRICT_NOTE_CHARS) {
+    storefront.strictNote = strictNote;
+  }
+  const logo = single(tags, 'sf-logo');
+  if (logo !== undefined && SHA256_HEX_RE.test(logo)) {
+    storefront.logo = logo;
+  }
+  return storefront;
 }
 
 /**
@@ -302,6 +390,7 @@ export function parseConfig(
   const sourceShopUrl = sourceTag?.[3];
   const origins = originsFrom(tagValues(tags, 'origin'));
   const linkOrigins = originsFrom(tagValues(tags, 'link-origin'));
+  const storefront = storefrontFrom(tags);
   if (
     assistant === undefined ||
     !HEX_PUBKEY_RE.test(assistant) ||
@@ -318,7 +407,7 @@ export function parseConfig(
     !HEX_PUBKEY_RE.test(policyKey) ||
     !isProductSourceKind(sourceKind) ||
     !origins ||
-    origins.length === 0 ||
+    (origins.length === 0 && storefront === undefined) ||
     !linkOrigins ||
     event.content.length > LIMITS.CONFIG_CONTENT_MAX_CHARS
   ) {
@@ -374,6 +463,9 @@ export function parseConfig(
   const contact = single(tags, 'contact');
   if (contact?.startsWith('https://') && contact.length <= LIMITS.TAG_VALUE_CHARS) {
     config.contact = contact;
+  }
+  if (storefront !== undefined) {
+    config.storefront = storefront;
   }
   return config;
 }

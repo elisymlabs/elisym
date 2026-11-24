@@ -10,6 +10,7 @@ import {
   CONFIG_D_TAG,
   CatalogItemFieldsSchema,
   KIND_CONFIG,
+  LIMITS,
   type SyncDiff,
   type SyncRelayClient,
   connectSyncClient,
@@ -45,7 +46,16 @@ const NO_KEY =
  * which the sync always sets itself. The whole input schema still checks each
  * product inside `syncCatalog`.
  */
-const ProductSchema = CatalogItemFieldsSchema.omit({ createdAt: true });
+// Preserved attrs are for writers republishing a listing they read; the agent writes whole products.
+// Without field names every attr is a free one, so the agent sees the free cap.
+const ProductSchema = CatalogItemFieldsSchema.omit({
+  createdAt: true,
+  preservedAttrs: true,
+  preservedSource: true,
+  fieldNames: true,
+}).extend({
+  attrs: CatalogItemFieldsSchema.shape.attrs.unwrap().max(LIMITS.MAX_ATTRS).default([]),
+});
 
 const ProductsSchema = z
   .array(ProductSchema)

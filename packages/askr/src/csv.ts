@@ -341,6 +341,7 @@ function variantsOf(group: ProductRows): ReadVariants {
 function itemOf(
   group: ProductRows,
   defaultCurrency: string,
+  schema: CsvSchemaOptions,
 ): { item: Record<string, unknown>; variantLines: number[] } {
   const cells = group.first.product;
   const cell = (column: CsvColumn) => cells.get(column)?.trim() ?? '';
@@ -367,9 +368,22 @@ function itemOf(
   if (cell('topics') !== '') {
     item.topics = listOf(cell('topics'));
   }
-  const attrs = group.first.attrs.filter((attr) => attr.value !== '');
+  const multiValue = new Set(schema.multiValueFields ?? []);
+  const attrs = group.first.attrs.flatMap((attr) => {
+    if (!multiValue.has(attr.name)) {
+      return attr.value === '' ? [] : [attr];
+    }
+    return attr.value
+      .split(MULTI_VALUE_SEPARATOR)
+      .map((value) => value.trim())
+      .filter((value) => value !== '')
+      .map((value) => ({ name: attr.name, value }));
+  });
   if (attrs.length > 0) {
     item.attrs = attrs;
+  }
+  if (schema.fieldNames !== undefined && schema.fieldNames.length > 0) {
+    item.fieldNames = [...schema.fieldNames];
   }
   if (group.variantRows.length === 0) {
     return { item, variantLines: [] };
@@ -411,7 +425,24 @@ function mergedByLine(errors: readonly CsvRowError[]): CsvRowError[] {
  * uses. A product with any problem in any of its rows is left out and
  * reported with the lines.
  */
-export function productsFromCsv(text: string, defaultCurrency: string): CsvImport {
+/**
+ * The store's field schema as the CSV reader needs it: `fieldNames` do not count as free
+ * attrs, and a `multiValueFields` cell holds several value ids separated by `|`
+ * (`gluten|milk`; `none` alone = explicit none; `all-listed` among them = complete list).
+ */
+export interface CsvSchemaOptions {
+  fieldNames?: readonly string[];
+  multiValueFields?: readonly string[];
+}
+
+/** Separates the value ids of a multi-enum field in one CSV cell. */
+export const MULTI_VALUE_SEPARATOR = '|';
+
+export function productsFromCsv(
+  text: string,
+  defaultCurrency: string,
+  schema: CsvSchemaOptions = {},
+): CsvImport {
   const result: CsvImport = { items: [], errors: [], fileErrors: [], ignoredColumns: [] };
   const parsedFile = parseCsv(text);
   if (parsedFile.unclosedQuoteLine !== undefined) {
@@ -496,7 +527,7 @@ export function productsFromCsv(text: string, defaultCurrency: string): CsvImpor
     }
   }
   for (const group of order) {
-    const { item, variantLines } = itemOf(group, defaultCurrency);
+    const { item, variantLines } = itemOf(group, defaultCurrency, schema);
     if (group.rowErrors.length > 0) {
       // The product's own rows are wrong: what the schema would add follows from those.
       errors.push(...group.rowErrors);

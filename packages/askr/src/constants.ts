@@ -6,6 +6,8 @@
 export const KIND_POLICY = 30495;
 export const KIND_CONFIG = 30496;
 export const KIND_CATALOG_AUTH = 30497;
+/** The store's field schema (typed product fields, `strict` flags): addressable, signed by K. */
+export const KIND_FIELD_SCHEMA = 30498;
 /** The chat rumor inside a gift wrap: not kind 14, so DM clients never show it as a human DM. */
 export const KIND_CHAT_MESSAGE = 4495;
 /** A gateway session ticket: signed, never published. */
@@ -19,6 +21,15 @@ export const ASKR_API_BASE = 'https://app.askr.elisym.network';
 
 /** `d` of the store's Askr config event (30496). */
 export const CONFIG_D_TAG = 'askr';
+
+/** `d` of the store's field schema event (30498). */
+export const FIELD_SCHEMA_D_TAG = 'schema';
+
+/**
+ * The hosted storefront's origin. Shared by every store's storefront, so it is never a
+ * store's own site: a config that lists it in `origin` or `link-origin` has it dropped.
+ */
+export const STOREFRONT_ORIGIN = 'https://askr.elisym.network';
 
 /** A session ends this long after its first message; every wrap of it expires then (4.4). */
 export const SESSION_TTL_SECS = 24 * 60 * 60;
@@ -67,6 +78,11 @@ export const LIMITS = {
   MAX_TOPICS: 20,
   TOPIC_CHARS: 64,
   MAX_ATTRS: 30,
+  /**
+   * Attr tags a reader keeps in `rawAttrs`: the 30 free ones plus room for strict schema
+   * fields, whose values must never be cut first-come.
+   */
+  MAX_ATTR_TAGS: 90,
   ATTR_NAME_CHARS: 32,
   ATTR_VALUE_CHARS: 128,
   MAX_OPTIONS: 5,
@@ -92,6 +108,18 @@ export const LIMITS = {
   LAUNCHER_TEXT_CHARS: 24,
   PLAN_STEP_LABEL_CHARS: 120,
   MAX_COMPONENTS: 4,
+  /** Field schema (30498). */
+  MAX_SCHEMA_FIELDS: 30,
+  SCHEMA_BYTES: 32 * 1024,
+  FIELD_LABEL_CHARS: 64,
+  MAX_FIELD_VALUES: 40,
+  FIELD_VALUE_ID_CHARS: 32,
+  MAX_FIELD_ALIASES: 5,
+  FIELD_UNIT_CHARS: 16,
+  MAX_RETIRED_VALUES: 200,
+  /** Storefront config tags. */
+  MAX_SF_LANGS: 8,
+  SF_STRICT_NOTE_CHARS: 200,
 } as const;
 
 /**
@@ -106,6 +134,26 @@ export type Visibility = (typeof VISIBILITIES)[number];
 
 /** Reserved `attr` names: never search filters or top attrs (2.1). */
 export const RESERVED_ATTRS: readonly string[] = ['sku', 'source-id'];
+
+/** Field types a schema can declare (4.1); a reader takes any other type as `text`. */
+export const FIELD_TYPES = ['text', 'enum', 'multi-enum', 'number', 'bool', 'date'] as const;
+export type FieldType = (typeof FIELD_TYPES)[number];
+
+/** Reserved value id of an enum field: the product explicitly has none of the values. */
+export const FIELD_VALUE_NONE = 'none';
+/**
+ * Reserved value id of a multi-enum field: the listed values are the complete list.
+ * Written only by a merchant action, never by an import or a connector.
+ */
+export const FIELD_VALUE_ALL_LISTED = 'all-listed';
+export const RESERVED_FIELD_VALUE_IDS: readonly string[] = [
+  FIELD_VALUE_NONE,
+  FIELD_VALUE_ALL_LISTED,
+];
+
+/** What a card or the storefront does with a product (6). */
+export const STOREFRONT_HANDOFFS = ['link', 'cart', 'list'] as const;
+export type StorefrontHandoff = (typeof STOREFRONT_HANDOFFS)[number];
 
 /** The wildcard a variant carries for an option it accepts any value of (a Woo "Any" variation). */
 export const ANY_OPTION_VALUE = '*';

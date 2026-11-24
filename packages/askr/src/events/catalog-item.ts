@@ -51,8 +51,19 @@ export interface CatalogItem {
   topics: string[];
   /** Every https `r` tag in order; the product page is the first on an allowed origin (K12). */
   links: string[];
-  /** Non-reserved attributes, filterable. */
+  /** Non-reserved attributes, filterable: the first 30 readable ones, as every reader had them. */
   attrs: CatalogAttr[];
+  /**
+   * Every readable non-reserved attr tag up to `LIMITS.MAX_ATTR_TAGS`, in order. Read by
+   * `applySchema` (strict fields must not be cut first-come) and copied by every writer that
+   * reads a listing and publishes it again (`preservedAttrs`), so no tag past the 30th is lost.
+   */
+  rawAttrs: CatalogAttr[];
+  /**
+   * Names with at least one tag left out of `rawAttrs` (empty, over length, or past
+   * `LIMITS.MAX_ATTR_TAGS`). A strict field named here reads as unknown: part of its data is gone.
+   */
+  droppedAttrNames: string[];
   sku?: string;
   sourceId?: string;
   options: CatalogOption[];
@@ -167,23 +178,33 @@ export function parseCatalogItem(
     return undefined;
   }
   const attrs: CatalogAttr[] = [];
+  const rawAttrs: CatalogAttr[] = [];
+  const dropped = new Set<string>();
   let sku: string | undefined;
   let sourceId: string | undefined;
   for (const tag of tagsNamed(event.tags, 'attr')) {
     const name = tag[1];
     const value = tag[2];
-    if (!name || value === undefined || name.length > LIMITS.ATTR_NAME_CHARS) {
+    if (!name || name.length > LIMITS.ATTR_NAME_CHARS) {
       continue;
     }
-    if (value.length === 0 || value.length > LIMITS.ATTR_VALUE_CHARS) {
+    if (value === undefined || value.length === 0 || value.length > LIMITS.ATTR_VALUE_CHARS) {
+      dropped.add(name);
       continue;
     }
     if (name === 'sku') {
       sku ??= value;
     } else if (name === 'source-id') {
       sourceId ??= value;
-    } else if (attrs.length < LIMITS.MAX_ATTRS) {
-      attrs.push({ name, value });
+    } else {
+      if (attrs.length < LIMITS.MAX_ATTRS) {
+        attrs.push({ name, value });
+      }
+      if (rawAttrs.length < LIMITS.MAX_ATTR_TAGS) {
+        rawAttrs.push({ name, value });
+      } else {
+        dropped.add(name);
+      }
     }
   }
   const options = readOptions(event.tags);
@@ -199,6 +220,8 @@ export function parseCatalogItem(
     topics: product.topics.slice(0, LIMITS.MAX_TOPICS),
     links: tagValues(event.tags, 'r').filter((link) => link.startsWith('https://')),
     attrs,
+    rawAttrs,
+    droppedAttrNames: [...dropped].filter((name) => !RESERVED_ATTRS.includes(name)),
     options,
     variants: readVariants(event.tags, options),
     visibility: product.visibility,
@@ -233,7 +256,7 @@ export function productPageUrl(
   return undefined;
 }
 
-const attrSchema = z.object({
+const attrSchema = /* @__PURE__ */ z.object({
   name: z
     .string()
     .min(1)
@@ -242,7 +265,7 @@ const attrSchema = z.object({
   value: z.string().min(1).max(LIMITS.ATTR_VALUE_CHARS),
 });
 
-const optionSchema = z.object({
+const optionSchema = /* @__PURE__ */ z.object({
   name: z.string().min(1).max(LIMITS.ATTR_NAME_CHARS),
   values: z
     .array(z.string().min(1).max(LIMITS.ATTR_VALUE_CHARS))
@@ -250,7 +273,7 @@ const optionSchema = z.object({
     .max(LIMITS.MAX_OPTION_VALUES),
 });
 
-const variantSchema = z.object({
+const variantSchema = /* @__PURE__ */ z.object({
   id: z.string().min(1).max(LIMITS.ATTR_VALUE_CHARS),
   price: z.string().regex(PRICE_AMOUNT_RE),
   available: z.boolean(),
@@ -262,7 +285,7 @@ const variantSchema = z.object({
  * another schema (zod refuses `.omit` on a refined object); a product is
  * always checked with `CatalogItemInputSchema`.
  */
-export const CatalogItemFieldsSchema = z.object({
+export const CatalogItemFieldsSchema = /* @__PURE__ */ z.object({
   d: z.string().regex(D_TAG_RE),
   title: z.string().min(1).max(LIMITS.TAG_VALUE_CHARS),
   summary: z.string().max(LIMITS.TAG_VALUE_CHARS).optional(),
@@ -280,7 +303,28 @@ export const CatalogItemFieldsSchema = z.object({
   url: z.string().startsWith('https://').url().max(LIMITS.TAG_VALUE_CHARS).optional(),
   sku: z.string().min(1).max(LIMITS.ATTR_VALUE_CHARS).optional(),
   sourceId: z.string().min(1).max(LIMITS.ATTR_VALUE_CHARS).optional(),
-  attrs: z.array(attrSchema).max(LIMITS.MAX_ATTRS).default([]),
+  /**
+   * New or edited attrs. Names not in `fieldNames` are free attrs, at most `LIMITS.MAX_ATTRS`;
+   * schema field values (one tag per multi-enum value) may take the room up to
+   * `LIMITS.MAX_ATTR_TAGS`.
+   */
+  attrs: z.array(attrSchema).max(LIMITS.MAX_ATTR_TAGS).default([]),
+  /** The store schema's field names, so their tags do not count as free attrs. */
+  fieldNames: z
+    .array(z.string().min(1).max(LIMITS.ATTR_NAME_CHARS))
+    .max(LIMITS.MAX_SCHEMA_FIELDS)
+    .optional(),
+  /**
+   * Attr tags copied verbatim from the listing being republished (its `rawAttrs`), for the
+   * names the writer did not touch. Each must be in `preservedSource`, so a writer cannot pass
+   * new free attrs over the cap through here.
+   */
+  preservedAttrs: z.array(attrSchema).max(LIMITS.MAX_ATTR_TAGS).optional(),
+  /** The `rawAttrs` of the listing `preservedAttrs` were copied from. */
+  preservedSource: z
+    .array(z.object({ name: z.string(), value: z.string() }))
+    .max(LIMITS.MAX_ATTR_TAGS)
+    .optional(),
   options: z.array(optionSchema).max(LIMITS.MAX_OPTIONS).default([]),
   variants: z.array(variantSchema).max(LIMITS.MAX_VARIANTS).default([]),
   visibility: z.enum(VISIBILITIES).default('on-sale'),
@@ -294,79 +338,130 @@ export const CatalogItemFieldsSchema = z.object({
   createdAt: z.number().int().positive().optional(),
 });
 
-export const CatalogItemInputSchema = CatalogItemFieldsSchema.superRefine((input, context) => {
-  const optionNames = input.options.map((option) => option.name);
-  if (new Set(optionNames).size !== optionNames.length) {
-    context.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['options'],
-      message: 'option names must be unique',
-    });
-  }
-  const variantIds = input.variants.map((variant) => variant.id);
-  if (new Set(variantIds).size !== variantIds.length) {
-    context.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['variants'],
-      message: 'variant ids must be unique',
-    });
-  }
-  // 2.1: with variants, the listing price is the lowest available variant's,
-  // or the lowest overall when none is available (then not on-sale: sold-out,
-  // pre-order or hidden).
-  if (input.variants.length > 0) {
-    const available = input.variants.filter((variant) => variant.available);
-    const pool = available.length > 0 ? available : input.variants;
-    // Compared only when every price is a number: a malformed one is already
-    // reported, and Decimal would throw out of safeParse (zod runs these rules
-    // after a field fails its pattern).
-    const pricesAreNumbers =
-      PRICE_AMOUNT_RE.test(input.price.amount) &&
-      pool.every((variant) => PRICE_AMOUNT_RE.test(variant.price));
-    if (pricesAreNumbers) {
-      const lowest = pool
-        .map((variant) => new Decimal(variant.price))
-        .reduce((min, price) => (price.lessThan(min) ? price : min));
-      if (!new Decimal(input.price.amount).equals(lowest)) {
+export const CatalogItemInputSchema = /* @__PURE__ */ CatalogItemFieldsSchema.superRefine(
+  (input, context) => {
+    const fieldNames = new Set(input.fieldNames ?? []);
+    const freeAttrs = input.attrs.filter((attr) => !fieldNames.has(attr.name));
+    if (freeAttrs.length > LIMITS.MAX_ATTRS) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['attrs'],
+        message: `at most ${LIMITS.MAX_ATTRS} attributes outside the field schema`,
+      });
+    }
+    const preservedAttrs = input.preservedAttrs ?? [];
+    if (input.attrs.length + preservedAttrs.length > LIMITS.MAX_ATTR_TAGS) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['preservedAttrs'],
+        message: `at most ${LIMITS.MAX_ATTR_TAGS} attribute tags in all`,
+      });
+    }
+    if (preservedAttrs.length > 0) {
+      if (input.preservedSource === undefined) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['price', 'amount'],
-          message: 'the price must be the lowest available variant price',
+          path: ['preservedSource'],
+          message: 'preserved attributes need the listing they were copied from',
+        });
+      } else {
+        const available = new Map<string, number>();
+        for (const attr of input.preservedSource) {
+          const key = attrKey(attr);
+          available.set(key, (available.get(key) ?? 0) + 1);
+        }
+        preservedAttrs.forEach((attr, index) => {
+          const key = attrKey(attr);
+          const left = available.get(key) ?? 0;
+          if (left === 0) {
+            context.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['preservedAttrs', index],
+              message: 'a preserved attribute must be one the source listing has',
+            });
+            return;
+          }
+          available.set(key, left - 1);
         });
       }
     }
-    // Only on-sale is wrong with nothing available: hidden and pre-order stay allowed.
-    if (available.length === 0 && input.visibility === 'on-sale') {
+    const optionNames = input.options.map((option) => option.name);
+    if (new Set(optionNames).size !== optionNames.length) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ['visibility'],
-        message: 'a listing with no available variant is sold-out',
+        path: ['options'],
+        message: 'option names must be unique',
       });
     }
-  }
-  input.variants.forEach((variant, variantIndex) => {
-    if (variant.values.length !== input.options.length) {
+    const variantIds = input.variants.map((variant) => variant.id);
+    if (new Set(variantIds).size !== variantIds.length) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ['variants', variantIndex, 'values'],
-        message: 'a variant needs exactly one value per option',
+        path: ['variants'],
+        message: 'variant ids must be unique',
       });
-      return;
     }
-    variant.values.forEach((value, optionIndex) => {
-      const option = input.options[optionIndex];
-      if (value !== ANY_OPTION_VALUE && !option?.values.includes(value)) {
+    // 2.1: with variants, the listing price is the lowest available variant's,
+    // or the lowest overall when none is available (then not on-sale: sold-out,
+    // pre-order or hidden).
+    if (input.variants.length > 0) {
+      const available = input.variants.filter((variant) => variant.available);
+      const pool = available.length > 0 ? available : input.variants;
+      // Compared only when every price is a number: a malformed one is already
+      // reported, and Decimal would throw out of safeParse (zod runs these rules
+      // after a field fails its pattern).
+      const pricesAreNumbers =
+        PRICE_AMOUNT_RE.test(input.price.amount) &&
+        pool.every((variant) => PRICE_AMOUNT_RE.test(variant.price));
+      if (pricesAreNumbers) {
+        const lowest = pool
+          .map((variant) => new Decimal(variant.price))
+          .reduce((min, price) => (price.lessThan(min) ? price : min));
+        if (!new Decimal(input.price.amount).equals(lowest)) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['price', 'amount'],
+            message: 'the price must be the lowest available variant price',
+          });
+        }
+      }
+      // Only on-sale is wrong with nothing available: hidden and pre-order stay allowed.
+      if (available.length === 0 && input.visibility === 'on-sale') {
         context.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['variants', variantIndex, 'values', optionIndex],
-          message: 'a variant value must be one of its option values, or *',
+          path: ['visibility'],
+          message: 'a listing with no available variant is sold-out',
         });
       }
+    }
+    input.variants.forEach((variant, variantIndex) => {
+      if (variant.values.length !== input.options.length) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['variants', variantIndex, 'values'],
+          message: 'a variant needs exactly one value per option',
+        });
+        return;
+      }
+      variant.values.forEach((value, optionIndex) => {
+        const option = input.options[optionIndex];
+        if (value !== ANY_OPTION_VALUE && !option?.values.includes(value)) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['variants', variantIndex, 'values', optionIndex],
+            message: 'a variant value must be one of its option values, or *',
+          });
+        }
+      });
     });
-  });
-});
+  },
+);
 
 export type CatalogItemInput = z.input<typeof CatalogItemInputSchema>;
+
+function attrKey(attr: CatalogAttr): string {
+  return JSON.stringify([attr.name, attr.value]);
+}
 
 /**
  * Build an Askr 30402 listing: no payment tags, ever. The caller signs it
@@ -409,7 +504,7 @@ export function buildCatalogItemEvent(input: CatalogItemInput): EventTemplate {
   if (item.sourceId !== undefined) {
     tags.push(['attr', 'source-id', item.sourceId]);
   }
-  for (const attr of item.attrs) {
+  for (const attr of [...item.attrs, ...(item.preservedAttrs ?? [])]) {
     tags.push(['attr', attr.name, attr.value]);
   }
   for (const option of item.options) {
