@@ -71,7 +71,16 @@ export class MediaDirectory {
     private readonly base: string = DEFAULT_MEDIA_BASE,
   ) {}
 
-  /** The store's id in media URLs, given on first use (M12). */
+  /** The store's id in media URLs when it has one: a plain read, for public paths (no write). */
+  async existingPublicId(owner: string): Promise<string | undefined> {
+    const [row] = await this.db.query<{ public_id: string | null }>(
+      'select public_id from stores where owner = $1',
+      [owner],
+    );
+    return row?.public_id ?? undefined;
+  }
+
+  /** The store's id in media URLs, given on first use (M12); the admin's upload path only. */
   async publicId(owner: string): Promise<string | undefined> {
     const [row] = await this.db.query<{ public_id: string }>(
       `update stores set public_id = coalesce(public_id, $2) where owner = $1
@@ -86,7 +95,7 @@ export class MediaDirectory {
   }
 
   async list(owner: string): Promise<MediaEntry[]> {
-    const publicId = await this.publicId(owner);
+    const publicId = await this.existingPublicId(owner);
     const rows = await this.db.query<{
       sha256: string;
       bytes: number;
@@ -152,6 +161,7 @@ export class MediaDirectory {
 
   /** Remove an image (its blob goes with it); false when the store has no such image. */
   async remove(owner: string, sha256: string): Promise<boolean> {
+    const publicId = await this.existingPublicId(owner);
     const rows = await this.db.query<{ blob_id: string }>(
       'delete from media where owner = $1 and sha256 = $2 returning blob_id',
       [owner, sha256],
@@ -159,17 +169,25 @@ export class MediaDirectory {
     for (const row of rows) {
       await this.blobs.remove(row.blob_id);
     }
+    if (rows.length > 0 && publicId !== undefined) {
+      this.onRemoved?.(publicId, sha256);
+    }
     return rows.length > 0;
   }
+
+  /** Told when an image is removed here, so a cache in this process drops it at once. */
+  onRemoved: ((publicId: string, sha256: string) => void) | undefined;
 
   /** The encoded bytes at a public path; undefined for anything else. */
   async read(publicId: string, sha256: string): Promise<Uint8Array | undefined> {
     if (!PUBLIC_ID_RE.test(publicId) || !SHA256_RE.test(sha256)) {
       return undefined;
     }
+    // Only an active store's images, and none of a store the operator took down (2.6).
     const [row] = await this.db.query<{ blob_id: string }>(
       `select m.blob_id from media m join stores s on s.owner = m.owner
-       where s.public_id = $1 and m.sha256 = $2`,
+       where s.public_id = $1 and m.sha256 = $2
+         and s.status = 'active' and s.storefront_takedown_at is null`,
       [publicId, sha256],
     );
     return row === undefined ? undefined : this.blobs.read(row.blob_id);

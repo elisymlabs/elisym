@@ -40,6 +40,7 @@ import { createServerPool } from './relay/pool';
 import { poolSyncClient } from './relay/sync-client';
 import { BlobStore } from './state/blobs';
 import { reserveWarning } from './state/budget';
+import { JobBudget } from './state/job-budget';
 import { PgState } from './state/pg-state';
 import { StorefrontDirectory } from './state/storefront';
 import { StoreDirectory } from './state/stores';
@@ -106,6 +107,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   const blobs = new BlobStore(db);
   const mediaBase = (process.env.ASKR_MEDIA_BASE ?? DEFAULT_MEDIA_BASE).replace(/\/+$/, '');
   const media = new MediaDirectory(db, blobs, mediaBase);
+  const jobBudget = new JobBudget(db);
   // Refuses to start on a bad model setting or a max_tokens the reservation cannot pay for.
   const config = serveConfigFromEnv(process.env);
   // Refuses to start on a bad Free setting or an old ASKR_AUTO_TIER* name; unset, Free answers
@@ -141,7 +143,11 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       storedSchema: (owner) => storefrontDirectory.storedSchema(owner),
       recordSchema: (owner, catalogKey, reading) =>
         storefrontDirectory.recordSchema(owner, catalogKey, reading),
-      sweep: (now) => storefrontDirectory.sweep(now),
+      sweep: async (now) => {
+        // A dead job's reservation is charged in full past its deadline (5.8).
+        await jobBudget.sweep(now);
+        return storefrontDirectory.sweep(now);
+      },
       touch: (owner, now) => storefrontDirectory.touchStorefront(owner, now),
       pruneVerified: (owner, origins) => storefrontDirectory.pruneVerified(owner, origins),
     },
@@ -264,7 +270,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     isUnservable: (owner) => worker.isUnservable(owner),
     report: (owner, reason, ipHash, now) => storefrontDirectory.report(owner, reason, ipHash, now),
     mediaUrl: async (owner, sha256) => {
-      const publicId = await media.publicId(owner);
+      const publicId = await media.existingPublicId(owner);
       return publicId === undefined ? undefined : media.urlOf(publicId, sha256);
     },
     secretKey: gatewaySecretKey,
@@ -279,6 +285,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
         String(DEFAULT_MEDIA_MISSES_PER_IP_PER_MINUTE),
     ),
   });
+  media.onRemoved = (publicId, sha256) => mediaRoute.invalidate(publicId, sha256);
   // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
   const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
   // The public store files for AI agents: from the worker's cached catalogs, never the model.

@@ -869,7 +869,7 @@ export function createAdminApi(
     if (method === 'DELETE' && deleted !== null) {
       const [, sha256 = ''] = deleted;
       const catalog = storefront.catalogFor(owner);
-      const publicId = await storefront.media.publicId(owner);
+      const publicId = await storefront.media.existingPublicId(owner);
       const url = publicId === undefined ? '' : storefront.media.urlOf(publicId, sha256);
       const products = [...(catalog?.items.values() ?? [])]
         .filter((item) => item.images.includes(url))
@@ -909,11 +909,17 @@ export function createAdminApi(
       if (type === undefined) {
         return json({ error: 'unsupported_file' }, 400);
       }
-      const pending = await storefront.blobs.usage(owner, 'upload');
-      if (pending + bytes.length > MAX_PENDING_UPLOAD_BYTES) {
+      const blob = await storefront.blobs.putWithin(
+        owner,
+        'upload',
+        bytes,
+        type,
+        MAX_PENDING_UPLOAD_BYTES,
+        now(),
+      );
+      if (blob === 'full') {
         return json({ error: 'uploads_full', max: MAX_PENDING_UPLOAD_BYTES }, 409);
       }
-      const blob = await storefront.blobs.put(owner, 'upload', bytes, type, now());
       return json({ id: blob.id, size: blob.size, type, sha256: blob.sha256 }, 200);
     }
     return json({ error: 'not_found' }, 404);

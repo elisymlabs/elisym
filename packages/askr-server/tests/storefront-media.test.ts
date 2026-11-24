@@ -9,7 +9,7 @@ import { ShopRateLimiter } from '../src/connectors/http';
 import { ConnectorService } from '../src/connectors/service';
 import { MAX_FILE_BODY_BYTES, bodyLimitOf, serveGateway } from '../src/gateway/http';
 import { MEDIA_MAX_SIDE, MediaDirectory, encodeMedia } from '../src/media/media';
-import { ByteLru, createMediaRoute } from '../src/media/route';
+import { ByteLru, MEDIA_CACHE_TTL_MS, createMediaRoute } from '../src/media/route';
 import { UPLOAD_UNUSED_SECS, sniffUpload } from '../src/media/uploads';
 import { BLOB_CHUNK_BYTES, BlobStore } from '../src/state/blobs';
 import { StorefrontDirectory } from '../src/state/storefront';
@@ -98,6 +98,13 @@ describe('BlobStore (5.6)', () => {
     expect(await blobs.read(blob.id)).toEqual(bytes);
     expect(await blobs.usage(store.owner, 'upload')).toBe(bytes.length);
     expect(await blobs.usage(store.owner, 'media')).toBe(0);
+    // Two files at once cannot pass a cap together.
+    const cap = bytes.length + 10;
+    const both = await Promise.all([
+      blobs.putWithin(store.owner, 'upload', new Uint8Array(8), null, cap, NOW),
+      blobs.putWithin(store.owner, 'upload', new Uint8Array(8), null, cap, NOW),
+    ]);
+    expect(both.filter((result) => result === 'full')).toHaveLength(1);
     // A lost chunk never reads as a shorter file.
     await seeded.db.query('delete from blob_chunks where blob_id = $1 and seq = 1', [blob.id]);
     expect(await blobs.read(blob.id)).toBeUndefined();
@@ -138,6 +145,14 @@ describe('media (5.6)', () => {
     expect(await encodeMedia(huge)).toBeUndefined();
   });
 
+  it('a public read never gives a store its public id; the upload path does', async () => {
+    const { store, media } = await setup();
+    expect(await media.existingPublicId(store.owner)).toBeUndefined();
+    const given = await media.publicId(store.owner);
+    expect(given).toMatch(/^[a-z2-7]{12}$/);
+    expect(await media.existingPublicId(store.owner)).toBe(given);
+  });
+
   it('keeps one entry per image within the cap, serves it by public id, removes it', async () => {
     const { store, seeded, media } = await setup();
     const encoded = await encodeMedia(await png(400, 300));
@@ -165,7 +180,19 @@ describe('media (5.6)', () => {
     await seeded.db.query('update stores set owner = $2 where owner = $1', [store.owner, moved]);
     expect(await media.publicId(moved)).toBe(publicId);
     expect(await media.read(publicId, sha256)).toEqual(encoded.data);
+    // A store taken down, or not active, serves no image (2.6).
+    await seeded.db.query('update stores set storefront_takedown_at = 1 where owner = $1', [moved]);
+    expect(await media.read(publicId, sha256)).toBeUndefined();
+    await seeded.db.query(
+      "update stores set storefront_takedown_at = null, status = 'suspended' where owner = $1",
+      [moved],
+    );
+    expect(await media.read(publicId, sha256)).toBeUndefined();
+    await seeded.db.query("update stores set status = 'active' where owner = $1", [moved]);
+    const removed: string[] = [];
+    media.onRemoved = (id, hash) => removed.push(`${id}/${hash}`);
     expect(await media.remove(moved, sha256)).toBe(true);
+    expect(removed).toEqual([`${publicId}/${sha256}`]);
     expect(await media.read(publicId, sha256)).toBeUndefined();
     const [blobs] = await seeded.db.query<{ count: number }>(
       'select count(*)::int as count from blobs',
@@ -195,7 +222,8 @@ describe('the media host (5.6, S4)', () => {
     expect(response?.headers.get('content-type')).toBe('image/webp');
     expect(response?.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
     expect(response?.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(response?.headers.get('cache-control')).toContain('immutable');
+    // A day, not for good: a takedown or a removal reaches browsers within it.
+    expect(response?.headers.get('cache-control')).toBe('public, max-age=86400');
     expect(new Uint8Array((await response?.arrayBuffer()) ?? new ArrayBuffer(0))).toEqual(bytes);
     // Hits are free: many of them, one read.
     for (let index = 0; index < 10; index += 1) {
@@ -209,6 +237,35 @@ describe('the media host (5.6, S4)', () => {
       429,
     );
     expect((await get('media.askr.test', '/index.html'))?.status).toBe(404);
+  });
+
+  it('drops a removed image from its cache at once, and re-reads every image after its TTL', async () => {
+    const bytes = new Uint8Array([7]);
+    let reads = 0;
+    const clock = { now: 1_000 };
+    const route = createMediaRoute({
+      host: 'media.askr.test',
+      read: async () => {
+        reads += 1;
+        return bytes;
+      },
+      now: () => clock.now,
+    });
+    const path = `/abcdefghijkl/${'a'.repeat(64)}.webp`;
+    const get = () =>
+      route({
+        request: new Request(`http://media.askr.test${path}`),
+        clientAddress: '203.0.113.9',
+      });
+    await get();
+    await get();
+    expect(reads).toBe(1);
+    route.invalidate('abcdefghijkl', 'a'.repeat(64));
+    await get();
+    expect(reads).toBe(2);
+    clock.now += MEDIA_CACHE_TTL_MS;
+    await get();
+    expect(reads).toBe(3);
   });
 
   it('the LRU keeps the most recent images within its bytes', () => {

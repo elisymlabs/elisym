@@ -7,41 +7,60 @@ export const MEDIA_CACHE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_MEDIA_MISSES_PER_IP_PER_MINUTE = 300;
 const MINUTE_MS = 60_000;
 const MEDIA_PATH_RE = /^\/([a-z2-7]{12})\/([0-9a-f]{64})\.webp$/;
-const IMMUTABLE_SECS = 365 * 24 * 60 * 60;
 
-/** A byte-bounded LRU: the most recently read images, up to `maxBytes` in all. */
+/**
+ * How long a cached image is answered without asking Postgres again: a removal or takedown made
+ * by another process (the operator CLI) reaches this cache within it.
+ */
+export const MEDIA_CACHE_TTL_MS = 5 * 60_000;
+/** Browsers and CDNs keep an image a day: long enough for the menu, short enough for a takedown. */
+const MEDIA_MAX_AGE_SECS = 24 * 60 * 60;
+
+/** A byte-bounded LRU: the most recently read images, up to `maxBytes` in all, each for `ttlMs`. */
 export class ByteLru {
-  private readonly entries = new Map<string, Uint8Array>();
+  private readonly entries = new Map<string, { value: Uint8Array; until: number }>();
   private bytes = 0;
 
-  constructor(private readonly maxBytes: number) {}
+  constructor(
+    private readonly maxBytes: number,
+    private readonly ttlMs: number = Number.POSITIVE_INFINITY,
+  ) {}
 
-  get(key: string): Uint8Array | undefined {
-    const value = this.entries.get(key);
-    if (value !== undefined) {
-      this.entries.delete(key);
-      this.entries.set(key, value);
+  get(key: string, now = 0): Uint8Array | undefined {
+    const entry = this.entries.get(key);
+    if (entry === undefined) {
+      return undefined;
     }
-    return value;
+    if (entry.until <= now) {
+      this.delete(key);
+      return undefined;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.value;
   }
 
-  set(key: string, value: Uint8Array): void {
+  set(key: string, value: Uint8Array, now = 0): void {
     if (value.length > this.maxBytes) {
       return;
     }
-    const previous = this.entries.get(key);
-    if (previous !== undefined) {
-      this.bytes -= previous.length;
-      this.entries.delete(key);
-    }
-    this.entries.set(key, value);
+    this.delete(key);
+    this.entries.set(key, { value, until: now + this.ttlMs });
     this.bytes += value.length;
     for (const [oldest, entry] of this.entries) {
       if (this.bytes <= this.maxBytes) {
         break;
       }
       this.entries.delete(oldest);
-      this.bytes -= entry.length;
+      this.bytes -= entry.value.length;
+    }
+  }
+
+  delete(key: string): void {
+    const entry = this.entries.get(key);
+    if (entry !== undefined) {
+      this.entries.delete(key);
+      this.bytes -= entry.value.length;
     }
   }
 
@@ -49,6 +68,11 @@ export class ByteLru {
     return this.bytes;
   }
 }
+
+/** The media host's handler, and the way to drop an image from its cache. */
+export type MediaRoute = ((input: GatewayRequest) => Promise<Response | undefined>) & {
+  invalidate: (publicId: string, sha256: string) => void;
+};
 
 export interface MediaRouteDeps {
   /** The host media is served on (`media.askr.elisym.network`); other hosts are not answered. */
@@ -72,20 +96,21 @@ function notFound(): Response {
 
 /**
  * The media host (5.6): `GET /<public_id>/<sha256>.webp` of images the server encoded itself,
- * immutable and readable from any origin, never as anything but an image. Only cache misses count
+ * cached a day and readable from any origin, never as anything but an image. Only cache misses count
  * against the per-IP limit, as only they reach Postgres (S4). Undefined for other hosts.
  */
-export function createMediaRoute(
-  deps: MediaRouteDeps,
-): (input: GatewayRequest) => Promise<Response | undefined> {
+export function createMediaRoute(deps: MediaRouteDeps): MediaRoute {
   const now = deps.now ?? (() => Date.now());
-  const cache = new ByteLru(deps.cacheBytes ?? MEDIA_CACHE_BYTES);
+  const cache = new ByteLru(deps.cacheBytes ?? MEDIA_CACHE_BYTES, MEDIA_CACHE_TTL_MS);
   const missesPerIp = new WindowLimiter(
     deps.missesPerIpPerMinute ?? DEFAULT_MEDIA_MISSES_PER_IP_PER_MINUTE,
     MINUTE_MS,
   );
   const host = deps.host.toLowerCase();
-  return async ({ request, clientAddress }) => {
+  const route = async ({
+    request,
+    clientAddress,
+  }: GatewayRequest): Promise<Response | undefined> => {
     // The Host header as the client sent it (the server parses every request against localhost).
     const requestHost = (request.headers.get('host') ?? new URL(request.url).host)
       .toLowerCase()
@@ -100,7 +125,7 @@ export function createMediaRoute(
     }
     const [, publicId = '', sha256 = ''] = match;
     const key = `${publicId}/${sha256}`;
-    let bytes = cache.get(key);
+    let bytes = cache.get(key, now());
     if (bytes === undefined) {
       if (!missesPerIp.hit(ipKey(clientAddress), now())) {
         return new Response(null, { status: 429, headers: { ...HEADERS, 'retry-after': '60' } });
@@ -109,7 +134,7 @@ export function createMediaRoute(
       if (bytes === undefined) {
         return notFound();
       }
-      cache.set(key, bytes);
+      cache.set(key, bytes, now());
     }
     return new Response(method === 'HEAD' ? null : bytes, {
       status: 200,
@@ -117,9 +142,13 @@ export function createMediaRoute(
         ...HEADERS,
         'content-type': 'image/webp',
         'content-length': String(bytes.length),
-        'cache-control': `public, max-age=${IMMUTABLE_SECS}, immutable`,
+        'cache-control': `public, max-age=${MEDIA_MAX_AGE_SECS}`,
         'access-control-allow-origin': '*',
       },
     });
   };
+  return Object.assign(route, {
+    /** Drop an image from the cache at once (removed in this process). */
+    invalidate: (publicId: string, sha256: string) => cache.delete(`${publicId}/${sha256}`),
+  });
 }

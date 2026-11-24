@@ -82,6 +82,32 @@ export class BlobStore {
     return tx === undefined ? this.db.transaction(write) : write(tx);
   }
 
+  /**
+   * Store `bytes` only while the store's blobs of `kind` stay within `capBytes`: the check and the
+   * write in one transaction under the store's row lock, so uploads at once cannot pass the cap
+   * together. `full` past it.
+   */
+  async putWithin(
+    owner: string,
+    kind: BlobKind,
+    bytes: Uint8Array,
+    contentType: string | null,
+    capBytes: number,
+    now: number,
+  ): Promise<BlobInfo | 'full'> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('select 1 from stores where owner = $1 for update', [owner]);
+      const [row] = await tx.query<{ total: string | number }>(
+        'select coalesce(sum(size), 0) as total from blobs where owner = $1 and kind = $2',
+        [owner, kind],
+      );
+      if (Number(row?.total ?? 0) + bytes.length > capBytes) {
+        return 'full' as const;
+      }
+      return this.put(owner, kind, bytes, contentType, now, tx);
+    });
+  }
+
   async info(id: string): Promise<BlobInfo | undefined> {
     const [row] = await this.db.query<BlobRow>(
       'select id, owner, kind, size, sha256, content_type, created_at from blobs where id = $1',
