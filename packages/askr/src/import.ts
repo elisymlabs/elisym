@@ -80,13 +80,16 @@ export const DraftItemSchema = /* @__PURE__ */ z.object({
 
 /**
  * Words that undo or doubt the label next to them (5.5, N10b): "nuts: no", "free of nuts",
- * "may contain traces of nuts". Checked within 3 words on both sides. A catalog language not
- * listed here never auto-accepts a strict value: a missing word would read a "no" as a "yes".
+ * "may contain traces of nuts". One anywhere in the source row, block or line range sends every
+ * strict value of it to the merchant. A catalog language not listed here never auto-accepts a
+ * strict value: a missing word would read a "no" as a "yes".
  */
 export const NEGATION_MARKERS: Readonly<Record<string, readonly string[]>> = {
   en: [
     'no',
     'not',
+    'false',
+    'nope',
     'none',
     'free',
     'without',
@@ -167,7 +170,7 @@ export const NEGATION_MARKERS: Readonly<Record<string, readonly string[]>> = {
   // cspell:enable
 };
 
-/** How far a negation marker reaches on each side of a label (5.5). */
+/** How far a table cell next to a label is looked for on each side (5.5). */
 const NEGATION_WINDOW_WORDS = 3;
 const WORD_RE = /[\p{L}\p{N}]+/gu;
 
@@ -207,13 +210,21 @@ export interface StrictEvidence {
   language: string;
 }
 
+/** Marks a table cell uses for "no" or "not this one": any of them in the source stops it (5.5). */
+const NEGATION_SYMBOL_RE = /[\u2717\u2718\u274c\u2715\u2716\u00d7\u2298\u2205\u20e0\u{1f6ab}]/u;
+/** A one-letter or `0` cell next to a label ("Nuts: N", "nuts x", "milk 0") is a grid answer. */
+const GRID_CELL_RE = /^(?:\p{L}|0)$/u;
+
 /**
  * Whether a strict value from an import is accepted without the merchant (5.5): it comes from a
- * text layer; its evidence is in that row, block or line range only; the evidence holds the
- * value's label or an alias as the store's schema published them before the import; the value is
- * a positive enum value (never `none`, never a bool or number); no negation or doubt word stands
- * within 3 words of the label; and the language has a marker list and spaces between words.
- * Everything else waits for the merchant. An accepted value never completes a list (R1).
+ * text layer; its evidence stands word for word in that row, block or line range only; the
+ * evidence holds the value's label or an alias as the store's schema published them before the
+ * import; the value is a positive enum value (never `none`, never a bool or number); the language
+ * has a marker list and spaces between words; and nothing in the whole source part doubts or
+ * undoes it: no negation or doubt word anywhere in it, no "no" mark of a table, no one-letter or
+ * `0` cell within 3 words of the label. The checks read the source itself, never only the words
+ * the extractor chose. Everything else waits for the merchant. An accepted value never completes
+ * a list (R1).
  */
 export function autoAcceptStrict(input: StrictEvidence): boolean {
   const { field, valueId, evidence, sourceRef, sourceText } = input;
@@ -231,29 +242,34 @@ export function autoAcceptStrict(input: StrictEvidence): boolean {
   if (value === undefined || markers === undefined) {
     return false;
   }
-  const normalizedEvidence = normalizeText(evidence);
-  if (normalizedEvidence.length === 0 || !normalizeText(sourceText).includes(normalizedEvidence)) {
+  const sourceWords = words(sourceText);
+  const evidenceWords = words(evidence);
+  if (evidenceWords.length === 0 || phraseAt(sourceWords, evidenceWords).length === 0) {
     return false;
   }
-  const evidenceWords = words(evidence);
-  const markerPhrases = markers.map((marker) => words(marker));
+  if (NEGATION_SYMBOL_RE.test(sourceText.normalize('NFKC'))) {
+    return false;
+  }
+  if (markers.some((marker) => phraseAt(sourceWords, words(marker)).length > 0)) {
+    return false;
+  }
   const labels = [value.label, ...value.aliases].map((label) => words(label));
-  let matched = false;
+  if (!labels.some((label) => phraseAt(evidenceWords, label).length > 0)) {
+    return false;
+  }
+  // Around every place the label stands in the source, not only inside the evidence.
   for (const label of labels) {
-    for (const start of phraseAt(evidenceWords, label)) {
-      matched = true;
-      const before = evidenceWords.slice(Math.max(0, start - NEGATION_WINDOW_WORDS), start);
-      const after = evidenceWords.slice(
-        start + label.length,
-        start + label.length + NEGATION_WINDOW_WORDS,
-      );
-      const near = [...before, ...after];
-      if (markerPhrases.some((phrase) => phraseAt(near, phrase).length > 0)) {
+    for (const start of phraseAt(sourceWords, label)) {
+      const near = [
+        ...sourceWords.slice(Math.max(0, start - NEGATION_WINDOW_WORDS), start),
+        ...sourceWords.slice(start + label.length, start + label.length + NEGATION_WINDOW_WORDS),
+      ];
+      if (near.some((word) => GRID_CELL_RE.test(word))) {
         return false;
       }
     }
   }
-  return matched;
+  return true;
 }
 
 /** Case-folded for matching titles (5.4). */

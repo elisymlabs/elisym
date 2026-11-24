@@ -110,6 +110,32 @@ describe('strict values from an import (5.5)', () => {
     // cspell:enable
   });
 
+  it('reads the source around the label, not only the words the extractor chose (review)', () => {
+    // The model picks "nuts" out of "no nuts": the "no" outside its evidence still counts.
+    expect(accept({ valueId: 'nuts', evidence: 'nuts', sourceText: 'Satay sauce, no nuts' })).toBe(
+      false,
+    );
+    expect(accept({ valueId: 'milk', evidence: 'milk', sourceText: 'Latte; contains milk' })).toBe(
+      true,
+    );
+    // Table answers: a one-letter or 0 cell, or a "no" mark.
+    for (const sourceText of [
+      'Nuts: N',
+      'nuts | x',
+      'Nuts 0',
+      'Nuts: Y',
+      'nuts \u2717',
+      'Nuts: false',
+    ]) {
+      expect(accept({ valueId: 'nuts', evidence: 'Nuts', sourceText }), sourceText).toBe(false);
+    }
+    // Evidence that is not in the source word for word.
+    expect(accept({ valueId: 'nuts', evidence: 'nuts inside', sourceText: 'nuts, inside' })).toBe(
+      true,
+    );
+    expect(accept({ valueId: 'nuts', evidence: 'peanut', sourceText: 'peanuts' })).toBe(false);
+  });
+
   it('never accepts none, a bool, an image source, or a language without a marker list', () => {
     expect(accept({ valueId: 'none', evidence: 'none', sourceText: 'none' })).toBe(false);
     expect(accept({ valueId: 'yes', evidence: 'spicy', sourceText: 'spicy', field: SPICY })).toBe(
