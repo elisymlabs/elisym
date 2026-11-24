@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { STOREFRONT_ORIGIN } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
 import type { Db, Queryable } from '../db/db';
+import { UPLOAD_UNUSED_SECS } from '../media/uploads';
 import type { SchemaReading, StoredSchema } from '../worker/schema';
 
 const DAY_SECS = 24 * 60 * 60;
@@ -493,6 +494,14 @@ export class StorefrontDirectory {
       `delete from slug_history
        where released_at <= $1 and (quarantined_until is null or quarantined_until <= $2)`,
       [now - SLUG_HOLD_SECS, now],
+    );
+    // Uploads no pending import holds, a day after they came (5.6): an applied, discarded,
+    // expired or failed import lets its files go.
+    await this.db.query(
+      `delete from blobs b where b.kind = 'upload' and b.created_at <= $1
+         and not exists (select 1 from imports i where b.id = any(i.uploads)
+                         and i.status in ('queued', 'running', 'ready'))`,
+      [now - UPLOAD_UNUSED_SECS],
     );
     const today = Math.floor(now / DAY_SECS);
     await this.db.query('delete from qr_code_open_ips where day < $1', [today - 1]);

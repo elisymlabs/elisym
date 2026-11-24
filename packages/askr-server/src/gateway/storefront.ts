@@ -33,6 +33,8 @@ export interface StorefrontApiDeps {
   sideFor: (owner: string) => StoreSide | undefined;
   isUnservable: (owner: string) => boolean;
   report: (owner: string, reason: string, ipHash: string, now: number) => Promise<void>;
+  /** The URL of one of the store's media files (the logo, 5.6). */
+  mediaUrl?: (owner: string, sha256: string) => Promise<string | undefined>;
   /** Keys the reporter's IP hash. */
   secretKey: Uint8Array;
   now?: () => number;
@@ -109,7 +111,7 @@ function card(catalog: StoreCatalog, item: CatalogItem) {
 }
 
 /** The store header every storefront answer starts with (2.2). */
-function header(record: StoreRecord, catalog: StoreCatalog) {
+function header(record: StoreRecord, catalog: StoreCatalog, logo: string | undefined) {
   const { config } = catalog;
   const storefront = config.storefront;
   return {
@@ -120,7 +122,7 @@ function header(record: StoreRecord, catalog: StoreCatalog) {
     handoff: storefront?.handoff ?? 'link',
     strictNote: storefront?.strictNote ?? null,
     listTotal: storefront?.listTotal ?? true,
-    logo: storefront?.logo ?? null,
+    logo: logo ?? null,
     branding: record.tier?.branding ?? true,
     owner: record.owner,
     assistant: config.assistant,
@@ -217,12 +219,23 @@ export function createStorefrontApi(
     return { record, catalog };
   };
 
-  const page = (record: StoreRecord, catalog: StoreCatalog, url: URL): Response => {
+  /** The logo's media URL, when the config names one (5.6). */
+  const logoOf = async (record: StoreRecord, catalog: StoreCatalog) => {
+    const sha256 = catalog.config.storefront?.logo;
+    return sha256 === undefined ? undefined : deps.mediaUrl?.(record.owner, sha256);
+  };
+
+  const page = (
+    record: StoreRecord,
+    catalog: StoreCatalog,
+    url: URL,
+    logo: string | undefined,
+  ): Response => {
     const cursor = url.searchParams.get('cursor') ?? '';
     const sorted = [...catalog.items.values()].sort(byD);
     const after = sorted.filter((item) => item.d > cursor);
     const top = {
-      store: header(record, catalog),
+      store: header(record, catalog, logo),
       schema: { fields: deps.sideFor(record.owner)?.schema.schema.fields ?? [] },
       total: sorted.length,
     };
@@ -287,8 +300,9 @@ export function createStorefrontApi(
       await deps.report(record.owner, report.data.reason, ipHash, now());
       return new Response(null, { status: 204, headers: CORS });
     }
+    const logo = await logoOf(record, catalog);
     if (rest === undefined) {
-      return page(record, catalog, url);
+      return page(record, catalog, url, logo);
     }
     let d: string;
     try {
@@ -300,6 +314,10 @@ export function createStorefrontApi(
     if (item === undefined) {
       return json({ error: 'not_found' }, 404, true);
     }
-    return json({ store: header(record, catalog), product: product(catalog, item) }, 200, true);
+    return json(
+      { store: header(record, catalog, logo), product: product(catalog, item) },
+      200,
+      true,
+    );
   };
 }

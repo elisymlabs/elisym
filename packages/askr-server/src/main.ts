@@ -16,6 +16,7 @@ import {
   serveConfigFromEnv,
   turnReserveFromEnv,
   workerSettings,
+  positiveInteger,
 } from './config';
 import { ShopRateLimiter } from './connectors/http';
 import { ConnectorService } from './connectors/service';
@@ -32,9 +33,12 @@ import { createRoutes } from './gateway/routes';
 import { createStoreDocs, statusFromDirectory } from './gateway/store-docs-http';
 import { createStorefrontApi } from './gateway/storefront';
 import { WidgetVersions, widgetBundle } from './gateway/widget';
+import { DEFAULT_MEDIA_BASE, MediaDirectory } from './media/media';
+import { DEFAULT_MEDIA_MISSES_PER_IP_PER_MINUTE, createMediaRoute } from './media/route';
 import { StoreEventPublisher } from './publisher';
 import { createServerPool } from './relay/pool';
 import { poolSyncClient } from './relay/sync-client';
+import { BlobStore } from './state/blobs';
 import { reserveWarning } from './state/budget';
 import { PgState } from './state/pg-state';
 import { StorefrontDirectory } from './state/storefront';
@@ -99,6 +103,9 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   const state = new PgState(db, vault, log);
   const directory = new StoreDirectory(db, vault);
   const storefrontDirectory = new StorefrontDirectory(db);
+  const blobs = new BlobStore(db);
+  const mediaBase = (process.env.ASKR_MEDIA_BASE ?? DEFAULT_MEDIA_BASE).replace(/\/+$/, '');
+  const media = new MediaDirectory(db, blobs, mediaBase);
   // Refuses to start on a bad model setting or a max_tokens the reservation cannot pay for.
   const config = serveConfigFromEnv(process.env);
   // Refuses to start on a bad Free setting or an old ASKR_AUTO_TIER* name; unset, Free answers
@@ -256,7 +263,21 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     sideFor: (owner) => worker.sides.get(owner),
     isUnservable: (owner) => worker.isUnservable(owner),
     report: (owner, reason, ipHash, now) => storefrontDirectory.report(owner, reason, ipHash, now),
+    mediaUrl: async (owner, sha256) => {
+      const publicId = await media.publicId(owner);
+      return publicId === undefined ? undefined : media.urlOf(publicId, sha256);
+    },
     secretKey: gatewaySecretKey,
+  });
+  // Media on its own host (5.6): every request for that host is answered here and nowhere else.
+  const mediaRoute = createMediaRoute({
+    host: new URL(mediaBase).host,
+    read: (publicId, sha256) => media.read(publicId, sha256),
+    missesPerIpPerMinute: positiveInteger(
+      'ASKR_MEDIA_REQUESTS_PER_IP_PER_MIN',
+      process.env.ASKR_MEDIA_REQUESTS_PER_IP_PER_MIN ??
+        String(DEFAULT_MEDIA_MISSES_PER_IP_PER_MINUTE),
+    ),
   });
   // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
   const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
@@ -280,6 +301,9 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     storefront: {
       directory: storefrontDirectory,
       sideFor: (owner) => worker.sides.get(owner),
+      catalogFor: (owner) => catalogs.get(owner),
+      media,
+      blobs,
       reloadStore: (owner) => worker.reloadStore(owner),
     },
     billingSecrets,
@@ -288,6 +312,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     storeDocs,
     storefrontApi,
     qr,
+    media: mediaRoute,
     gateway,
     log,
   });

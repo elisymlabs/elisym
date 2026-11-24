@@ -54,7 +54,14 @@ function storefrontConfig(store: SyntheticStore, storefront: boolean): NostrEven
         source: { kind: 'catalog' },
         catalogKey: store.catalogKey,
         ...(storefront
-          ? { storefront: { handoff: 'list', languages: ['de'], strictNote: 'Ask the staff.' } }
+          ? {
+              storefront: {
+                handoff: 'list',
+                languages: ['de'],
+                strictNote: 'Ask the staff.',
+                logo: 'a'.repeat(64),
+              },
+            }
           : {}),
         createdAt: NOW - 90,
       },
@@ -146,6 +153,7 @@ async function setup(
     sideFor: (owner) => loader.sides.get(owner),
     isUnservable: () => false,
     report: (owner, reason, ipHash, now) => directory.report(owner, reason, ipHash, now),
+    mediaUrl: async (_owner, sha256) => `https://media.askr.test/abcdefghijkl/${sha256}.webp`,
     secretKey: generateSecretKey(),
     now: () => NOW,
   });
@@ -182,6 +190,7 @@ describe('GET /v1/storefront/<slug> (2.5)', () => {
       handoff: 'list',
       strictNote: 'Ask the staff.',
       listTotal: true,
+      logo: `https://media.askr.test/abcdefghijkl/${'a'.repeat(64)}.webp`,
       branding: true,
       owner: store.owner,
       assistant: store.assistant,

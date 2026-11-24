@@ -13,6 +13,8 @@ export interface RouteHandlers {
   adminPages?: ((input: GatewayRequest) => Response | undefined) | undefined;
   admin: (input: GatewayRequest) => Promise<Response | undefined>;
   storeDocs: (input: GatewayRequest) => Promise<Response | undefined>;
+  /** The media host (5.6): answers every request for that host, first; undefined for others. */
+  media?: ((input: GatewayRequest) => Promise<Response | undefined>) | undefined;
   /** `GET /q/<id>`, a QR code's printed link (3); undefined for other paths. */
   qr?: ((input: GatewayRequest) => Promise<Response | undefined>) | undefined;
   /** The public storefront API (2.5); undefined for other paths. */
@@ -33,6 +35,7 @@ export function composeHandler(
   // A fixed file pointing agents to the store files and the docs.
   const serverLlmsTxt = createServerLlmsTxt(handlers.publicBase);
   return async (input) =>
+    (await handlers.media?.(input)) ??
     handlers.adminPages?.(input) ??
     serverLlmsTxt(input) ??
     (await handlers.admin(input)) ??
@@ -62,6 +65,7 @@ export interface RoutesDeps extends Pick<
   storeDocs: (input: GatewayRequest) => Promise<Response | undefined>;
   storefrontApi?: (input: GatewayRequest) => Promise<Response | undefined>;
   qr?: (input: GatewayRequest) => Promise<Response | undefined>;
+  media?: (input: GatewayRequest) => Promise<Response | undefined>;
   gateway: (input: GatewayRequest) => Promise<Response>;
   now?: () => number;
   log: (message: string) => void;
@@ -110,6 +114,7 @@ export function createRoutes(deps: RoutesDeps): {
     storeDocs: deps.storeDocs,
     storefrontApi: deps.storefrontApi,
     qr: deps.qr,
+    media: deps.media,
     stripeWebhook: createStripeWebhook(billing),
     gateway: deps.gateway,
   });

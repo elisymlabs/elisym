@@ -10,6 +10,10 @@ const ADMIN_PATH_PREFIX = '/v1/admin/';
 /** Stripe's events: a subscription with its items and an invoice stay far below this. */
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 const WEBHOOK_PATH = '/v1/stripe/webhook';
+/** A file upload: one file per request, its raw bytes (5.1, 5.2). */
+export const MAX_FILE_BODY_BYTES = 15 * 1024 * 1024;
+/** Paths whose body is a file, read and handed on as bytes, never as text. */
+export const BINARY_PATHS: readonly string[] = ['/v1/admin/uploads', '/v1/admin/media'];
 const CATALOG_PATH = '/v1/admin/catalog';
 const METHODS_WITH_BODY = new Set(['POST', 'PUT', 'DELETE']);
 /** The shape of a NIP-98 header; checked before an admin body is read, the signature after. */
@@ -33,6 +37,9 @@ export function bodyLimitOf(
   }
   if (authorization === undefined || !NOSTR_AUTH_RE.test(authorization)) {
     return 'unauthorized';
+  }
+  if (method === 'POST' && BINARY_PATHS.includes(path)) {
+    return MAX_FILE_BODY_BYTES;
   }
   return method === 'POST' && path === CATALOG_PATH ? MAX_CATALOG_BODY_BYTES : MAX_ADMIN_BODY_BYTES;
 }
@@ -59,7 +66,7 @@ export function clientAddressOf(
  * once: the 413 goes out with `connection: close`, so a client that finished
  * sending reads it; one still sending a very large body may see a reset.
  */
-function readBody(request: IncomingMessage, maxBytes: number): Promise<string | undefined> {
+function readBody(request: IncomingMessage, maxBytes: number): Promise<Buffer | undefined> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -80,11 +87,18 @@ function readBody(request: IncomingMessage, maxBytes: number): Promise<string | 
     });
     request.on('end', () => {
       if (!tooLarge) {
-        resolve(Buffer.concat(chunks).toString('utf8'));
+        resolve(Buffer.concat(chunks));
       }
     });
     request.on('error', reject);
   });
+}
+
+/** A file stays bytes; everything else is text, as the handlers read it. */
+function bodyOf(raw: Buffer, method: string, path: string): Uint8Array | string {
+  return method === 'POST' && BINARY_PATHS.includes(path)
+    ? new Uint8Array(raw)
+    : raw.toString('utf8');
 }
 
 async function writeResponse(response: Response, target: ServerResponse): Promise<void> {
@@ -111,7 +125,8 @@ async function handleIncoming(
     outgoing.end(JSON.stringify({ error: 'unauthorized', reason: 'missing' }));
     return;
   }
-  const body = hasBody && limit !== 'unauthorized' ? await readBody(incoming, limit) : undefined;
+  const raw = hasBody && limit !== 'unauthorized' ? await readBody(incoming, limit) : undefined;
+  const body = raw === undefined ? undefined : bodyOf(raw, method, url.pathname);
   if (hasBody && body === undefined) {
     outgoing.statusCode = 413;
     outgoing.setHeader('connection', 'close');

@@ -30,8 +30,11 @@ function tagValue(event: NostrEvent, name: string): string | undefined {
   return event.tags.find((tag) => tag[0] === name)?.[1];
 }
 
-export function sha256Hex(body: string): string {
-  return createHash('sha256').update(body, 'utf8').digest('hex');
+/** The hex SHA-256 of a body: UTF-8 for text, the raw bytes for a file upload (5.2). */
+export function sha256Hex(body: string | Uint8Array): string {
+  return typeof body === 'string'
+    ? createHash('sha256').update(body, 'utf8').digest('hex')
+    : createHash('sha256').update(body).digest('hex');
 }
 
 /**
@@ -45,7 +48,8 @@ export function checkNip98(input: {
   header: string | null;
   method: string;
   publicUrl: string;
-  body: string;
+  /** The body as text (JSON), or its raw bytes (a file upload, 5.2). */
+  body: string | Uint8Array;
   now: number;
 }): AuthCheck {
   if (input.header === null) {
@@ -79,7 +83,8 @@ export function checkNip98(input: {
     return { ok: false, reason: 'method' };
   }
   const payload = tagValue(event, 'payload');
-  if ((input.body !== '' || payload !== undefined) && payload !== sha256Hex(input.body)) {
+  const empty = typeof input.body === 'string' ? input.body === '' : input.body.length === 0;
+  if ((!empty || payload !== undefined) && payload !== sha256Hex(input.body)) {
     return { ok: false, reason: 'payload' };
   }
   return { ok: true, pubkey: event.pubkey, event };

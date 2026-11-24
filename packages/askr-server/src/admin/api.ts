@@ -19,6 +19,7 @@ import {
   setPolicy,
   syncCatalog,
 } from '@elisym/askr';
+import type { StoreCatalog } from '@elisym/askr-agent';
 import { HEX_PUBKEY_RE, KIND_PRODUCT } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { decode } from 'nostr-tools/nip19';
@@ -30,7 +31,11 @@ import { livePolicies } from '../connectors/policies';
 import { type ConnectorService, shopIdentity } from '../connectors/service';
 import { SYNC_HOLD_SECS, SYNC_RENEW_MS } from '../constants';
 import type { GatewayRequest } from '../gateway/gateway';
+import { BINARY_PATHS } from '../gateway/http';
 import { WindowLimiter, ipKey } from '../gateway/limits';
+import { type MediaDirectory, encodeMedia } from '../media/media';
+import { MAX_PENDING_UPLOAD_BYTES, sniffUpload } from '../media/uploads';
+import type { BlobStore } from '../state/blobs';
 import { budgetReached } from '../state/budget';
 import { randomId } from '../state/pg-state';
 import { type StorefrontDirectory, storefrontBaseOf } from '../state/storefront';
@@ -184,6 +189,10 @@ export interface StorefrontAccess {
   sideFor: (owner: string) => StoreSide | undefined;
   /** Reload a store: its schema state or slug changed. */
   reloadStore: (owner: string) => void;
+  /** A loaded store's catalog: what uses a media file (5.6). */
+  catalogFor: (owner: string) => StoreCatalog | undefined;
+  media: MediaDirectory;
+  blobs: BlobStore;
 }
 
 const UnstrictRequestSchema = z.object({
@@ -195,6 +204,9 @@ const VerifySiteRequestSchema = z.object({ origin: z.string().max(2048) });
 /** Site proofs one client address, and one store, may ask for per hour (3). */
 const SITE_CHECKS_PER_HOUR = 10;
 const QR_LABEL_CHARS = 40;
+const MEDIA_PATH_RE = /^\/v1\/admin\/media\/([0-9a-f]{64})$/;
+/** Images and import files one store may send per hour (5.2, 5.6). */
+const FILES_PER_STORE_PER_HOUR = 120;
 const QrLabelSchema = z.object({
   label: z
     .string()
@@ -754,6 +766,8 @@ export function createAdminApi(
   const slugChangesPerIp = new WindowLimiter(SLUG_CHANGES_PER_IP_PER_DAY, DAY_MS);
   const siteChecksPerIp = new WindowLimiter(SITE_CHECKS_PER_HOUR, HOUR_MS);
   const siteChecksPerStore = new WindowLimiter(SITE_CHECKS_PER_HOUR, HOUR_MS);
+  const mediaPerStore = new WindowLimiter(FILES_PER_STORE_PER_HOUR, HOUR_MS);
+  const uploadsPerStore = new WindowLimiter(FILES_PER_STORE_PER_HOUR, HOUR_MS);
 
   /** The storefront's state for its admin: the slug, its page, a takedown, held slugs (2.4). */
   const storefrontView = async (storefront: StorefrontAccess, owner: string) => {
@@ -822,6 +836,87 @@ export function createAdminApi(
       max: limits?.maxQrCodes ?? 0,
       codes: codes.map((code) => ({ ...code, url: `${publicBase}/q/${code.id}` })),
     };
+  };
+
+  /** The store's media with its storage use and the plan's cap (5.6). */
+  const mediaView = async (storefront: StorefrontAccess, owner: string) => {
+    const media = await storefront.media.list(owner);
+    const limits = await storefront.directory.storeLimits(owner);
+    return {
+      media,
+      used: media.reduce((sum, entry) => sum + entry.bytes, 0),
+      max: limits?.mediaBytes ?? 0,
+    };
+  };
+
+  /**
+   * Media and uploads (5.2, 5.6): `POST /v1/admin/media` (an image, re-encoded), `GET` and
+   * `DELETE /v1/admin/media/<sha256>` (refused while a product or the logo uses it), and
+   * `POST /v1/admin/uploads` (a file kept for an import). Bodies are raw bytes.
+   */
+  const mediaRoute = async (
+    storefront: StorefrontAccess,
+    store: StoreRecord,
+    method: string,
+    pathname: string,
+    bytes: Uint8Array,
+  ): Promise<Response> => {
+    const { owner } = store;
+    if (method === 'GET' && pathname === '/v1/admin/media') {
+      return json(await mediaView(storefront, owner), 200);
+    }
+    const deleted = MEDIA_PATH_RE.exec(pathname);
+    if (method === 'DELETE' && deleted !== null) {
+      const [, sha256 = ''] = deleted;
+      const catalog = storefront.catalogFor(owner);
+      const publicId = await storefront.media.publicId(owner);
+      const url = publicId === undefined ? '' : storefront.media.urlOf(publicId, sha256);
+      const products = [...(catalog?.items.values() ?? [])]
+        .filter((item) => item.images.includes(url))
+        .map((item) => item.d);
+      const logo = catalog?.config.storefront?.logo === sha256;
+      if (products.length > 0 || logo) {
+        return json({ error: 'media_in_use', products: products.slice(0, 50), logo }, 409);
+      }
+      if (!(await storefront.media.remove(owner, sha256))) {
+        return json({ error: 'not_found' }, 404);
+      }
+      return json(await mediaView(storefront, owner), 200);
+    }
+    const limits = await storefront.directory.storeLimits(owner);
+    if (limits === undefined || store.status !== 'active') {
+      return json({ error: 'inactive' }, 409);
+    }
+    if (method === 'POST' && pathname === '/v1/admin/media') {
+      if (!mediaPerStore.hit(owner, now() * 1000)) {
+        return json({ error: 'rate_limited' }, 429);
+      }
+      const encoded = await encodeMedia(bytes);
+      if (encoded === undefined) {
+        return json({ error: 'not_an_image' }, 400);
+      }
+      const added = await storefront.media.add(owner, encoded, limits.mediaBytes, now());
+      if (added === 'full') {
+        return json({ error: 'media_full', max: limits.mediaBytes }, 409);
+      }
+      return json({ entry: added, ...(await mediaView(storefront, owner)) }, 200);
+    }
+    if (method === 'POST' && pathname === '/v1/admin/uploads') {
+      if (!uploadsPerStore.hit(owner, now() * 1000)) {
+        return json({ error: 'rate_limited' }, 429);
+      }
+      const type = sniffUpload(bytes);
+      if (type === undefined) {
+        return json({ error: 'unsupported_file' }, 400);
+      }
+      const pending = await storefront.blobs.usage(owner, 'upload');
+      if (pending + bytes.length > MAX_PENDING_UPLOAD_BYTES) {
+        return json({ error: 'uploads_full', max: MAX_PENDING_UPLOAD_BYTES }, 409);
+      }
+      const blob = await storefront.blobs.put(owner, 'upload', bytes, type, now());
+      return json({ id: blob.id, size: blob.size, type, sha256: blob.sha256 }, 200);
+    }
+    return json({ error: 'not_found' }, 404);
   };
 
   /** The QR code routes (3): list, create, rename, archive and restore. */
@@ -963,12 +1058,15 @@ export function createAdminApi(
     if (!url.pathname.startsWith(ADMIN_PREFIX)) {
       return undefined;
     }
-    const body = request.method === 'GET' ? '' : await request.text();
+    // A file's body is its raw bytes (5.2): its NIP-98 payload hashes the bytes, not text.
+    const binary = request.method === 'POST' && BINARY_PATHS.includes(url.pathname);
+    const bytes = binary ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
+    const body = request.method === 'GET' || binary ? '' : await request.text();
     const auth = checkNip98({
       header: request.headers.get('authorization'),
       method: request.method,
       publicUrl: `${publicBase}${url.pathname}${url.search}`,
-      body,
+      body: binary ? bytes : body,
       now: now(),
     });
     if (!auth.ok) {
@@ -1064,6 +1162,15 @@ export function createAdminApi(
         return json({ error: 'inactive' }, 409);
       }
       return slugRoute(storefront, owner, request.method, body, clientAddress);
+    }
+    if (
+      url.pathname === '/v1/admin/media' ||
+      url.pathname.startsWith('/v1/admin/media/') ||
+      url.pathname === '/v1/admin/uploads'
+    ) {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : mediaRoute(storefront, store, request.method, url.pathname, bytes);
     }
     if (url.pathname === '/v1/admin/qr-codes' || url.pathname.startsWith('/v1/admin/qr-codes/')) {
       return storefront === undefined

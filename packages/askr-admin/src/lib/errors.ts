@@ -39,6 +39,15 @@ const CODES: Readonly<Record<string, string>> = {
     'This secret key was replaced, so it opens no store. Sign in with the new key; if you did not replace it, take your store back with "Lost your secret key?" on the sign-in page.',
   read_failed: "Your store's settings could not be read just now. Retry in a moment.",
   not_ready: "Your store's catalog is still loading on the server. Retry in a minute.",
+  media_in_use:
+    'This image is still used by a product or as your logo. Remove it there first, then delete it.',
+  not_an_image: 'That file is not an image we can read. Use a JPEG, PNG or WebP photo.',
+  media_full:
+    'Your plan has no room for more images. Delete ones you no longer use, or choose a bigger plan.',
+  unsupported_file:
+    'That file type is not supported. Use a photo (JPEG, PNG, WebP), a PDF, a spreadsheet (XLSX, CSV) or text.',
+  uploads_full:
+    'Too many files are waiting to be imported. Finish or discard the import in progress, then retry.',
   too_many_qr_codes:
     'Your plan has no room for another QR code. Archive one you no longer use, or choose a bigger plan.',
   slug_refused:

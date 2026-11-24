@@ -508,6 +508,115 @@ create table storefront_reports (
   created_at bigint not null
 );
 create index storefront_reports_owner on storefront_reports (owner, created_at);
+
+-- A store's id in media URLs (5.6, M12): random, never changes, so links survive an owner move.
+-- Given on the first media upload.
+alter table stores add column public_id text unique;
+
+-- Files kept in Postgres as 1 MiB chunks (5.6): import uploads and encoded media. A store's
+-- delete or owner move cascades to them.
+create table blobs (
+  id text primary key,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  kind text not null check (kind in ('upload', 'media')),
+  size bigint not null,
+  sha256 text not null,
+  -- An upload's declared type, sniffed from its first bytes; null for media (always WebP).
+  content_type text,
+  created_at bigint not null
+);
+create index blobs_owner on blobs (owner, kind);
+create table blob_chunks (
+  blob_id text not null references blobs (id) on delete cascade,
+  seq integer not null,
+  data bytea not null,
+  primary key (blob_id, seq)
+);
+
+-- Product images and logos the server encoded itself (5.6): one blob per store and hash, no
+-- sharing between stores, so a store's storage is the sum of its rows.
+create table media (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  sha256 text not null,
+  blob_id text not null references blobs (id) on delete cascade,
+  bytes bigint not null,
+  width integer not null,
+  height integer not null,
+  created_at bigint not null,
+  primary key (owner, sha256)
+);
+
+-- Import jobs (5.3): leased on their own row, fenced by holder and attempt.
+create table imports (
+  id text primary key,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  status text not null check (status in
+    ('queued', 'running', 'ready', 'failed', 'applied', 'discarded', 'expired')),
+  uploads text[] not null,
+  lease_holder text,
+  lease_until bigint,
+  attempt integer not null default 0,
+  error text,
+  created_at bigint not null,
+  expires_at bigint not null,
+  draft jsonb,
+  cost numeric(20, 9) not null default 0
+);
+create index imports_owner on imports (owner, created_at);
+create index imports_claim on imports (status, created_at);
+
+-- The job budget (5.8), apart from the chat budget: what jobs spent and hold per store per day.
+create table job_days (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  day integer not null,
+  spent numeric(20, 9) not null default 0,
+  reserved numeric(20, 9) not null default 0,
+  primary key (owner, day)
+);
+-- One reservation per job attempt (N20); the sweep settles it in full past its deadline.
+create table job_reservations (
+  job_id text not null,
+  attempt integer not null,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  kind text not null check (kind in ('import', 'translation')),
+  amount numeric(20, 9) not null,
+  day integer not null,
+  deadline bigint not null,
+  primary key (job_id, attempt)
+);
+
+-- Translation jobs (7): one pending per store and language.
+create table translation_jobs (
+  id text primary key,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  lang text not null,
+  status text not null check (status in ('queued', 'running', 'done', 'failed')),
+  lease_holder text,
+  lease_until bigint,
+  attempt integer not null default 0,
+  cost numeric(20, 9) not null default 0,
+  created_at bigint not null
+);
+create unique index translation_jobs_pending on translation_jobs (owner, lang)
+  where status in ('queued', 'running');
+-- Machine translations by content hash; swept when no item uses the hash any more.
+create table translations (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  lang text not null,
+  content_hash text not null,
+  text text not null,
+  created_at bigint not null,
+  primary key (owner, lang, content_hash)
+);
+-- The merchant's own translations and reviews: never swept (m7).
+create table translation_overrides (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  lang text not null,
+  content_hash text not null,
+  text text not null,
+  reviewed_at bigint not null,
+  primary key (owner, lang, content_hash)
+);
 `,
   },
 ];
