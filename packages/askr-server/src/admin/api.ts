@@ -191,6 +191,17 @@ const UnstrictRequestSchema = z.object({
 });
 
 const SlugRequestSchema = z.object({ slug: z.string().max(64) });
+const QR_LABEL_CHARS = 40;
+const QrLabelSchema = z.object({
+  label: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((label) => [...label].length <= QR_LABEL_CHARS),
+});
+const QR_PATH_RE = /^\/v1\/admin\/qr-codes\/([a-z2-7]{8})(?:\/(archive|restore))?$/;
+/** QR code stats look back this far (3). */
+const QR_STATS_DAYS = 30;
 /** Slug claims and changes one client address may make per day (2.4). */
 const SLUG_CHANGES_PER_IP_PER_DAY = 10;
 const DAY_MS = 24 * HOUR_MS;
@@ -750,6 +761,80 @@ export function createAdminApi(
     };
   };
 
+  /** The store's QR codes with 30 days of opens and conversations, and the plan's cap (3). */
+  const qrCodesView = async (storefront: StorefrontAccess, owner: string) => {
+    const limits = await storefront.directory.storeLimits(owner);
+    const codes = await storefront.directory.qrCodes(owner, now() - QR_STATS_DAYS * 24 * 60 * 60);
+    return {
+      max: limits?.maxQrCodes ?? 0,
+      codes: codes.map((code) => ({ ...code, url: `${publicBase}/q/${code.id}` })),
+    };
+  };
+
+  /** The QR code routes (3): list, create, rename, archive and restore. */
+  const qrRoute = async (
+    storefront: StorefrontAccess,
+    store: StoreRecord,
+    method: string,
+    pathname: string,
+    body: string,
+  ): Promise<Response> => {
+    const { owner } = store;
+    if (method === 'GET' && pathname === '/v1/admin/qr-codes') {
+      return json(await qrCodesView(storefront, owner), 200);
+    }
+    const limits = await storefront.directory.storeLimits(owner);
+    // A pending store has no plan, so no codes to make or bring back.
+    if (limits === undefined || store.status !== 'active') {
+      return json({ error: 'inactive' }, 409);
+    }
+    const match = QR_PATH_RE.exec(pathname);
+    if (method === 'POST' && pathname === '/v1/admin/qr-codes') {
+      const parsed = QrLabelSchema.safeParse(parseJson(body));
+      if (!parsed.success) {
+        return json({ error: 'bad_request' }, 400);
+      }
+      const created = await storefront.directory.createQrCode(
+        owner,
+        parsed.data.label,
+        limits.maxQrCodes,
+        now(),
+      );
+      if (created === 'limit') {
+        return json({ error: 'too_many_qr_codes', max: limits.maxQrCodes }, 409);
+      }
+      return json(await qrCodesView(storefront, owner), 200);
+    }
+    const [, id = '', action] = match ?? [];
+    if (match !== null && method === 'PUT' && action === undefined) {
+      const parsed = QrLabelSchema.safeParse(parseJson(body));
+      if (!parsed.success) {
+        return json({ error: 'bad_request' }, 400);
+      }
+      if (!(await storefront.directory.renameQrCode(owner, id, parsed.data.label))) {
+        return json({ error: 'not_found' }, 404);
+      }
+      return json(await qrCodesView(storefront, owner), 200);
+    }
+    if (match !== null && method === 'POST' && action !== undefined) {
+      const result = await storefront.directory.setQrCodeArchived(
+        owner,
+        id,
+        action === 'archive',
+        limits.maxQrCodes,
+        now(),
+      );
+      if (result === 'missing') {
+        return json({ error: 'not_found' }, 404);
+      }
+      if (result === 'limit') {
+        return json({ error: 'too_many_qr_codes', max: limits.maxQrCodes }, 409);
+      }
+      return json(await qrCodesView(storefront, owner), 200);
+    }
+    return json({ error: 'not_found' }, 404);
+  };
+
   /** `PUT` / `DELETE /v1/admin/storefront/slug` (2.4): claim, change or let go of the slug. */
   const slugRoute = async (
     storefront: StorefrontAccess,
@@ -921,6 +1006,11 @@ export function createAdminApi(
         return json({ error: 'inactive' }, 409);
       }
       return slugRoute(storefront, owner, request.method, body, clientAddress);
+    }
+    if (url.pathname === '/v1/admin/qr-codes' || url.pathname.startsWith('/v1/admin/qr-codes/')) {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : qrRoute(storefront, store, request.method, url.pathname, body);
     }
     if (route === 'POST /v1/admin/store/events') {
       return storeEvents(store, body);

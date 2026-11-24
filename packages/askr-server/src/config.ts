@@ -22,6 +22,13 @@ export const DEFAULT_TURN_RESERVE_USD = '0.25';
  * per-session limit alone does not bound one person.
  */
 export const DEFAULT_MESSAGES_PER_IP_PER_DAY = 100;
+/**
+ * Asks per visitor IP per store per UTC day on a ticket a QR code opened (M13), in place of the
+ * cross-store cap: a restaurant's guests share its Wi-Fi. A visitor's QR asks across every store
+ * stop at the total.
+ */
+export const DEFAULT_ENTRY_ASKS_PER_IP_PER_DAY = 400;
+export const DEFAULT_ENTRY_ASKS_PER_IP_PER_DAY_TOTAL = 1_000;
 
 /** A USD amount from the environment: a plain decimal above zero, checked at start, not on the first ask. */
 export function positiveUsd(name: string, value: string): string {
@@ -398,6 +405,8 @@ export interface ServeConfig {
   reserveUsd: string;
   maxTokens: number;
   messagesPerIpPerDay: number;
+  entryAsksPerIpPerDay: number;
+  entryAsksPerIpPerDayTotal: number;
 }
 
 /**
@@ -470,7 +479,23 @@ export function serveConfigFromEnv(rawEnv: Env): ServeConfig {
     'ASKR_MESSAGES_PER_IP_PER_DAY',
     env.ASKR_MESSAGES_PER_IP_PER_DAY ?? String(DEFAULT_MESSAGES_PER_IP_PER_DAY),
   );
-  return { model, price, reserveUsd, maxTokens, messagesPerIpPerDay };
+  const entryAsksPerIpPerDay = positiveInteger(
+    'ASKR_ENTRY_ASKS_PER_IP_PER_DAY',
+    env.ASKR_ENTRY_ASKS_PER_IP_PER_DAY ?? String(DEFAULT_ENTRY_ASKS_PER_IP_PER_DAY),
+  );
+  const entryAsksPerIpPerDayTotal = positiveInteger(
+    'ASKR_ENTRY_ASKS_PER_IP_PER_DAY_TOTAL',
+    env.ASKR_ENTRY_ASKS_PER_IP_PER_DAY_TOTAL ?? String(DEFAULT_ENTRY_ASKS_PER_IP_PER_DAY_TOTAL),
+  );
+  return {
+    model,
+    price,
+    reserveUsd,
+    maxTokens,
+    messagesPerIpPerDay,
+    entryAsksPerIpPerDay,
+    entryAsksPerIpPerDayTotal,
+  };
 }
 
 /** A failed call's kind with no content (4.4): "LlmError 503", or the error's name. */
@@ -547,6 +572,8 @@ export function workerSettings(
   reserveUsd: string;
   maxTokens: number;
   messagesPerIpPerDay: number;
+  entryAsksPerIpPerDay: number;
+  entryAsksPerIpPerDayTotal: number;
 } {
   const provider = providerFor(config.model, fetch, log);
   const fallbacks = config.model.kind === 'openrouter' ? config.model.fallbacks : [];
@@ -557,5 +584,7 @@ export function workerSettings(
     reserveUsd: config.reserveUsd,
     maxTokens: config.maxTokens,
     messagesPerIpPerDay: config.messagesPerIpPerDay,
+    entryAsksPerIpPerDay: config.entryAsksPerIpPerDay,
+    entryAsksPerIpPerDayTotal: config.entryAsksPerIpPerDayTotal,
   };
 }

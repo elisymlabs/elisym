@@ -13,6 +13,8 @@ export interface RouteHandlers {
   adminPages?: ((input: GatewayRequest) => Response | undefined) | undefined;
   admin: (input: GatewayRequest) => Promise<Response | undefined>;
   storeDocs: (input: GatewayRequest) => Promise<Response | undefined>;
+  /** `GET /q/<id>`, a QR code's printed link (3); undefined for other paths. */
+  qr?: ((input: GatewayRequest) => Promise<Response | undefined>) | undefined;
   /** The public storefront API (2.5); undefined for other paths. */
   storefrontApi?: ((input: GatewayRequest) => Promise<Response | undefined>) | undefined;
   /** Stripe's webhook (`POST /v1/stripe/webhook`); undefined for other paths. */
@@ -36,6 +38,7 @@ export function composeHandler(
     (await handlers.admin(input)) ??
     (await handlers.storeDocs(input)) ??
     (await handlers.storefrontApi?.(input)) ??
+    (await handlers.qr?.(input)) ??
     (await handlers.stripeWebhook?.(input.request)) ??
     handlers.gateway(input);
 }
@@ -58,6 +61,7 @@ export interface RoutesDeps extends Pick<
   adminPages?: (input: GatewayRequest) => Response | undefined;
   storeDocs: (input: GatewayRequest) => Promise<Response | undefined>;
   storefrontApi?: (input: GatewayRequest) => Promise<Response | undefined>;
+  qr?: (input: GatewayRequest) => Promise<Response | undefined>;
   gateway: (input: GatewayRequest) => Promise<Response>;
   now?: () => number;
   log: (message: string) => void;
@@ -105,6 +109,7 @@ export function createRoutes(deps: RoutesDeps): {
     admin,
     storeDocs: deps.storeDocs,
     storefrontApi: deps.storefrontApi,
+    qr: deps.qr,
     stripeWebhook: createStripeWebhook(billing),
     gateway: deps.gateway,
   });

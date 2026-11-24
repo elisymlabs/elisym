@@ -10,7 +10,7 @@ import { HEX_PUBKEY_RE } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import * as z from 'zod';
-import { CLIENT_HEX_LENGTH, CLIENT_TAG } from '../constants';
+import { CLIENT_HEX_LENGTH, CLIENT_TAG, SRC_TAG, STOREFRONT_TAG } from '../constants';
 import type { ServerState } from '../state/types';
 import type { StoreSide } from '../worker/catalog-loader';
 import { WindowLimiter, ipKey, personKey } from './limits';
@@ -85,7 +85,10 @@ function schemaFile(
 const SessionRequestSchema = z.object({
   store: z.string().regex(HEX_PUBKEY_RE),
   visitor: z.string().regex(HEX_PUBKEY_RE),
+  /** The QR code the visitor came by (3); anything else is ignored, never refused. */
+  src: z.string().max(64).optional(),
 });
+const SRC_RE = /^[a-z2-7]{8}$/;
 
 const ClickRequestSchema = z.object({
   ticket: z.object({
@@ -124,6 +127,8 @@ export interface GatewayDeps {
    * on, a slug is set and it is not taken down (2.4). Absent: no store has one.
    */
   storefrontBaseFor?: (owner: string) => string | undefined;
+  /** The store an active QR code belongs to (3); absent: no `src` is put in tickets. */
+  qrCodeOwner?: (id: string) => Promise<string | undefined>;
   now?: () => number;
 }
 
@@ -265,7 +270,7 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
     }
-    const { store: owner, visitor } = parsed.data;
+    const { store: owner, visitor, src } = parsed.data;
     // Refusals are readable by the page (no data, no credentials), so the widget shows its unavailable state instead of retrying.
     const requestOrigin = request.headers.get('origin') ?? undefined;
     const nowSecs = now();
@@ -314,7 +319,18 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
         origin,
       );
     }
+    // After the per-IP limiter and the store checks (M13): a `src` costs a lookup only then, and
+    // counts only as an active code of this very store.
+    const codeOwner =
+      src !== undefined && SRC_RE.test(src) ? await deps.qrCodeOwner?.(src) : undefined;
+    const entry = codeOwner !== undefined && codeOwner === owner ? src : undefined;
     const template = buildTicket({ visitor, store: owner, now: nowSecs });
+    if (entry !== undefined) {
+      template.tags.push([SRC_TAG, entry]);
+    }
+    if (origin === STOREFRONT_ORIGIN && !config.origins.includes(origin)) {
+      template.tags.push([STOREFRONT_TAG, '1']);
+    }
     // The worker counts asks per client per day across sessions and stores (anti-abuse per person).
     template.tags.push([
       CLIENT_TAG,

@@ -20,6 +20,8 @@ import type { NostrEvent } from 'nostr-tools';
 import {
   CLIENT_HEX_LENGTH,
   CLIENT_TAG,
+  SRC_TAG,
+  STOREFRONT_TAG,
   CONNECTION_TIMEOUT_MS,
   LEASE_RENEW_MS,
   LEASE_TTL_SECS,
@@ -98,6 +100,14 @@ export function cappedProvider(
   };
 }
 
+const SRC_RE = /^[a-z2-7]{8}$/;
+
+/** The QR code a G-signed ticket names (3); the gateway put it there only for an active code. */
+function srcOf(ticket: NostrEvent): string | undefined {
+  const value = ticket.tags.find((tag) => tag[0] === SRC_TAG)?.[1];
+  return value !== undefined && SRC_RE.test(value) ? value : undefined;
+}
+
 export interface WorkerDeps {
   relayUrl: string;
   state: ServerState;
@@ -125,6 +135,9 @@ export interface WorkerDeps {
    * ticket) per UTC day across sessions and stores; absent means no such limit.
    */
   messagesPerIpPerDay?: number;
+  /** Asks per client per store, and in all, per UTC day on a QR code's ticket (M13). */
+  entryAsksPerIpPerDay?: number;
+  entryAsksPerIpPerDayTotal?: number;
   /** max_tokens per model call, thinking included; runTurn's default when absent. */
   maxTokens?: number;
   /** Where store schemas are persisted and storefronts found (4.1, 2.3); none: neither. */
@@ -611,7 +624,12 @@ export class Worker {
     if (perDay === undefined || key === undefined || !CLIENT_RE.test(key)) {
       return undefined;
     }
-    return { key, day: utcDay(ticket.created_at), perDay };
+    const { entryAsksPerIpPerDay: perStore, entryAsksPerIpPerDayTotal: total } = this.deps;
+    const entry =
+      srcOf(ticket) !== undefined && perStore !== undefined && total !== undefined
+        ? { perStore, total }
+        : undefined;
+    return { key, day: utcDay(ticket.created_at), perDay, ...(entry ? { entry } : {}) };
   }
 
   private async handleAsk(
@@ -752,9 +770,18 @@ export class Worker {
           wrap,
           spent,
           this.now(),
+          srcOf(ask.ticket),
         )
       ) {
         await this.publish(wrap);
+        // An answer in a storefront session shows someone runs the store (S3).
+        if (ask.ticket.tags.some((tag) => tag[0] === STOREFRONT_TAG && tag[1] === '1')) {
+          this.deps.side?.touch?.(store.owner, this.now()).catch((error: unknown) => {
+            this.log(
+              `storefront touch failed: ${error instanceof Error ? error.message : 'unknown'}`,
+            );
+          });
+        }
       } else if (await this.deps.state.failAsk(session, ask.ask_id, attemptId, epoch, spent)) {
         // Past the deadline: the visitor was told to retry, so the late answer is dropped, its spend kept.
         await this.refuse(store, session, ask.ask_id, 'error');

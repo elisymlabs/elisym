@@ -137,6 +137,7 @@ export function storeOf(row: StoreRow, vault: KeyVault): StoreRecord {
     ...(row.slug !== null && row.storefront_takedown_at === null
       ? { storefrontSlug: row.slug }
       : {}),
+    ...(row.storefront_takedown_at === null ? {} : { storefrontTakenDown: true as const }),
   };
 }
 
@@ -486,12 +487,25 @@ export class PgState implements ServerState {
       return { reason: 'quota' };
     }
     if (client !== undefined) {
-      const [clientQuota] = await tx.query<{ used: number }>(
-        'select used from ip_days where client = $1 and day = $2 for update',
+      const [clientQuota] = await tx.query<{ used: number; src_asks: number }>(
+        'select used, src_asks from ip_days where client = $1 and day = $2 for update',
         [client.key, client.day],
       );
-      if ((clientQuota?.used ?? 0) >= client.perDay) {
-        return { reason: 'quota' };
+      if (client.entry === undefined) {
+        if ((clientQuota?.used ?? 0) >= client.perDay) {
+          return { reason: 'quota' };
+        }
+      } else {
+        const [storeQuota] = await tx.query<{ asks: number }>(
+          'select asks from ip_store_days where client = $1 and owner = $2 and day = $3 for update',
+          [client.key, row.owner, client.day],
+        );
+        if (
+          (storeQuota?.asks ?? 0) >= client.entry.perStore ||
+          (clientQuota?.src_asks ?? 0) >= client.entry.total
+        ) {
+          return { reason: 'quota' };
+        }
       }
     }
     const room = await this.room(tx, row.owner, tier, now);
@@ -515,11 +529,23 @@ export class PgState implements ServerState {
        on conflict (assistant, visitor, day) do update set used = session_days.used + 1`,
       [session.assistant, session.visitor, day],
     );
-    if (client !== undefined) {
+    if (client !== undefined && client.entry === undefined) {
       await tx.query(
         `insert into ip_days (client, day, used) values ($1, $2, 1)
          on conflict (client, day) do update set used = ip_days.used + 1`,
         [client.key, client.day],
+      );
+    }
+    if (client?.entry !== undefined) {
+      await tx.query(
+        `insert into ip_days (client, day, used, src_asks) values ($1, $2, 0, 1)
+         on conflict (client, day) do update set src_asks = ip_days.src_asks + 1`,
+        [client.key, client.day],
+      );
+      await tx.query(
+        `insert into ip_store_days (client, owner, day, asks) values ($1, $2, $3, 1)
+         on conflict (client, owner, day) do update set asks = ip_store_days.asks + 1`,
+        [client.key, row.owner, client.day],
       );
     }
     return { attemptId, reservedUsd };
@@ -670,6 +696,7 @@ export class PgState implements ServerState {
     answerWrap: NostrEvent,
     spentUsd: string,
     now: number,
+    src?: string,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       // The session row first: a drop of this session (a new session, the sweep) holds it before the asks.
@@ -701,7 +728,7 @@ export class PgState implements ServerState {
         sessionData(session),
       ]);
       await this.settle(tx, attemptId, spentUsd);
-      await this.countConversation(tx, session, now);
+      await this.countConversation(tx, session, now, src);
       await countActivity(tx, session.owner, now, 'answers');
       return true;
     });
@@ -718,6 +745,7 @@ export class PgState implements ServerState {
     tx: Queryable,
     session: SessionState,
     now: number,
+    src: string | undefined,
   ): Promise<void> {
     const first = await tx.query(
       'update sessions set counted = true where id = $1 and not counted returning 1',
@@ -732,6 +760,16 @@ export class PgState implements ServerState {
       [session.owner],
     );
     await countActivity(tx, session.owner, now, 'conversations');
+    if (src !== undefined) {
+      // Only a code of this store counts: the gateway checked it, this keeps the rows honest.
+      await tx.query(
+        `insert into qr_code_days (owner, qr_code_id, day, conversations)
+         select $1, id, $3, 1 from qr_codes where id = $2 and owner = $1
+         on conflict (qr_code_id, day) do update
+           set conversations = qr_code_days.conversations + 1`,
+        [session.owner, src, utcDay(now)],
+      );
+    }
   }
 
   async failAsk(

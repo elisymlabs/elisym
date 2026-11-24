@@ -38,6 +38,8 @@ export interface StoreRecord {
   tier: Tier | undefined;
   /** The storefront slug, when set and not taken down (2.4). */
   storefrontSlug?: string;
+  /** Set when the operator took the storefront down (2.6): its QR codes lead nowhere too. */
+  storefrontTakenDown?: true;
 }
 
 /** A store this worker holds the lease on (5.8), with the lease's epoch. */
@@ -87,6 +89,11 @@ export interface ClientQuota {
    */
   day: number;
   perDay: number;
+  /**
+   * A ticket a QR code opened (M13): the asks count per (client, store) against `perStore`
+   * instead of `perDay`, and across stores against `total`.
+   */
+  entry?: { perStore: number; total: number };
 }
 
 /**
@@ -190,6 +197,8 @@ export interface ServerState {
     answerWrap: NostrEvent,
     spentUsd: string,
     now: number,
+    /** The QR code the ask's ticket names: a first answer counts as its conversation (3). */
+    src?: string,
   ): Promise<boolean>;
   /**
    * Conditional transition `running` (attempt, epoch) to `failed`, settling

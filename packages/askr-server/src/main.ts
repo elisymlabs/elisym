@@ -26,6 +26,7 @@ import { migrate } from './db/migrations';
 import { createPgDb } from './db/pg';
 import { createGateway } from './gateway/gateway';
 import { serveGateway } from './gateway/http';
+import { createQrRoute } from './gateway/qr';
 import { createRoutes } from './gateway/routes';
 import { createStoreDocs, statusFromDirectory } from './gateway/store-docs-http';
 import { createStorefrontApi } from './gateway/storefront';
@@ -130,6 +131,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       recordSchema: (owner, catalogKey, reading) =>
         storefrontDirectory.recordSchema(owner, catalogKey, reading),
       sweep: (now) => storefrontDirectory.sweep(now),
+      touch: (owner, now) => storefrontDirectory.touchStorefront(owner, now),
     },
     log,
   });
@@ -215,6 +217,17 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     isUnservable: (owner) => worker.isUnservable(owner),
     sideFor: (owner) => worker.sides.get(owner),
     storefrontBaseFor: (owner) => catalogs.get(owner)?.storefrontBase,
+    qrCodeOwner: async (id) => (await storefrontDirectory.activeQrCode(id))?.owner,
+  });
+  const qr = createQrRoute({
+    activeQrCode: (id) => storefrontDirectory.activeQrCode(id),
+    store: (owner) => state.store(owner),
+    configFor: (owner) => catalogs.get(owner)?.config,
+    verifiedOrigins: (owner) => storefrontDirectory.verifiedOrigins(owner),
+    recordOpen: (owner, id, ipHash, now) =>
+      storefrontDirectory.recordQrOpen(owner, id, ipHash, now),
+    touch: (owner, now) => storefrontDirectory.touchStorefront(owner, now),
+    secretKey: gatewaySecretKey,
   });
   const storefrontApi = createStorefrontApi({
     lookupSlug: (slug, now) => storefrontDirectory.lookupSlug(slug, now),
@@ -254,6 +267,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     ...(adminPages === undefined ? {} : { adminPages }),
     storeDocs,
     storefrontApi,
+    qr,
     gateway,
     log,
   });

@@ -70,7 +70,21 @@ describe('serveConfigFromEnv: the model and turn budget the server starts with',
       reserveUsd: '0.25',
       maxTokens: 2_048,
       messagesPerIpPerDay: 100,
+      entryAsksPerIpPerDay: 400,
+      entryAsksPerIpPerDayTotal: 1_000,
     });
+  });
+
+  it('the QR code ask allowance per store and in all come from the environment (M13)', () => {
+    const config = serveConfigFromEnv({
+      ...ANTHROPIC_ENV,
+      ASKR_ENTRY_ASKS_PER_IP_PER_DAY: '50',
+      ASKR_ENTRY_ASKS_PER_IP_PER_DAY_TOTAL: '120',
+    });
+    expect([config.entryAsksPerIpPerDay, config.entryAsksPerIpPerDayTotal]).toEqual([50, 120]);
+    expect(() =>
+      serveConfigFromEnv({ ...ANTHROPIC_ENV, ASKR_ENTRY_ASKS_PER_IP_PER_DAY: '0' }),
+    ).toThrow();
   });
 
   it('ASKR_MESSAGES_PER_IP_PER_DAY sets the per-IP daily ask limit, a whole number above zero', () => {

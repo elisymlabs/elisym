@@ -58,5 +58,10 @@ export const ORIGINS_NOTE_EVERY_SECS = 6 * 60 * 60;
 
 /** The ticket tag naming the visitor's client for the worker's per-IP daily ask limit. */
 export const CLIENT_TAG = 'client';
+/** The ticket tag naming the QR code the visitor came by (3): set only for an active one. */
+export const SRC_TAG = 'src';
+/** The ticket tag of a session the storefront opened (S3): its answers keep the slug. */
+export const STOREFRONT_TAG = 'sf';
+
 /** Hex characters of the client tag: 128 bits of the gateway's keyed hash. */
 export const CLIENT_HEX_LENGTH = 32;

@@ -39,6 +39,8 @@ const CODES: Readonly<Record<string, string>> = {
     'This secret key was replaced, so it opens no store. Sign in with the new key; if you did not replace it, take your store back with "Lost your secret key?" on the sign-in page.',
   read_failed: "Your store's settings could not be read just now. Retry in a moment.",
   not_ready: "Your store's catalog is still loading on the server. Retry in a minute.",
+  too_many_qr_codes:
+    'Your plan has no room for another QR code. Archive one you no longer use, or choose a bigger plan.',
   slug_refused:
     'This page address cannot be used. Pick another: 3 to 40 lowercase letters, digits and hyphens.',
   proof_running:

@@ -22,6 +22,8 @@ export interface StoreSideState {
   storedSchema: (owner: string) => Promise<StoredSchema>;
   /** Persist a newly accepted schema and new sticky strict names. */
   recordSchema: (owner: string, catalogKey: string, reading: SchemaReading) => Promise<void>;
+  /** A sign that someone runs the store (S3), throttled by the store. */
+  touch?: (owner: string, now: number) => Promise<void>;
   /** The storefront's periodic cleanup (2.4, 3); the owners whose slug it released. */
   sweep?: (now: number) => Promise<string[]>;
 }

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { STOREFRONT_ORIGIN } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
 import type { Db, Queryable } from '../db/db';
@@ -102,6 +103,24 @@ function limitsOf(row: LimitsRow): StorefrontLimits {
     jobBudgetUsd: row.job_budget_usd,
     mediaBytes: row.media_bytes,
   };
+}
+
+/** A QR code as its admin lists it (3). */
+export interface QrCodeView {
+  id: string;
+  label: string;
+  createdAt: number;
+  archivedAt: number | null;
+  opens: number;
+  conversations: number;
+}
+
+/** A QR code id: 8 base32 characters, printed on paper for good (3). */
+export const QR_CODE_ID_RE = /^[a-z2-7]{8}$/;
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
+
+function qrCodeId(): string {
+  return [...randomBytes(8)].map((byte) => BASE32[byte % 32] ?? 'a').join('');
 }
 
 /** A slug's storefront page (2.3). */
@@ -566,6 +585,152 @@ export class StorefrontDirectory {
         entry.released_at + SLUG_HOLD_SECS,
       ]);
     }
+  }
+
+  /** A store's QR codes (3), each with its opens and conversations since `since`. */
+  async qrCodes(owner: string, since: number): Promise<QrCodeView[]> {
+    const rows = await this.db.query<{
+      id: string;
+      label: string;
+      created_at: number;
+      archived_at: number | null;
+      opens: number;
+      conversations: number;
+    }>(
+      `select c.id, c.label, c.created_at, c.archived_at,
+         coalesce(sum(d.opens), 0)::int as opens,
+         coalesce(sum(d.conversations), 0)::int as conversations
+       from qr_codes c left join qr_code_days d on d.qr_code_id = c.id and d.day >= $2
+       where c.owner = $1
+       group by c.id order by c.created_at, c.id`,
+      [owner, Math.floor(since / DAY_SECS)],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      label: row.label,
+      createdAt: row.created_at,
+      archivedAt: row.archived_at,
+      opens: row.opens,
+      conversations: row.conversations,
+    }));
+  }
+
+  /** A new QR code, or `limit` when the plan's active codes are all taken (Q1). */
+  async createQrCode(
+    owner: string,
+    label: string,
+    max: number,
+    now: number,
+  ): Promise<{ id: string } | 'limit'> {
+    return this.db.transaction(async (tx) => {
+      // One store's creations queue up, so two at once cannot both pass the count.
+      await tx.query('select 1 from stores where owner = $1 for update', [owner]);
+      if ((await this.activeQrCodes(tx, owner)) >= max) {
+        return 'limit' as const;
+      }
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const id = qrCodeId();
+        const inserted = await tx.query(
+          `insert into qr_codes (id, owner, label, created_at) values ($1, $2, $3, $4)
+           on conflict (id) do nothing returning 1`,
+          [id, owner, label, now],
+        );
+        if (inserted.length > 0) {
+          return { id };
+        }
+      }
+      throw new Error('no free QR code id');
+    });
+  }
+
+  async renameQrCode(owner: string, id: string, label: string): Promise<boolean> {
+    const rows = await this.db.query(
+      'update qr_codes set label = $3 where id = $1 and owner = $2 returning 1',
+      [id, owner, label],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Archive a code (its prints show "not active") or bring it back, within the plan's count.
+   * `missing` for a code that is not the store's.
+   */
+  async setQrCodeArchived(
+    owner: string,
+    id: string,
+    archived: boolean,
+    max: number,
+    now: number,
+  ): Promise<'ok' | 'missing' | 'limit'> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('select 1 from stores where owner = $1 for update', [owner]);
+      const [code] = await tx.query<{ archived_at: number | null }>(
+        'select archived_at from qr_codes where id = $1 and owner = $2',
+        [id, owner],
+      );
+      if (code === undefined) {
+        return 'missing' as const;
+      }
+      if (!archived && code.archived_at !== null && (await this.activeQrCodes(tx, owner)) >= max) {
+        return 'limit' as const;
+      }
+      await tx.query('update qr_codes set archived_at = $3 where id = $1 and owner = $2', [
+        id,
+        owner,
+        archived ? (code.archived_at ?? now) : null,
+      ]);
+      return 'ok' as const;
+    });
+  }
+
+  /** The store a code belongs to while it is active; undefined for unknown or archived ids. */
+  async activeQrCode(id: string): Promise<{ owner: string } | undefined> {
+    const [row] = await this.db.query<{ owner: string }>(
+      'select owner from qr_codes where id = $1 and archived_at is null',
+      [id],
+    );
+    return row;
+  }
+
+  /**
+   * Count an open at the redirect (3): once per IP hash per code per UTC day. True when it was
+   * the first today, which is also a sign that someone runs the store (S3).
+   */
+  async recordQrOpen(owner: string, id: string, ipHash: string, now: number): Promise<boolean> {
+    const day = Math.floor(now / DAY_SECS);
+    return this.db.transaction(async (tx) => {
+      const fresh = await tx.query(
+        `insert into qr_code_open_ips (qr_code_id, day, ip_hash) values ($1, $2, $3)
+         on conflict do nothing returning 1`,
+        [id, day, ipHash],
+      );
+      if (fresh.length === 0) {
+        return false;
+      }
+      await tx.query(
+        `insert into qr_code_days (owner, qr_code_id, day, opens) values ($1, $2, $3, 1)
+         on conflict (qr_code_id, day) do update set opens = qr_code_days.opens + 1`,
+        [owner, id, day],
+      );
+      return true;
+    });
+  }
+
+  /** The origins of a store whose site proof checked out (3), oldest proof first. */
+  async verifiedOrigins(owner: string): Promise<string[]> {
+    const rows = await this.db.query<{ origin: string }>(
+      'select origin from verified_origins where owner = $1 order by verified_at, origin',
+      [owner],
+    );
+    return rows.map((row) => row.origin);
+  }
+
+  private async activeQrCodes(tx: Queryable, owner: string): Promise<number> {
+    const [row] = await tx.query<{ count: number }>(
+      'select count(*)::int as count from qr_codes where owner = $1 and archived_at is null',
+      [owner],
+    );
+    return row?.count ?? 0;
   }
 
   /** "Report this page" (2.6): a reason and the reporter's IP hash, no content. */
