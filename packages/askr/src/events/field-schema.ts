@@ -54,7 +54,7 @@ export interface FieldSchema {
   fields: FieldDefinition[];
 }
 
-const fieldValueInput = z.object({
+const fieldValueInput = /* @__PURE__ */ z.object({
   id: z
     .string()
     .regex(FIELD_VALUE_ID_RE)
@@ -66,7 +66,7 @@ const fieldValueInput = z.object({
     .default([]),
 });
 
-const fieldInput = z
+const fieldInput = /* @__PURE__ */ z
   .object({
     name: z
       .string()
@@ -116,7 +116,7 @@ const fieldInput = z
     }
   });
 
-export const FieldSchemaInputSchema = z
+export const FieldSchemaInputSchema = /* @__PURE__ */ z
   .object({
     fields: z.array(fieldInput).max(LIMITS.MAX_SCHEMA_FIELDS),
     createdAt: z.number().int().positive().optional(),

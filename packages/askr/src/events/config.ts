@@ -82,7 +82,7 @@ export interface StorePrivateConfig {
 
 // No .url(): zod 4 checks a trimmed copy with tabs and newlines removed, and the
 // origin must equal the value as written, so the refine parses it itself.
-const httpsOrigin = z.string().refine((value) => {
+const httpsOrigin = /* @__PURE__ */ z.string().refine((value) => {
   try {
     const url = new URL(value);
     return url.protocol === 'https:' && url.origin === value;
@@ -91,7 +91,7 @@ const httpsOrigin = z.string().refine((value) => {
   }
 }, 'an https origin without a path');
 
-const hexKey = z.string().regex(HEX_PUBKEY_RE);
+const hexKey = /* @__PURE__ */ z.string().regex(HEX_PUBKEY_RE);
 
 const notStorefrontOrigin = (origin: string) => origin !== STOREFRONT_ORIGIN;
 const STOREFRONT_ORIGIN_MESSAGE = 'the storefront origin is not a store site';
@@ -470,7 +470,7 @@ export function parseConfig(
   return config;
 }
 
-const PrivateConfigSchema = z.object({
+const PrivateConfigSchema = /* @__PURE__ */ z.object({
   voice: z.string().max(LIMITS.CONFIG_VOICE_CHARS),
   instructions: z.string().max(LIMITS.CONFIG_INSTRUCTIONS_CHARS),
   notes: z.string().max(LIMITS.CONFIG_NOTES_CHARS),

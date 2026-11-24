@@ -143,3 +143,22 @@ export {
   productsFromCsv,
 } from './csv';
 export { type Nip98Input, KIND_HTTP_AUTH, nip98Header, sha256Hex } from './admin-auth';
+export {
+  type DraftAttr,
+  type DraftItem,
+  type ImportAction,
+  type RowDecisions,
+  type SourceRef,
+  type StrictEvidence,
+  DraftAttrSchema,
+  DraftItemSchema,
+  IMPORT_D_PREFIX,
+  NEGATION_MARKERS,
+  SourceRefSchema,
+  autoAcceptStrict,
+  caseFold,
+  importItemD,
+  mergeDraftItem,
+  normalizeText,
+  planImport,
+} from './import';

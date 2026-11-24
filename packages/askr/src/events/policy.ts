@@ -14,7 +14,7 @@ export interface Policy {
   createdAt: number;
 }
 
-export const PolicyInputSchema = z.object({
+export const PolicyInputSchema = /* @__PURE__ */ z.object({
   slug: z.string().regex(SLUG_RE),
   title: z.string().min(1).max(LIMITS.TITLE_CHARS),
   body: z.string().min(1).max(LIMITS.POLICY_CONTENT_CHARS),
