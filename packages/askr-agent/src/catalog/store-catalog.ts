@@ -106,7 +106,9 @@ export class StoreCatalog {
     policies: readonly Policy[],
     options: StoreCatalogOptions = {},
   ) {
-    this.schema = options.schema;
+    // An empty schema is no schema: the store reads exactly as before (N13).
+    this.schema =
+      options.schema !== undefined && options.schema.fields.length > 0 ? options.schema : undefined;
     this.storefrontBase = options.storefrontBase?.replace(/\/+$/, '');
     const byD = new Map<string, CatalogItem>();
     const otherCurrency: string[] = [];

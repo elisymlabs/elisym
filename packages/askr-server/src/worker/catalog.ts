@@ -1,7 +1,9 @@
 import {
   CONFIG_D_TAG,
   type CatalogItem,
+  FIELD_SCHEMA_D_TAG,
   KIND_CATALOG_AUTH,
+  KIND_FIELD_SCHEMA,
   KIND_CONFIG,
   KIND_POLICY,
   type Policy,
@@ -18,6 +20,7 @@ import { StoreCatalog } from '@elisym/askr-agent';
 import { KIND_DELETION, KIND_PRODUCT, newestDeletion, newestSigned } from '@elisym/commerce';
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { getPublicKey } from 'nostr-tools/pure';
+import { type SchemaReading, type StoredSchema, readSchema } from './schema';
 
 const AUTHORITY_KINDS: readonly number[] = [KIND_CATALOG_AUTH, KIND_DELETION];
 
@@ -27,7 +30,7 @@ export function ownerFilters(owner: string): Filter[] {
 }
 
 /**
- * The keys' events once the config names them: listings and policies. Their
+ * The keys' events once the config names them: listings, the field schema (4.1) and policies. Their
  * deletions are read apart, for the addresses read here only
  * (`deletionFilters`): a key's kind 5s only grow, and read whole they would
  * crowd listings out of the page cap.
@@ -39,6 +42,7 @@ export function keyFilters(
   const filters: Filter[] = [];
   if (productKey !== undefined) {
     filters.push({ kinds: [KIND_PRODUCT], authors: [productKey] });
+    filters.push({ kinds: [KIND_FIELD_SCHEMA], authors: [productKey], '#d': [FIELD_SCHEMA_D_TAG] });
   }
   if (policyKey !== undefined) {
     filters.push({ kinds: [KIND_POLICY], authors: [policyKey] });
@@ -49,7 +53,7 @@ export function keyFilters(
 /** Addresses per deletion filter: keeps each REQ well under the relay's message size limit. */
 const DELETION_ADDRESSES_PER_FILTER = 100;
 
-/** The deletions of the listings and policies in `events`, by their own authors only. */
+/** The deletions of the listings, the schema and policies in `events`, by their own authors only. */
 export function deletionFilters(
   events: readonly NostrEvent[],
   productKey: string | undefined,
@@ -58,7 +62,8 @@ export function deletionFilters(
   const byAuthor = new Map<string, Set<string>>();
   for (const event of events) {
     const kindOk =
-      (event.kind === KIND_PRODUCT && event.pubkey === productKey) ||
+      ((event.kind === KIND_PRODUCT || event.kind === KIND_FIELD_SCHEMA) &&
+        event.pubkey === productKey) ||
       (event.kind === KIND_POLICY && event.pubkey === policyKey);
     const d = tagValue(event, 'd');
     if (!kindOk || d === undefined) {
@@ -130,6 +135,22 @@ export function storeConfig(
   return deletion && deletion.created_at >= event.created_at ? undefined : parseConfig(event);
 }
 
+/** What the server knows about a store beyond its events: its schema state and storefront. */
+export interface StoreExtras {
+  /** The schema state the database holds (4.1); none reads as nothing stored yet. */
+  storedSchema?: StoredSchema;
+  /** `https://askr.elisym.network/s/<slug>` when the storefront is live (2.3). */
+  storefrontBase?: string;
+}
+
+/** A store's catalog with its effective schema (4.1). */
+export interface BuiltStore {
+  catalog: StoreCatalog;
+  schema: SchemaReading;
+  /** The catalog key the owner authorizes now: the only one whose schema counts. */
+  productKey: string | undefined;
+}
+
 /**
  * Build a store's catalog from everything read for it (5.1): the config must
  * name this worker's assistant key; listings and policies come only from keys
@@ -149,6 +170,18 @@ export function buildStoreCatalog(
    */
   maxProducts?: number,
 ): StoreCatalog | undefined {
+  return buildStore(events, owner, assistantSecretKey, now, maxProducts)?.catalog;
+}
+
+/** `buildStoreCatalog` with the effective schema read too, for the server's state (4.1). */
+export function buildStore(
+  events: readonly NostrEvent[],
+  owner: string,
+  assistantSecretKey: Uint8Array,
+  now: number,
+  maxProducts?: number,
+  extras: StoreExtras = {},
+): BuiltStore | undefined {
   const config = storeConfig(events, owner, now);
   if (!config || config.assistant !== getPublicKey(assistantSecretKey)) {
     return undefined;
@@ -190,12 +223,23 @@ export function buildStoreCatalog(
   // The admin refuses a policy past the cap; one published with the store's own key or by a
   // connector reaches the relay anyway, so only the ones `policiesInUse` keeps are used.
   const usedPolicies = policiesInUse(policies);
-  return new StoreCatalog(
+  const schema = readSchema(
+    events,
+    keys.productKey,
+    extras.storedSchema ?? { stickyStrictNames: [] },
+    now,
+  );
+  const catalog = new StoreCatalog(
     config,
     decryptPrivateConfig(config, assistantSecretKey),
     indexed,
     usedPolicies,
+    {
+      schema: schema.schema,
+      ...(extras.storefrontBase === undefined ? {} : { storefrontBase: extras.storefrontBase }),
+    },
   );
+  return { catalog, schema, productKey: keys.productKey };
 }
 
 /** Whether `address` (`30402:<key>:<d>`) is a listing in this cached catalog. */

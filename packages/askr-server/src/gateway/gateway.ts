@@ -6,6 +6,7 @@ import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import * as z from 'zod';
 import { CLIENT_HEX_LENGTH, CLIENT_TAG } from '../constants';
 import type { ServerState } from '../state/types';
+import type { StoreSide } from '../worker/catalog-loader';
 import { WindowLimiter, ipKey, personKey } from './limits';
 import { type EarlierWidget, type WidgetBundle, pinnedIdOf } from './widget';
 
@@ -36,6 +37,44 @@ const WIDGET_MAX_AGE_SECS = 300;
 const PINNED_WIDGET_MAX_AGE_SECS = 365 * 24 * 60 * 60;
 /** Where the admin reads the current bundle's pinned path and SRI value (6, 7.3). */
 export const WIDGET_INFO_PATH = '/v1/widget';
+/** `GET /v1/schema/<owner>/<schemaHash>`: a store's effective schema by its hash (4.1). */
+const SCHEMA_PATH_RE = /^\/v1\/schema\/([0-9a-f]{64})\/([0-9a-f]{64})$/;
+const SCHEMA_MAX_AGE_SECS = 365 * 24 * 60 * 60;
+
+/**
+ * The effective schema at its hash (4.1, N25): immutable under its path, so cached for good
+ * and readable from any merchant origin (it is public); a hash that is not current is 404.
+ */
+function schemaFile(
+  sideFor: (owner: string) => StoreSide | undefined,
+  pathname: string,
+): Response | undefined {
+  const match = SCHEMA_PATH_RE.exec(pathname);
+  if (match === null) {
+    return undefined;
+  }
+  const [, owner, hash] = match;
+  const side = owner === undefined ? undefined : sideFor(owner);
+  if (side === undefined || side.schema.hash !== hash) {
+    return new Response(JSON.stringify({ error: 'not_found' }), {
+      status: 404,
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        'access-control-allow-origin': '*',
+      },
+    });
+  }
+  return new Response(JSON.stringify({ hash, schema: { fields: side.schema.schema.fields } }), {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': `public, max-age=${SCHEMA_MAX_AGE_SECS}, immutable`,
+      'access-control-allow-origin': '*',
+      'x-content-type-options': 'nosniff',
+    },
+  });
+}
 
 const SessionRequestSchema = z.object({
   store: z.string().regex(HEX_PUBKEY_RE),
@@ -72,6 +111,8 @@ export interface GatewayDeps {
   isListed: (owner: string, address: string) => boolean;
   /** The widget this server serves; absent means none is served here. */
   widget?: WidgetSource;
+  /** A loaded store's effective schema (4.1); absent: `/v1/schema` is not served. */
+  sideFor?: (owner: string) => StoreSide | undefined;
   now?: () => number;
 }
 
@@ -245,8 +286,12 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
       clientOf(deps.gatewaySecretKey, personKey(clientAddress), nowSecs),
     ]);
     const ticket = finalizeEvent(template, deps.gatewaySecretKey);
+    // The widget fetches the schema by this hash (4.1); null: the store has no fields.
+    const side = deps.sideFor?.(owner);
+    const schemaHash =
+      side !== undefined && side.schema.schema.fields.length > 0 ? side.schema.hash : null;
     return json(
-      { ticket, assistant: config.assistant, branding: record.tier.branding },
+      { ticket, assistant: config.assistant, branding: record.tier.branding, schemaHash },
       200,
       origin,
     );
@@ -307,6 +352,14 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
     const method = input.request.method;
     if ((method === 'GET' || method === 'HEAD') && widget !== undefined) {
       const served = await widgetFile(widget, input.clientAddress, url.pathname);
+      if (served !== undefined) {
+        return method === 'HEAD'
+          ? new Response(null, { status: served.status, headers: served.headers })
+          : served;
+      }
+    }
+    if ((method === 'GET' || method === 'HEAD') && deps.sideFor !== undefined) {
+      const served = schemaFile(deps.sideFor, url.pathname);
       if (served !== undefined) {
         return method === 'HEAD'
           ? new Response(null, { status: served.status, headers: served.headers })

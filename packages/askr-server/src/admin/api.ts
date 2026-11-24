@@ -33,8 +33,10 @@ import type { GatewayRequest } from '../gateway/gateway';
 import { WindowLimiter, ipKey } from '../gateway/limits';
 import { budgetReached } from '../state/budget';
 import { randomId } from '../state/pg-state';
+import type { StorefrontDirectory } from '../state/storefront';
 import { type CatalogSyncEnd, proofOrigins, type StoreDirectory } from '../state/stores';
 import type { StoreRecord } from '../state/types';
+import type { StoreSide } from '../worker/catalog-loader';
 import { AUTH_WINDOW_SECS, checkNip98 } from './nip98';
 
 export const ADMIN_PREFIX = '/v1/admin/';
@@ -175,8 +177,31 @@ const ConnectorRequestSchema = z.object({
   importPolicies: z.boolean().optional(),
 });
 
+/** The storefront's state and the worker's view of each store's schema (2, 4.1). */
+export interface StorefrontAccess {
+  directory: StorefrontDirectory;
+  /** A loaded store's effective schema and authorized catalog key; undefined until loaded. */
+  sideFor: (owner: string) => StoreSide | undefined;
+  /** The store whose authorized catalog key is `key` (N11), among the loaded ones. */
+  ownerForCatalogKey: (key: string) => string | undefined;
+  /** Reload a store: its schema state or slug changed. */
+  reloadStore: (owner: string) => void;
+}
+
+const UnstrictRequestSchema = z.object({
+  names: z.array(z.string().min(1).max(32)).min(1).max(LIMITS.MAX_RETIRED_VALUES),
+});
+
+/** Routes a store's catalog key K may call as well as its owner O (N11). */
+const CATALOG_KEY_ROUTES: readonly string[] = [
+  'GET /v1/admin/schema',
+  'POST /v1/admin/schema/unstrict',
+];
+
 export interface AdminDeps {
   directory: StoreDirectory;
+  /** The storefront and schema state; unset: its routes answer `not_found`. */
+  storefront?: StorefrontAccess;
   /** The configured public base, e.g. `https://app.askr.elisym.network`: NIP-98 `u` is compared with it (7.3). */
   publicBase: string;
   syncClient: SyncRelayClient;
@@ -710,6 +735,42 @@ export function createAdminApi(
 
   const storesPerIp = new WindowLimiter(NEW_STORES_PER_IP_PER_HOUR, HOUR_MS);
 
+  /**
+   * The schema routes (4.2, N11): the effective schema a writer validates against, and the
+   * explicit removal of sticky strict names. O or the store's authorized K may call them.
+   */
+  const schemaRoute = async (
+    storefront: StorefrontAccess,
+    owner: string,
+    route: string,
+    body: string,
+  ): Promise<Response> => {
+    const side = storefront.sideFor(owner);
+    if (route === 'GET /v1/admin/schema') {
+      if (side === undefined) {
+        return json({ error: 'not_ready' }, 503);
+      }
+      const { schema, hash } = side.schema;
+      const stored = await storefront.directory.storedSchema(owner);
+      return json(
+        {
+          schema: { fields: schema.fields },
+          hash,
+          stickyStrictNames: stored.stickyStrictNames,
+          undefinedStrict: schema.undefinedStrict,
+        },
+        200,
+      );
+    }
+    const parsed = UnstrictRequestSchema.safeParse(parseJson(body));
+    if (!parsed.success) {
+      return json({ error: 'bad_request' }, 400);
+    }
+    const removed = await storefront.directory.unstrict(owner, parsed.data.names);
+    storefront.reloadStore(owner);
+    return json({ removed }, 200);
+  };
+
   return async ({ request, clientAddress }) => {
     const url = new URL(request.url);
     if (!url.pathname.startsWith(ADMIN_PREFIX)) {
@@ -732,8 +793,22 @@ export function createAdminApi(
     if (!(await deps.directory.recordAuthId(auth.event.id, authExpiry))) {
       return json({ error: 'unauthorized', reason: 'replay' }, 401);
     }
-    const owner = auth.pubkey;
     const route = `${request.method} ${url.pathname}`;
+    const { storefront } = deps;
+    if (CATALOG_KEY_ROUTES.includes(route)) {
+      if (storefront === undefined) {
+        return json({ error: 'not_found' }, 404);
+      }
+      // O first; else the K a loaded store's config names and its 30497 authorizes (N11).
+      const ownStore = await deps.directory.store(auth.pubkey);
+      const schemaOwner =
+        ownStore === undefined ? storefront.ownerForCatalogKey(auth.pubkey) : ownStore.owner;
+      if (schemaOwner === undefined) {
+        return json({ error: 'no_store' }, 404);
+      }
+      return schemaRoute(storefront, schemaOwner, route, body);
+    }
+    const owner = auth.pubkey;
     if (route === 'POST /v1/admin/store/recover') {
       return recover(owner, body, clientAddress);
     }

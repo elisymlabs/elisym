@@ -34,6 +34,7 @@ import { createServerPool } from './relay/pool';
 import { poolSyncClient } from './relay/sync-client';
 import { reserveWarning } from './state/budget';
 import { PgState } from './state/pg-state';
+import { StorefrontDirectory } from './state/storefront';
 import { StoreDirectory } from './state/stores';
 import type { PriceSource } from './stats';
 import { isListed } from './worker/catalog';
@@ -91,6 +92,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   const gatewaySecretKey = hexToBytes(required('ASKR_GATEWAY_SECRET'));
   const state = new PgState(db, vault, log);
   const directory = new StoreDirectory(db, vault);
+  const storefrontDirectory = new StorefrontDirectory(db);
   // Refuses to start on a bad model setting or a max_tokens the reservation cannot pay for.
   const config = serveConfigFromEnv(process.env);
   // Refuses to start on a bad Free setting or an old ASKR_AUTO_TIER* name; unset, Free answers
@@ -122,6 +124,12 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     pool,
     gatewayKeys: [getPublicKey(gatewaySecretKey)],
     ...workerSettings(config, undefined, log),
+    side: {
+      storedSchema: (owner) => storefrontDirectory.storedSchema(owner),
+      recordSchema: (owner, catalogKey, reading) =>
+        storefrontDirectory.recordSchema(owner, catalogKey, reading),
+      storefrontBase: async () => undefined,
+    },
     log,
   });
   leasedBy = worker;
@@ -204,6 +212,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     configFor: (owner): StoreConfig | undefined => catalogs.get(owner)?.config,
     isListed: (owner, address) => isListed(catalogs.get(owner), address),
     isUnservable: (owner) => worker.isUnservable(owner),
+    sideFor: (owner) => worker.sides.get(owner),
   });
   // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
   const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
@@ -224,6 +233,19 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     storeEventsChanged: onStoresChanged,
     connectors,
     ...(freeTier === undefined ? {} : { freeTier }),
+    storefront: {
+      directory: storefrontDirectory,
+      sideFor: (owner) => worker.sides.get(owner),
+      ownerForCatalogKey: (key) => {
+        for (const [owner, side] of worker.sides) {
+          if (side.productKey === key) {
+            return owner;
+          }
+        }
+        return undefined;
+      },
+      reloadStore: (owner) => worker.reloadStore(owner),
+    },
     billingSecrets,
     stripeFor: (secretKey) => createStripeGateway(secretKey),
     ...(adminPages === undefined ? {} : { adminPages }),

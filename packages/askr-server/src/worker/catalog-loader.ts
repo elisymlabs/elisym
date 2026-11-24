@@ -7,12 +7,28 @@ import type { RelayLike, ServerPool } from '../relay/pool';
 import { readAllPages } from '../relay/read-all';
 import type { StoreRecord } from '../state/types';
 import {
-  buildStoreCatalog,
+  type BuiltStore,
+  buildStore,
   deletionFilters,
   keyFilters,
   ownerFilters,
   storeConfig,
 } from './catalog';
+import type { SchemaReading, StoredSchema } from './schema';
+
+/** Where the loader keeps a store's schema state and finds its storefront (4.1, 2.3). */
+export interface StoreSideState {
+  storedSchema: (owner: string) => Promise<StoredSchema>;
+  /** Persist a newly accepted schema and new sticky strict names. */
+  recordSchema: (owner: string, catalogKey: string, reading: SchemaReading) => Promise<void>;
+  storefrontBase: (owner: string) => Promise<string | undefined>;
+}
+
+/** What the server knows of a loaded store beyond its catalog. */
+export interface StoreSide {
+  schema: SchemaReading;
+  productKey: string | undefined;
+}
 
 export interface CatalogLoaderDeps {
   relayUrl: string;
@@ -23,6 +39,8 @@ export interface CatalogLoaderDeps {
   log: (message: string) => void;
   /** Called with a store's config origins each time its catalog loads (K21). */
   onConfig?: (owner: string, origins: readonly string[]) => void;
+  /** The schema and storefront state; none reads every store as having neither. */
+  side?: StoreSideState;
   /** A page with no real EOSE in this long fails (2.4); tests shorten it. */
   historyTimeoutMs?: number;
   /** How long a connection must stay up to reset the live backoff (2.4); tests shorten it. */
@@ -42,6 +60,8 @@ export interface CatalogLoaderDeps {
  */
 export class CatalogLoader {
   readonly catalogs = new Map<string, StoreCatalog>();
+  /** Each loaded store's effective schema and authorized catalog key (4.1). */
+  readonly sides = new Map<string, StoreSide>();
   private readonly unservable = new Set<string>();
   private readonly dirty = new Set<string>();
   /** Paces reload retries; reset by a reload that succeeded. */
@@ -107,6 +127,7 @@ export class CatalogLoader {
   drop(owner: string): void {
     this.dirty.delete(owner);
     this.catalogs.delete(owner);
+    this.sides.delete(owner);
     this.unservable.delete(owner);
   }
 
@@ -124,6 +145,7 @@ export class CatalogLoader {
         const store = this.deps.leased().find((record) => record.owner === owner);
         if (!store) {
           this.catalogs.delete(owner);
+          this.sides.delete(owner);
           continue;
         }
         if (!(await this.reload(store))) {
@@ -179,14 +201,48 @@ export class CatalogLoader {
     for (const event of [...ownerEvents, ...keyEvents, ...deletionEvents]) {
       byId.set(event.id, event);
     }
-    const catalog = buildStoreCatalog(
+    const side = this.deps.side;
+    let extras: Parameters<typeof buildStore>[5] = {};
+    if (side !== undefined) {
+      try {
+        const [storedSchema, storefrontBase] = await Promise.all([
+          side.storedSchema(store.owner),
+          side.storefrontBase(store.owner),
+        ]);
+        extras = {
+          storedSchema,
+          ...(storefrontBase === undefined ? {} : { storefrontBase }),
+        };
+      } catch (error) {
+        // Without the stored state a strict field could read as free text: keep the old cache.
+        this.deps.log(
+          `schema state of ${store.owner} unreadable: ${error instanceof Error ? error.message : 'unknown'}`,
+        );
+        return false;
+      }
+    }
+    const built = buildStore(
       [...byId.values()],
       store.owner,
       store.assistantSecretKey,
       this.deps.now(),
       store.tier?.maxProducts,
+      extras,
     );
-    this.settle(store.owner, catalog);
+    if (built !== undefined && side !== undefined && built.productKey !== undefined) {
+      const { schema } = built;
+      if (schema.accepted !== undefined || schema.newStrictNames.length > 0) {
+        try {
+          await side.recordSchema(store.owner, built.productKey, schema);
+        } catch (error) {
+          // Served now from memory; the next reload persists it again.
+          this.deps.log(
+            `schema of ${store.owner} not persisted: ${error instanceof Error ? error.message : 'unknown'}`,
+          );
+        }
+      }
+    }
+    this.settle(store.owner, built);
     return true;
   }
 
@@ -196,16 +252,18 @@ export class CatalogLoader {
    * another assistant) is marked so: the gateway answers it as unavailable,
    * not as still loading.
    */
-  private settle(owner: string, catalog: StoreCatalog | undefined): void {
+  private settle(owner: string, built: BuiltStore | undefined): void {
     if (!this.deps.leased().some((record) => record.owner === owner)) {
       return;
     }
-    if (catalog) {
-      this.catalogs.set(owner, catalog);
+    if (built) {
+      this.catalogs.set(owner, built.catalog);
+      this.sides.set(owner, { schema: built.schema, productKey: built.productKey });
       this.unservable.delete(owner);
-      this.deps.onConfig?.(owner, catalog.config.origins);
+      this.deps.onConfig?.(owner, built.catalog.config.origins);
     } else {
       this.catalogs.delete(owner);
+      this.sides.delete(owner);
       this.unservable.add(owner);
     }
   }

@@ -39,7 +39,13 @@ export function composeHandler(
 
 export interface RoutesDeps extends Pick<
   AdminDeps,
-  'directory' | 'publicBase' | 'syncClient' | 'storeEventsChanged' | 'connectors' | 'freeTier'
+  | 'directory'
+  | 'publicBase'
+  | 'syncClient'
+  | 'storeEventsChanged'
+  | 'connectors'
+  | 'freeTier'
+  | 'storefront'
 > {
   db: Db;
   /** Both Stripe secrets; undefined: billing is off. */
@@ -85,6 +91,7 @@ export function createRoutes(deps: RoutesDeps): {
     connectors: deps.connectors,
     ...(freeTier === undefined ? {} : { freeTier }),
     ...(billing === undefined ? {} : { billing }),
+    ...(deps.storefront === undefined ? {} : { storefront: deps.storefront }),
     ...(deps.now === undefined ? {} : { now: deps.now }),
     log: deps.log,
   });

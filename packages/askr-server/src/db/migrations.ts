@@ -374,6 +374,141 @@ alter table billing_subscriptions add column scheduled_at bigint;
 alter table billing_subscriptions add column billing_cycle_anchor bigint;
 `,
   },
+  {
+    id: '0013_storefront',
+    sql: `
+-- Per-plan storefront numbers (Q1): QR codes, extra storefront languages, the import and
+-- translation job budget (USD per month, apart from the chat budget) and media storage (bytes).
+-- The defaults are Free's; the paid plans get theirs here, Enterprise is set by the operator.
+alter table tiers
+  add column max_qr_codes integer not null default 3 check (max_qr_codes >= 0),
+  add column storefront_languages integer not null default 1 check (storefront_languages >= 0),
+  add column job_budget_usd numeric(20, 9) not null default 0.5 check (job_budget_usd >= 0),
+  add column media_bytes bigint not null default 52428800 check (media_bytes >= 0);
+update tiers set max_qr_codes = 10, storefront_languages = 3, job_budget_usd = 3,
+  media_bytes = 262144000 where name = 'starter';
+update tiers set max_qr_codes = 50, storefront_languages = 5, job_budget_usd = 10,
+  media_bytes = 1073741824 where name = 'growth';
+update tiers set max_qr_codes = 200, storefront_languages = 8, job_budget_usd = 25,
+  media_bytes = 5368709120 where name = 'pro';
+update tiers set max_qr_codes = 1000, storefront_languages = 8, job_budget_usd = 75,
+  media_bytes = 21474836480 where name = 'scale';
+
+-- Every field name ever declared strict for a store (4.1): it stays strict, whatever a later
+-- schema says, until the merchant removes it on purpose (deletes the field, or unstricts it).
+create table schema_strict_names (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  name text not null,
+  primary key (owner, name)
+);
+
+-- The last valid field schema (30498) the worker accepted, so a broken or deleted newest one
+-- falls back to it across restarts and lease handovers (N12). Ignored when catalog_key is not
+-- the store's current one (a source switch).
+create table store_schema_last_valid (
+  owner text primary key references stores (owner) on delete cascade on update cascade,
+  catalog_key text not null,
+  event jsonb not null,
+  created_at bigint not null
+);
+
+-- The storefront slug (2.4) lives only here, never in a Nostr event.
+alter table stores
+  add column slug text unique,
+  -- When the current slug was set (unix seconds): only a slug live for 30 days is held (R3).
+  add column slug_set_at bigint,
+  -- Throttled signals that someone runs the store (S3): a storefront answer, a QR open, an
+  -- admin action. 90 days without one releases the slug.
+  add column storefront_active_at bigint,
+  -- The operator's takedown (2.6): the storefront and its QR codes stop answering.
+  add column storefront_takedown_at bigint;
+
+-- Slugs a store let go (N6, N14, R3): held for their last owner for a year, or quarantined
+-- (nobody may take them) until quarantined_until.
+create table slug_history (
+  slug text primary key,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  released_at bigint not null,
+  -- The slug the store moved to by a rename, answered as {moved} while held.
+  moved_to text,
+  quarantined_until bigint
+);
+create index slug_history_owner on slug_history (owner);
+
+-- Operator patterns no slug may contain (2.4).
+create table slug_denylist (
+  pattern text primary key
+);
+
+-- Slug claims and changes, for the per-store daily and monthly caps (2.4, R3).
+create table slug_changes (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  changed_at bigint not null
+);
+create index slug_changes_owner on slug_changes (owner, changed_at);
+
+-- QR codes (3): stable ids printed on paper; the target is chosen at scan time.
+create table qr_codes (
+  id text primary key,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  label text not null,
+  created_at bigint not null,
+  archived_at bigint
+);
+create index qr_codes_owner on qr_codes (owner);
+
+-- Opens (at the redirect, one per IP hash per code per day) and conversations per QR code.
+create table qr_code_days (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  qr_code_id text not null references qr_codes (id) on delete cascade,
+  day integer not null,
+  opens integer not null default 0,
+  conversations integer not null default 0,
+  primary key (qr_code_id, day)
+);
+create index qr_code_days_owner on qr_code_days (owner, day);
+
+-- Which IP hashes opened a code today: the open dedupe; days before yesterday are swept.
+create table qr_code_open_ips (
+  qr_code_id text not null references qr_codes (id) on delete cascade,
+  day integer not null,
+  ip_hash text not null,
+  primary key (qr_code_id, day, ip_hash)
+);
+
+-- Asks per client per store per day on tickets carrying a QR code (M13): counted against the
+-- per-store allowance instead of the cross-store cap.
+create table ip_store_days (
+  client text not null,
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  day integer not null,
+  asks integer not null,
+  primary key (client, owner, day)
+);
+-- The global ceiling for QR-code asks per client per day (M13).
+alter table ip_days add column src_asks integer not null default 0;
+
+-- Origins whose site proof checked out (3): a QR code of a store without a storefront may send
+-- visitors there. Failures count consecutive fetch_failed / blocked re-checks (N19).
+create table verified_origins (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  origin text not null,
+  verified_at bigint not null,
+  last_checked_at bigint not null,
+  failures integer not null default 0,
+  primary key (owner, origin)
+);
+
+-- "Report this page" (2.6): a reason and an IP hash, no content.
+create table storefront_reports (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  reason text not null,
+  ip_hash text not null,
+  created_at bigint not null
+);
+create index storefront_reports_owner on storefront_reports (owner, created_at);
+`,
+  },
 ];
 
 const LOCK_ID = 7_301_995;

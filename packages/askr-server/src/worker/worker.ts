@@ -47,7 +47,7 @@ import type {
   SessionState,
   StoreRecord,
 } from '../state/types';
-import { CatalogLoader } from './catalog-loader';
+import { CatalogLoader, type StoreSide, type StoreSideState } from './catalog-loader';
 import { intakeWrap } from './intake';
 
 const KIND_GIFT_WRAP = 1059;
@@ -127,6 +127,8 @@ export interface WorkerDeps {
   messagesPerIpPerDay?: number;
   /** max_tokens per model call, thinking included; runTurn's default when absent. */
   maxTokens?: number;
+  /** Where store schemas are persisted and storefronts found (4.1, 2.3); none: neither. */
+  side?: StoreSideState;
   /** A history read with no real EOSE in this long fails (2.4); tests shorten it. */
   historyTimeoutMs?: number;
   /** How long a connection must stay up to reset a backoff (2.4); tests shorten it. */
@@ -180,6 +182,7 @@ export class Worker {
       now: this.now,
       log: this.log,
       onConfig: (owner, origins) => this.noteOrigins(owner, origins),
+      ...(deps.side === undefined ? {} : { side: deps.side }),
     });
   }
 
@@ -225,6 +228,16 @@ export class Worker {
 
   get catalogs(): ReadonlyMap<string, StoreCatalog> {
     return this.loader.catalogs;
+  }
+
+  /** Each loaded store's effective schema and authorized catalog key (4.1). */
+  get sides(): ReadonlyMap<string, StoreSide> {
+    return this.loader.sides;
+  }
+
+  /** Reload a leased store's catalog: its slug or schema state changed (2.3, 4.1). */
+  reloadStore(owner: string): void {
+    this.loader.enqueue(owner);
   }
 
   /** A leased store read in full with nothing to serve (3). */
