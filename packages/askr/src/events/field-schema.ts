@@ -22,7 +22,8 @@ export const FIELD_VALUE_ID_RE = /^[a-z0-9-]{1,32}$/;
 const ATTR_NAME_RE = /^[^\s].{0,31}$/u;
 /** A number field value: a plain decimal, an optional sign, no exponent. */
 export const FIELD_NUMBER_RE = /^-?(0|[1-9]\d{0,17})(\.\d{1,18})?$/;
-const FIELD_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+/** A date field value or bound: `YYYY-MM-DD`. */
+export const FIELD_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const BOOL_VALUES: readonly string[] = ['yes', 'no'];
 
 export interface FieldValueDefinition {

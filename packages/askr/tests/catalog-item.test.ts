@@ -150,10 +150,10 @@ describe('catalog items', () => {
 
   it('picks the product page only on an allowed origin', () => {
     const item = parseCatalogItem(sign(shirt(), key), { now: NOW });
-    expect(item && productPageUrl(item, ['https://shop.example.com'])).toBe(
+    expect(item && productPageUrl(item, { origins: ['https://shop.example.com'] })).toBe(
       'https://shop.example.com/products/linen-shirt',
     );
-    expect(item && productPageUrl(item, ['https://evil.example.com'])).toBeUndefined();
+    expect(item && productPageUrl(item, { origins: ['https://evil.example.com'] })).toBeUndefined();
   });
 
   it('splits an address on the first two colons only', () => {

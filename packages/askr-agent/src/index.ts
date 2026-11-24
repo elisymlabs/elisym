@@ -2,7 +2,9 @@ export {
   AVAILABILITY,
   type Availability,
   StoreCatalog,
+  type StoreCatalogOptions,
   availabilityOf,
+  fieldValueText,
   tokenize,
   topAttrs,
 } from './catalog/store-catalog';

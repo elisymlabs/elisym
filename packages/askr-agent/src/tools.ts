@@ -1,13 +1,26 @@
-import { type CatalogItem, type Component, LIMITS, catalogAddress } from '@elisym/askr';
+import {
+  type CatalogItem,
+  type Component,
+  FIELD_DATE_RE,
+  FIELD_NUMBER_RE,
+  type FieldDefinition,
+  type FieldFilter,
+  type FieldReading,
+  LIMITS,
+  RESERVED_ATTRS,
+  RESERVED_FIELD_VALUE_IDS,
+  catalogAddress,
+  matchFieldFilter,
+} from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import * as z from 'zod';
 import {
   AVAILABILITY,
   type StoreCatalog,
   availabilityOf,
+  fieldValueText,
   priceOf,
   tokenize,
-  topAttrs,
 } from './catalog/store-catalog';
 import { fence, sanitizeText } from './fence';
 import type { ToolSpec, ToolUseBlock } from './llm/types';
@@ -53,7 +66,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'search_products',
     description:
-      'Search the catalog. Write the query in the catalog language. Put constraints the visitor stated in filters. Returns ids, titles, prices, availability and top attributes.',
+      'Search the catalog. Write the query in the catalog language. Put constraints the visitor stated in filters. Returns ids, titles, prices, availability and top attributes; products a strict field filter cannot confirm come back in unconfirmed.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -65,6 +78,24 @@ export const TOOL_SPECS: ToolSpec[] = [
             max_price: { type: ['number', 'string'], description: 'In the store currency.' },
             topics: { type: 'array', items: { type: 'string' } },
             attrs: { type: 'object', additionalProperties: { type: 'string' } },
+            fields: {
+              type: 'object',
+              description:
+                'Filters on the store fields, by field name: any/none take value ids, min/max numbers, from/to dates (YYYY-MM-DD), is yes or no.',
+              additionalProperties: {
+                type: 'object',
+                properties: {
+                  any: { type: 'array', items: { type: 'string' } },
+                  none: { type: 'array', items: { type: 'string' } },
+                  min: { type: 'string' },
+                  max: { type: 'string' },
+                  from: { type: 'string' },
+                  to: { type: 'string' },
+                  is: { type: 'string', enum: ['yes', 'no'] },
+                },
+                additionalProperties: false,
+              },
+            },
             availability: { type: 'string', enum: [...AVAILABILITY] },
             frequency: {
               type: 'string',
@@ -318,6 +349,239 @@ function stringArray(value: unknown): string[] {
     : [];
 }
 
+/** One field constraint, resolved against the schema: ids, not labels (4.4). */
+interface ResolvedFieldFilter {
+  name: string;
+  label: string;
+  /** A typed filter for `matchFieldFilter`. */
+  filter?: FieldFilter;
+  /** A text field compared whole, case-insensitively (an `attrs` filter on a text field). */
+  text?: string;
+}
+
+const FILTER_KEYS_BY_TYPE: Readonly<Record<FieldDefinition['type'], readonly string[]>> = {
+  enum: ['any', 'none'],
+  'multi-enum': ['any', 'none'],
+  number: ['min', 'max'],
+  date: ['from', 'to'],
+  bool: ['is'],
+  text: [],
+};
+const MAX_NOTED_IDS = 40;
+
+function fieldNamed(catalog: StoreCatalog, name: string): FieldDefinition | undefined {
+  const fields = catalog.schema?.fields ?? [];
+  const lower = name.trim().toLowerCase();
+  return (
+    fields.find((field) => field.name === name) ??
+    fields.find(
+      (field) => field.name.toLowerCase() === lower || field.label.toLowerCase() === lower,
+    )
+  );
+}
+
+/** A value id from an id, a label or an alias, in any case; reserved ids never. */
+function valueIdOf(field: FieldDefinition, value: string): string | undefined {
+  const lower = value.trim().toLowerCase();
+  const found =
+    field.values.find((entry) => entry.id === value) ??
+    field.values.find(
+      (entry) =>
+        entry.id === lower ||
+        entry.label.toLowerCase() === lower ||
+        entry.aliases.some((alias) => alias.toLowerCase() === lower),
+    );
+  return found !== undefined && !RESERVED_FIELD_VALUE_IDS.includes(found.id) ? found.id : undefined;
+}
+
+function numberBound(value: unknown): string | undefined {
+  let text = '';
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    text = String(value);
+  } else if (typeof value === 'string') {
+    text = value.trim().replace(',', '.');
+  }
+  return FIELD_NUMBER_RE.test(text) ? text : undefined;
+}
+
+function dateBound(value: unknown): string | undefined {
+  return typeof value === 'string' && FIELD_DATE_RE.test(value.trim()) ? value.trim() : undefined;
+}
+
+function boolValue(value: unknown): 'yes' | 'no' | undefined {
+  if (value === true || value === 'yes' || value === 'true') {
+    return 'yes';
+  }
+  if (value === false || value === 'no' || value === 'false') {
+    return 'no';
+  }
+  return undefined;
+}
+
+/** The ids of `values`, or the first value no id, label or alias names. */
+function idsOf(
+  field: FieldDefinition,
+  values: unknown,
+): { ids: string[] } | { unknown: string } | undefined {
+  if (!Array.isArray(values)) {
+    return undefined;
+  }
+  const ids: string[] = [];
+  for (const value of values) {
+    const id = typeof value === 'string' ? valueIdOf(field, value) : undefined;
+    if (id === undefined) {
+      return { unknown: typeof value === 'string' ? value : JSON.stringify(value) };
+    }
+    ids.push(id);
+  }
+  return { ids };
+}
+
+function validIds(field: FieldDefinition): string {
+  return field.values
+    .slice(0, MAX_NOTED_IDS)
+    .map((value) => value.id)
+    .join(', ');
+}
+
+/**
+ * A `filters.fields` entry resolved against the schema, or a note saying why it was not
+ * applied. Any doubt drops the whole entry with a note, never a part of it: a half-applied
+ * `none` would read as a confirmed answer (4.4).
+ */
+function resolveFieldFilter(
+  field: FieldDefinition,
+  spec: unknown,
+): { resolved: ResolvedFieldFilter } | { note: string } {
+  const where = `fields.${sanitizeText(field.name, 32)}`;
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) {
+    return { note: `${where}: not an object; ignored.` };
+  }
+  const allowed = FILTER_KEYS_BY_TYPE[field.type];
+  const entries = Object.entries(spec);
+  if (allowed.length === 0) {
+    return { note: `${where}: a text field cannot be filtered; ignored. Put it in the query.` };
+  }
+  if (entries.length === 0) {
+    return { note: `${where}: empty; ignored.` };
+  }
+  const misplaced = entries.find(([key]) => !allowed.includes(key));
+  if (misplaced !== undefined) {
+    return {
+      note: `${where}: ${sanitizeText(misplaced[0], 16)} does not apply to a ${field.type} field (use ${allowed.join(', ')}); ignored.`,
+    };
+  }
+  const filter: FieldFilter = {};
+  for (const [key, value] of entries) {
+    if (key === 'any' || key === 'none') {
+      const ids = idsOf(field, value);
+      if (ids === undefined) {
+        return { note: `${where}.${key}: not a list of value ids; ignored.` };
+      }
+      if ('unknown' in ids) {
+        return {
+          note: `${where}.${key}: unknown value "${sanitizeText(ids.unknown, 32)}"; ignored. Value ids: ${validIds(field)}.`,
+        };
+      }
+      filter[key] = ids.ids;
+    } else if (key === 'min' || key === 'max') {
+      const bound = numberBound(value);
+      if (bound === undefined) {
+        return { note: `${where}.${key}: not a plain number; ignored.` };
+      }
+      filter[key] = bound;
+    } else if (key === 'from' || key === 'to') {
+      const bound = dateBound(value);
+      if (bound === undefined) {
+        return { note: `${where}.${key}: not a YYYY-MM-DD date; ignored.` };
+      }
+      filter[key] = bound;
+    } else {
+      const is = boolValue(value);
+      if (is === undefined) {
+        return { note: `${where}.is: must be yes or no; ignored.` };
+      }
+      filter.is = is;
+    }
+  }
+  return { resolved: { name: field.name, label: field.label, filter } };
+}
+
+/** An `attrs` filter that names a schema field, read as that field's filter (4.4). */
+function attrAsFieldFilter(
+  field: FieldDefinition,
+  value: string,
+): { resolved: ResolvedFieldFilter } | { note: string } {
+  const base = { name: field.name, label: field.label };
+  switch (field.type) {
+    case 'enum':
+    case 'multi-enum': {
+      const id = valueIdOf(field, value);
+      return id === undefined
+        ? {
+            note: `attrs.${sanitizeText(field.name, 32)}: unknown value "${sanitizeText(value, 32)}"; ignored. Value ids: ${validIds(field)}.`,
+          }
+        : { resolved: { ...base, filter: { any: [id] } } };
+    }
+    case 'bool': {
+      const is = boolValue(value.trim().toLowerCase());
+      return is === undefined
+        ? { note: `attrs.${sanitizeText(field.name, 32)}: must be yes or no; ignored.` }
+        : { resolved: { ...base, filter: { is } } };
+    }
+    case 'number': {
+      const bound = numberBound(value);
+      return bound === undefined
+        ? { note: `attrs.${sanitizeText(field.name, 32)}: not a plain number; ignored.` }
+        : { resolved: { ...base, filter: { min: bound, max: bound } } };
+    }
+    case 'date': {
+      const bound = dateBound(value);
+      return bound === undefined
+        ? { note: `attrs.${sanitizeText(field.name, 32)}: not a YYYY-MM-DD date; ignored.` }
+        : { resolved: { ...base, filter: { from: bound, to: bound } } };
+    }
+    case 'text':
+      return { resolved: { ...base, text: value.trim().toLowerCase() } };
+  }
+}
+
+/** How one product stands against the resolved field filters. */
+function fieldFilterOutcome(
+  catalog: StoreCatalog,
+  item: CatalogItem,
+  filters: readonly ResolvedFieldFilter[],
+): { outcome: 'match' | 'fail' } | { outcome: 'unconfirmed'; labels: string[] } {
+  const view = catalog.viewOf(item);
+  const unconfirmed: string[] = [];
+  for (const entry of filters) {
+    const reading = view.fields.find((field) => field.name === entry.name);
+    const outcome = reading === undefined ? 'fail' : outcomeOf(reading, entry);
+    if (outcome === 'fail') {
+      return { outcome: 'fail' };
+    }
+    if (outcome === 'unconfirmed') {
+      unconfirmed.push(entry.label);
+    }
+  }
+  return unconfirmed.length > 0
+    ? { outcome: 'unconfirmed', labels: unconfirmed }
+    : { outcome: 'match' };
+}
+
+function outcomeOf(
+  reading: FieldReading,
+  entry: ResolvedFieldFilter,
+): 'match' | 'unconfirmed' | 'fail' {
+  if (entry.filter !== undefined) {
+    return matchFieldFilter(reading, entry.filter);
+  }
+  if (reading.state === 'unknown') {
+    return reading.strict ? 'unconfirmed' : 'fail';
+  }
+  return reading.values.some((value) => value.toLowerCase() === entry.text) ? 'match' : 'fail';
+}
+
 function summarize(catalog: StoreCatalog, item: CatalogItem) {
   return {
     id: item.d,
@@ -327,9 +591,9 @@ function summarize(catalog: StoreCatalog, item: CatalogItem) {
     ...(item.priceFrom ? { price_from: true } : {}),
     ...(item.price.frequency ? { frequency: item.price.frequency } : {}),
     availability: availabilityOf(item),
-    attrs: topAttrs(item, TOP_ATTRS).map(
-      (attr) => `${sanitizeText(attr.name, 32)}: ${sanitizeText(attr.value, 128)}`,
-    ),
+    attrs: catalog
+      .attrLines(item, TOP_ATTRS)
+      .map((attr) => `${sanitizeText(attr.name, 32)}: ${sanitizeText(attr.value, 128)}`),
     ...(catalog.pageUrl(item) ? {} : { no_page_link: true }),
   };
 }
@@ -349,7 +613,43 @@ function searchProducts(catalog: StoreCatalog, input: Record<string, unknown>, s
   }
   const frequency = FREQUENCY_FILTERS.find((value) => value === filterRecord.frequency);
   const topics = stringArray(filterRecord.topics).map((topic) => topic.toLowerCase());
-  const attrs = stringRecord(filterRecord.attrs);
+  const notes: string[] = [];
+  const fieldFilters: ResolvedFieldFilter[] = [];
+  const freeAttrFilters: [string, string][] = [];
+  for (const [name, value] of Object.entries(stringRecord(filterRecord.attrs))) {
+    const field = catalog.schema?.fields.find(
+      (entry) => entry.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (field === undefined) {
+      freeAttrFilters.push([name, value]);
+      continue;
+    }
+    const resolved = attrAsFieldFilter(field, value);
+    if ('note' in resolved) {
+      notes.push(resolved.note);
+    } else {
+      fieldFilters.push(resolved.resolved);
+    }
+  }
+  const rawFields = filterRecord.fields;
+  if (typeof rawFields === 'object' && rawFields !== null && !Array.isArray(rawFields)) {
+    for (const [name, spec] of Object.entries(rawFields)) {
+      const field = fieldNamed(catalog, name);
+      if (field === undefined) {
+        notes.push(`fields.${sanitizeText(name, 32)}: no such field in this store; ignored.`);
+        continue;
+      }
+      const resolved = resolveFieldFilter(field, spec);
+      if ('note' in resolved) {
+        notes.push(resolved.note);
+      } else {
+        fieldFilters.push(resolved.resolved);
+      }
+    }
+  } else if (rawFields !== undefined) {
+    notes.push('fields: not an object; ignored.');
+  }
+  const unconfirmedLabels = new Map<string, string[]>();
   const availability = AVAILABILITY.find((value) => value === filterRecord.availability);
   const sort = ['price_asc', 'price_desc'].includes(String(filterRecord.sort))
     ? String(filterRecord.sort)
@@ -381,12 +681,15 @@ function searchProducts(catalog: StoreCatalog, input: Record<string, unknown>, s
     ) {
       return false;
     }
-    for (const [name, value] of Object.entries(attrs)) {
+    for (const [name, value] of freeAttrFilters) {
       const lower = value.toLowerCase();
-      const inAttrs = topAttrs(item, 30).some(
-        (attr) =>
-          attr.name.toLowerCase() === name.toLowerCase() && attr.value.toLowerCase() === lower,
-      );
+      const inAttrs = catalog
+        .viewOf(item)
+        .freeAttrs.filter((attr) => !RESERVED_ATTRS.includes(attr.name))
+        .some(
+          (attr) =>
+            attr.name.toLowerCase() === name.toLowerCase() && attr.value.toLowerCase() === lower,
+        );
       const inOptions = item.options.some(
         (option) =>
           option.name.toLowerCase() === name.toLowerCase() &&
@@ -400,7 +703,14 @@ function searchProducts(catalog: StoreCatalog, input: Record<string, unknown>, s
       return false;
     }
     // A query with terms must match something; a pure filter query lists everything that passes.
-    return !hasQueryTerms || (scores.get(item.d) ?? 0) > 0;
+    if (hasQueryTerms && (scores.get(item.d) ?? 0) <= 0) {
+      return false;
+    }
+    const fields = fieldFilterOutcome(catalog, item, fieldFilters);
+    if (fields.outcome === 'unconfirmed') {
+      unconfirmedLabels.set(item.d, fields.labels);
+    }
+    return fields.outcome !== 'fail';
   });
   if (sort === 'relevance') {
     matches.sort((left, right) => (scores.get(right.d) ?? 0) - (scores.get(left.d) ?? 0));
@@ -416,12 +726,33 @@ function searchProducts(catalog: StoreCatalog, input: Record<string, unknown>, s
       return priceOf(left).comparedTo(priceOf(right)) * direction;
     });
   }
-  const total = matches.length;
-  matches = matches.slice(0, limit);
-  for (const item of matches) {
+  // Strict data that cannot confirm a filter is never a result (4.3): it goes to its own list.
+  const unconfirmed = matches.filter((item) => unconfirmedLabels.has(item.d));
+  const confirmed = matches.filter((item) => !unconfirmedLabels.has(item.d));
+  const total = confirmed.length;
+  matches = confirmed.slice(0, limit);
+  const unconfirmedShown = unconfirmed.slice(0, limit);
+  for (const item of [...matches, ...unconfirmedShown]) {
     state.allowedIds.add(item.d);
   }
-  return { results: matches.map((item) => summarize(catalog, item)), total };
+  return {
+    results: matches.map((item) => summarize(catalog, item)),
+    total,
+    ...(unconfirmed.length > 0
+      ? {
+          unconfirmed: unconfirmedShown.map((item) => ({
+            ...summarize(catalog, item),
+            not_specified: (unconfirmedLabels.get(item.d) ?? []).map((label) =>
+              sanitizeText(label, LIMITS.FIELD_LABEL_CHARS),
+            ),
+          })),
+          unconfirmed_total: unconfirmed.length,
+          unconfirmed_note:
+            'The store has not specified these fields for these products: never present them as meeting the constraint.',
+        }
+      : {}),
+    ...(notes.length > 0 ? { notes } : {}),
+  };
 }
 
 function productDetails(
@@ -438,9 +769,19 @@ function productDetails(
     };
   }
   state.allowedIds.add(item.d);
+  // Every strict field is written out, unknown included, so silence never reads as "no" (4.3).
+  const fields = catalog
+    .viewOf(item)
+    .fields.filter((reading) => reading.strict || reading.state !== 'unknown')
+    .map((reading) => ({
+      name: sanitizeText(reading.label, LIMITS.FIELD_LABEL_CHARS),
+      value: sanitizeText(fieldValueText(reading), 2_000),
+      ...(reading.strict ? { strict: true } : {}),
+    }));
   return {
     content: JSON.stringify({
       ...summarize(catalog, item),
+      ...(fields.length > 0 ? { fields } : {}),
       summary: item.summary ? sanitizeText(item.summary, 1_000) : undefined,
       description: fence('product', item.description, DESCRIPTION_FENCE_CHARS),
       options: item.options.map((option) => ({

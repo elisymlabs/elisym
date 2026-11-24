@@ -5,6 +5,7 @@ export {
   type CatalogItemInput,
   type CatalogOption,
   type CatalogVariant,
+  type PageLinkTargets,
   type ParseCatalogItemOptions,
   CatalogItemFieldsSchema,
   CatalogItemInputSchema,
@@ -16,6 +17,7 @@ export {
   parseAddress,
   parseCatalogItem,
   productPageUrl,
+  storefrontProductUrl,
 } from './events/catalog-item';
 export {
   type Policy,
@@ -35,6 +37,7 @@ export {
   type FieldState,
   type FieldValueDefinition,
   type SchemaView,
+  FIELD_DATE_RE,
   FIELD_NUMBER_RE,
   FIELD_SCHEMA_VERSION,
   FIELD_VALUE_ID_RE,

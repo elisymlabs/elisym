@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { productsFromCsv } from '../src/csv';
-import { buildCatalogItemEvent, parseCatalogItem } from '../src/events/catalog-item';
+import {
+  buildCatalogItemEvent,
+  parseCatalogItem,
+  productPageUrl,
+  storefrontProductUrl,
+} from '../src/events/catalog-item';
 import { buildConfigEvent, parseConfig } from '../src/events/config';
 import {
   type FieldReading,
@@ -590,5 +595,20 @@ describe('CSV multi-enum cells (4.2)', () => {
       name: 'allergens',
       value: 'gluten|milk',
     });
+  });
+});
+
+describe('productPageUrl storefront fallback (2.3)', () => {
+  const base = 'https://askr.elisym.network/s/cafe';
+  it('prefers an allowed r link, then the storefront page, then nothing', () => {
+    const item = { d: 'google:h 1/x', links: ['https://shop.example.com/p'] };
+    expect(
+      productPageUrl(item, { origins: ['https://shop.example.com'], storefrontBase: base }),
+    ).toBe('https://shop.example.com/p');
+    expect(productPageUrl(item, { origins: [], storefrontBase: `${base}/` })).toBe(
+      `${base}/p/google%3Ah%201%2Fx`,
+    );
+    expect(productPageUrl(item, { origins: [] })).toBeUndefined();
+    expect(storefrontProductUrl(base, 'tea')).toBe(`${base}/p/tea`);
   });
 });

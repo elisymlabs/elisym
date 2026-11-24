@@ -239,21 +239,39 @@ export function parseCatalogItem(
   return item;
 }
 
-/** The product page: the first `r` link on one of the allowed origins (K12), or none. */
+/** Where a product page may point: the store's own origins, else its hosted storefront. */
+export interface PageLinkTargets {
+  /** The store's allowed origins (`origins` and `linkOrigins`). */
+  origins: readonly string[];
+  /** `https://askr.elisym.network/s/<slug>` when the storefront is live (2.3). */
+  storefrontBase?: string;
+}
+
+/**
+ * The product page: the first `r` link on one of the allowed origins (K12), else the
+ * product's page on the hosted storefront when there is one, else none (2.3).
+ */
 export function productPageUrl(
-  item: Pick<CatalogItem, 'links'>,
-  allowedOrigins: readonly string[],
+  item: Pick<CatalogItem, 'links' | 'd'>,
+  targets: PageLinkTargets,
 ): string | undefined {
   for (const link of item.links) {
     try {
-      if (allowedOrigins.includes(new URL(link).origin)) {
+      if (targets.origins.includes(new URL(link).origin)) {
         return link;
       }
     } catch {
       continue;
     }
   }
-  return undefined;
+  return targets.storefrontBase === undefined
+    ? undefined
+    : storefrontProductUrl(targets.storefrontBase, item.d);
+}
+
+/** A product's page on the hosted storefront: the `d` tag is one encoded path segment (m2). */
+export function storefrontProductUrl(storefrontBase: string, d: string): string {
+  return `${storefrontBase.replace(/\/+$/, '')}/p/${encodeURIComponent(d)}`;
 }
 
 const attrSchema = /* @__PURE__ */ z.object({

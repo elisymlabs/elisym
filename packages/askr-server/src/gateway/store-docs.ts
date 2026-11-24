@@ -141,7 +141,7 @@ const AVAILABILITY_TEXT: Readonly<Record<CatalogItem['visibility'], string>> = {
 };
 
 function pageOf(item: CatalogItem, config: StoreConfig): string | undefined {
-  return productPageUrl(item, [...config.origins, ...config.linkOrigins]);
+  return productPageUrl(item, { origins: [...config.origins, ...config.linkOrigins] });
 }
 
 export interface StoreDocsInput {

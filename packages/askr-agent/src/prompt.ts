@@ -1,5 +1,5 @@
-import { assistantDisplayName } from '@elisym/askr';
-import { type StoreCatalog, availabilityOf, topAttrs } from './catalog/store-catalog';
+import { type FieldDefinition, type FieldReading, assistantDisplayName } from '@elisym/askr';
+import { type StoreCatalog, availabilityOf } from './catalog/store-catalog';
 import { FENCE_RULE, fence, sanitizeText } from './fence';
 import type { SystemBlock } from './llm/types';
 import { skillIndex } from './skills';
@@ -64,22 +64,85 @@ export function globalBlock(): SystemBlock {
   return { text: GLOBAL_RULES, cache: true };
 }
 
+const CATALOG_LINE_CHARS = 400;
+const CATALOG_TITLE_CHARS = 200;
+const FIELD_LIST_CHARS = 24_000;
+
+/**
+ * Strict fields of one product in compact form (N18): `name: id, id` / `name: none` /
+ * `name: ?`, and `+?` after a list the merchant has not marked complete (4.3).
+ */
+function strictPart(readings: readonly FieldReading[]): string {
+  return readings
+    .filter((reading) => reading.strict)
+    .map((reading) => {
+      if (reading.state === 'unknown') {
+        return `${reading.name}: ?`;
+      }
+      if (reading.state === 'none') {
+        return `${reading.name}: none`;
+      }
+      return `${reading.name}: ${[...reading.values, ...(reading.complete ? [] : ['+?'])].join(', ')}`;
+    })
+    .join('; ');
+}
+
 function catalogLines(catalog: StoreCatalog): string {
   // Sorted by id, so the cached prefix stays byte-stable however the items arrived (5.6).
   return [...catalog.items.values()]
     .sort((left, right) => left.d.localeCompare(right.d, 'en'))
     .map((item) => {
       const price = `${item.priceFrom ? 'from ' : ''}${item.price.amount} ${item.price.currency}${item.price.frequency ? `/${item.price.frequency}` : ''}`;
-      const attrs = topAttrs(item, 4)
+      const strict = sanitizeText(strictPart(catalog.viewOf(item).fields), 4_000);
+      const attrs = catalog
+        .attrLines(item, 4, { strict: false })
         .map((attr) => `${attr.name}=${attr.value}`)
         .join('; ');
-      return sanitizeText(
-        `${item.d} | ${item.title} | ${price} | ${availabilityOf(item)}${attrs ? ` | ${attrs}` : ''}`,
-        400,
+      // The strict part has its own cap, so a long title or attrs never cut it: a cut list
+      // would read as complete (N18).
+      const head = sanitizeText(
+        `${item.d} | ${sanitizeText(item.title, CATALOG_TITLE_CHARS)} | ${price} | ${availabilityOf(item)}`,
+        CATALOG_LINE_CHARS,
       );
+      const tail = attrs ? sanitizeText(` | ${attrs}`, CATALOG_LINE_CHARS) : '';
+      return `${head}${strict ? ` | ${strict}` : ''}${tail}`;
     })
     .join('\n');
 }
+
+function fieldLine(field: FieldDefinition): string {
+  const flags = [
+    field.type,
+    ...(field.strict ? ['strict'] : []),
+    ...(field.unit ? [`unit ${field.unit}`] : []),
+  ];
+  const values =
+    field.values.length > 0
+      ? `: ${field.values.map((value) => `${value.id}=${value.label}`).join(', ')}`
+      : '';
+  return `- ${field.name} (${field.label}) ${flags.join(', ')}${values}`;
+}
+
+/** The store's fields for the model: names, types and value ids to filter by (4.4). */
+function fieldsPart(catalog: StoreCatalog): string[] {
+  const fields = catalog.schema?.fields ?? [];
+  if (fields.length === 0) {
+    return [];
+  }
+  const parts = [
+    `Store fields (filter with search_products filters.fields by name, enum values by id):\n${fence('catalog', fields.map(fieldLine).join('\n'), FIELD_LIST_CHARS)}`,
+  ];
+  if (catalog.hasStrictFields()) {
+    parts.push(STRICT_RULES);
+  }
+  return parts;
+}
+
+const STRICT_RULES = `Strict fields (marked strict above, such as allergens) are safety data:
+- Answer them only from a catalog line or from get_product_details, never from the title, the description or general knowledge.
+- "?" or "unknown" means the store has not specified it: say so and suggest confirming with the staff. Never guess.
+- "+?" or "others not specified" means the list may be incomplete: a product is free of something only when its value is "none" or the listed values are complete without it.
+- search_products returns products it cannot confirm in unconfirmed: never present them as meeting the visitor's constraint; if you show them, say the field is not specified.`;
 
 export interface StoreBlockResult {
   block: SystemBlock;
@@ -109,6 +172,7 @@ export function storeBlock(catalog: StoreCatalog): StoreBlockResult {
       );
     }
   }
+  parts.push(...fieldsPart(catalog));
   if (catalog.policies.length > 0) {
     parts.push(
       `Policies, by slug and title (pass the slugs that fit to search_policies): ${[
@@ -123,7 +187,7 @@ export function storeBlock(catalog: StoreCatalog): StoreBlockResult {
   const fits = estimateTokens(lines) <= CATALOG_IN_PROMPT_TOKENS;
   if (fits && catalog.items.size > 0) {
     parts.push(
-      `The whole catalog (id | title | price | availability | attributes). Use get_product_details for descriptions and variants:\n${fence('catalog', lines, MAX_CATALOG_CHARS)}`,
+      `The whole catalog (id | title | price | availability | ${catalog.hasStrictFields() ? 'strict fields | ' : ''}attributes). Use get_product_details for descriptions and variants:\n${fence('catalog', lines, MAX_CATALOG_CHARS)}`,
     );
   } else {
     parts.push(`The catalog has ${catalog.items.size} products: use search_products to find them.`);

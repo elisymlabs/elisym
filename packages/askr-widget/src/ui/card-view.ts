@@ -254,7 +254,7 @@ export interface CardContext {
 
 /** The product page: the first `r` on one of the store's `origin`/`link-origin` entries (K12). */
 export function cardPageUrl(item: CatalogItem, config: StoreConfig): string | undefined {
-  return httpsUrl(productPageUrl(item, [...config.origins, ...config.linkOrigins]));
+  return httpsUrl(productPageUrl(item, { origins: [...config.origins, ...config.linkOrigins] }));
 }
 
 function productLink(
