@@ -340,3 +340,5 @@ unstrict
 unstricts
 unstricted
 EXIF
+exceljs
+yauzl

@@ -21,12 +21,16 @@
     "@elisym/askr": "~0.4.0",
     "@elisym/askr-agent": "~0.3.0",
     "@elisym/commerce": "~0.14.0",
+    "@napi-rs/canvas": "~1.2.0",
     "decimal.js-light": "~2.5.1",
+    "exceljs": "~4.4.0",
     "nostr-tools": "~2.23.0",
+    "pdfjs-dist": "~6.5.438",
     "pg": "~8.23.1",
     "sharp": "~0.35.5",
     "stripe": "~23.1.0",
     "ws": "~8.21.0",
+    "yauzl": "~3.4.0",
     "zod": "~4.6.7"
   },
   "devDependencies": {
@@ -36,6 +40,7 @@
     "@types/node": "~25.5.0",
     "@types/pg": "~8.23.1",
     "@types/ws": "~8.18.1",
+    "@types/yauzl": "~2.10.3",
     "tsup": "~8.4.0",
     "typescript": "~5.7.0",
     "vitest": "~4.1.12"
