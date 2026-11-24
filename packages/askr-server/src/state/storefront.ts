@@ -19,6 +19,11 @@ export const SLUG_RENAMES_PER_MONTH = 3;
 /** `storefront_active_at` is written at most this often per store (S3). */
 const ACTIVE_THROTTLE_SECS = 60 * 60;
 const SLUG_LOCK_ID = 7_301_996;
+/** A site proof is read again this often, and a failed read retried this often (N19). */
+export const VERIFIED_RECHECK_SECS = 7 * DAY_SECS;
+export const VERIFIED_RETRY_SECS = DAY_SECS;
+/** Failed reads in a row that end a proof: a short outage never breaks printed codes (N19). */
+export const MAX_VERIFIED_FAILURES = 3;
 
 export const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
 /**
@@ -723,6 +728,75 @@ export class StorefrontDirectory {
       [owner],
     );
     return rows.map((row) => row.origin);
+  }
+
+  /** A site proof checked out (3): the origin is a QR target from now on. */
+  async markVerified(owner: string, origin: string, now: number): Promise<void> {
+    await this.db.query(
+      `insert into verified_origins (owner, origin, verified_at, last_checked_at, failures)
+       values ($1, $2, $3, $3, 0)
+       on conflict (owner, origin) do update set last_checked_at = $3, failures = 0`,
+      [owner, origin, now],
+    );
+  }
+
+  /**
+   * Proofs due for a re-check (N19): checked 7 days ago, or failed to read a day ago. Oldest
+   * first, at most `limit`.
+   */
+  async verifiedDue(
+    now: number,
+    limit: number,
+  ): Promise<{ owner: string; origin: string; failures: number }[]> {
+    return this.db.query<{ owner: string; origin: string; failures: number }>(
+      `select owner, origin, failures from verified_origins
+       where (failures = 0 and last_checked_at <= $1) or (failures > 0 and last_checked_at <= $2)
+       order by last_checked_at, owner, origin limit $3`,
+      [now - VERIFIED_RECHECK_SECS, now - VERIFIED_RETRY_SECS, limit],
+    );
+  }
+
+  /**
+   * A re-check's outcome (N19): passed keeps the proof; a removed proof (`not_found`,
+   * `not_configured`) deletes it at once; a read failure counts, and the third in a row deletes it.
+   */
+  async recordRecheck(
+    owner: string,
+    origin: string,
+    outcome: 'passed' | 'removed' | 'unreadable',
+    now: number,
+  ): Promise<void> {
+    if (outcome === 'passed') {
+      await this.db.query(
+        'update verified_origins set last_checked_at = $3, failures = 0 where owner = $1 and origin = $2',
+        [owner, origin, now],
+      );
+      return;
+    }
+    if (outcome === 'removed') {
+      await this.db.query('delete from verified_origins where owner = $1 and origin = $2', [
+        owner,
+        origin,
+      ]);
+      return;
+    }
+    await this.db.query(
+      `update verified_origins set last_checked_at = $3, failures = failures + 1
+       where owner = $1 and origin = $2`,
+      [owner, origin, now],
+    );
+    await this.db.query(
+      'delete from verified_origins where owner = $1 and origin = $2 and failures >= $3',
+      [owner, origin, MAX_VERIFIED_FAILURES],
+    );
+  }
+
+  /** A proof goes the moment its origin leaves the store's config (3). */
+  async pruneVerified(owner: string, origins: readonly string[]): Promise<void> {
+    await this.db.query(
+      'delete from verified_origins where owner = $1 and not (origin = any($2::text[]))',
+      [owner, [...origins]],
+    );
   }
 
   private async activeQrCodes(tx: Queryable, owner: string): Promise<number> {

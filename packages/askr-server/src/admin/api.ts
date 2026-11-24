@@ -191,6 +191,9 @@ const UnstrictRequestSchema = z.object({
 });
 
 const SlugRequestSchema = z.object({ slug: z.string().max(64) });
+const VerifySiteRequestSchema = z.object({ origin: z.string().max(2048) });
+/** Site proofs one client address, and one store, may ask for per hour (3). */
+const SITE_CHECKS_PER_HOUR = 10;
 const QR_LABEL_CHARS = 40;
 const QrLabelSchema = z.object({
   label: z
@@ -749,6 +752,8 @@ export function createAdminApi(
 
   const storesPerIp = new WindowLimiter(NEW_STORES_PER_IP_PER_HOUR, HOUR_MS);
   const slugChangesPerIp = new WindowLimiter(SLUG_CHANGES_PER_IP_PER_DAY, DAY_MS);
+  const siteChecksPerIp = new WindowLimiter(SITE_CHECKS_PER_HOUR, HOUR_MS);
+  const siteChecksPerStore = new WindowLimiter(SITE_CHECKS_PER_HOUR, HOUR_MS);
 
   /** The storefront's state for its admin: the slug, its page, a takedown, held slugs (2.4). */
   const storefrontView = async (storefront: StorefrontAccess, owner: string) => {
@@ -758,7 +763,55 @@ export function createAdminApi(
       url: state.slug === null ? null : storefrontBaseOf(state.slug),
       takenDown: state.takenDown,
       held: state.held,
+      verifiedOrigins: await storefront.directory.verifiedOrigins(owner),
     };
+  };
+
+  /**
+   * `POST /v1/admin/storefront/verify-site` (3): the connector's site proof (meta tag or
+   * `/.well-known/askr`) of one of the config's origins, any source kind. A proven origin is a
+   * QR code target while the store has no storefront.
+   */
+  const verifySite = async (
+    storefront: StorefrontAccess,
+    owner: string,
+    body: string,
+    clientAddress: string,
+  ): Promise<Response> => {
+    const parsed = VerifySiteRequestSchema.safeParse(parseJson(body));
+    let origin: string | undefined;
+    try {
+      origin = parsed.success ? new URL(parsed.data.origin).origin : undefined;
+    } catch {
+      origin = undefined;
+    }
+    if (origin === undefined) {
+      return json({ error: 'bad_request' }, 400);
+    }
+    if (
+      !siteChecksPerIp.hit(ipKey(clientAddress), now() * 1000) ||
+      !siteChecksPerStore.hit(owner, now() * 1000)
+    ) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+    let settings: Awaited<ReturnType<typeof newestConfigOf>>;
+    try {
+      settings = await newestConfigOf(owner);
+    } catch {
+      return json({ error: 'read_failed' }, 503);
+    }
+    if (settings === undefined || !settings.config.origins.includes(origin)) {
+      return json({ error: 'site_not_proven', reason: 'not_configured' }, 409);
+    }
+    const proof = await deps.connectors.proveSite([origin], owner);
+    if ('failures' in proof) {
+      return json(
+        { error: 'site_not_proven', reason: proof.failures[0]?.reason ?? 'fetch_failed' },
+        409,
+      );
+    }
+    await storefront.directory.markVerified(owner, origin, now());
+    return json(await storefrontView(storefront, owner), 200);
   };
 
   /** The store's QR codes with 30 days of opens and conversations, and the plan's cap (3). */
@@ -996,6 +1049,11 @@ export function createAdminApi(
       return storefront === undefined
         ? json({ error: 'not_found' }, 404)
         : json(await storefrontView(storefront, owner), 200);
+    }
+    if (route === 'POST /v1/admin/storefront/verify-site') {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : verifySite(storefront, owner, body, clientAddress);
     }
     if (route === 'PUT /v1/admin/storefront/slug' || route === 'DELETE /v1/admin/storefront/slug') {
       if (storefront === undefined) {

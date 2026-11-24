@@ -22,6 +22,8 @@ export interface StoreSideState {
   storedSchema: (owner: string) => Promise<StoredSchema>;
   /** Persist a newly accepted schema and new sticky strict names. */
   recordSchema: (owner: string, catalogKey: string, reading: SchemaReading) => Promise<void>;
+  /** Drop site proofs of origins the loaded config no longer lists (3). */
+  pruneVerified?: (owner: string, origins: readonly string[]) => Promise<void>;
   /** A sign that someone runs the store (S3), throttled by the store. */
   touch?: (owner: string, now: number) => Promise<void>;
   /** The storefront's periodic cleanup (2.4, 3); the owners whose slug it released. */
@@ -261,6 +263,13 @@ export class CatalogLoader {
       this.sides.set(owner, { schema: built.schema, productKey: built.productKey });
       this.unservable.delete(owner);
       this.deps.onConfig?.(owner, built.catalog.config.origins);
+      this.deps.side
+        ?.pruneVerified?.(owner, built.catalog.config.origins)
+        .catch((error: unknown) => {
+          this.deps.log(
+            `site proofs of ${owner} not pruned: ${error instanceof Error ? error.message : 'unknown'}`,
+          );
+        });
     } else {
       this.catalogs.delete(owner);
       this.sides.delete(owner);

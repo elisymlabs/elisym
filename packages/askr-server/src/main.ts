@@ -19,6 +19,7 @@ import {
 } from './config';
 import { ShopRateLimiter } from './connectors/http';
 import { ConnectorService } from './connectors/service';
+import { recheckVerifiedOrigins } from './connectors/site-recheck';
 import type { Db } from './db/db';
 import { STORES_CHANNEL } from './db/db';
 import { KeyVault } from './db/keys';
@@ -42,6 +43,9 @@ import type { PriceSource } from './stats';
 import { isListed } from './worker/catalog';
 import { readStoreConfig } from './worker/config-read';
 import { Worker } from './worker/worker';
+
+/** How often site proofs due for a re-read are looked for (3). */
+const SITE_RECHECK_MS = 60 * 60 * 1000;
 
 const STORE_POLL_MS = 60_000;
 
@@ -132,6 +136,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
         storefrontDirectory.recordSchema(owner, catalogKey, reading),
       sweep: (now) => storefrontDirectory.sweep(now),
       touch: (owner, now) => storefrontDirectory.touchStorefront(owner, now),
+      pruneVerified: (owner, origins) => storefrontDirectory.pruneVerified(owner, origins),
     },
     log,
   });
@@ -151,11 +156,13 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
 
   let server: Server | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let recheckTimer: ReturnType<typeof setInterval> | undefined;
   let unlisten: (() => Promise<void>) | undefined;
   let shuttingDown = false;
   async function stopServing(): Promise<void> {
     server?.close();
     clearInterval(pollTimer);
+    clearInterval(recheckTimer);
     connectors.stop();
     await unlisten?.().catch(() => undefined);
     // Turns in flight get a bounded wait, then the leases are given up so another instance
@@ -204,6 +211,18 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     connectors.stop();
     return;
   }
+  // Site proofs of QR code targets, re-read when due (3, N19).
+  recheckTimer = setInterval(() => {
+    recheckVerifiedOrigins({
+      storefront: storefrontDirectory,
+      proveSite: (origins, owner) => connectors.proveSite(origins, owner),
+      configFor: (owner) => catalogs.get(owner)?.config,
+      now: () => Math.floor(Date.now() / 1000),
+      log,
+    }).catch((error: unknown) => {
+      log(`site re-check failed: ${error instanceof Error ? error.message : 'unknown'}`);
+    });
+  }, SITE_RECHECK_MS);
   // Kept in the database, so its pinned path stays served after the next release (6).
   const widget = widgetBundle(widgetScript());
   const widgetVersions = new WidgetVersions(db);

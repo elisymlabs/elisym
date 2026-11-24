@@ -328,6 +328,7 @@ describe('slug admin routes (2.4)', () => {
         url: 'https://askr.elisym.network/s/cafe-roma',
         takenDown: false,
         held: [],
+        verifiedOrigins: [],
       },
     });
     expect((await call('GET', '/v1/admin/storefront')).body.slug).toBe('cafe-roma');
