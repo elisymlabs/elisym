@@ -39,6 +39,7 @@ export const CLI_USAGE = `Usage:
   askr-server storefront release <slug>          frees a live, held or quarantined slug at once
   askr-server storefront deny <pattern>          no new slug may contain it
   askr-server storefront allow <pattern>
+  askr-server storefront reports [--days <n>]    "Report this page" counts per store
   askr-server stats [--days <n>] [--json]       stores, plans, usage, cost and health (read-only)`;
 
 const POSITIVE_INT_RE = /^[1-9]\d{0,8}$/;
@@ -410,6 +411,23 @@ async function storefrontCommand(
     return result.owner === undefined
       ? `slug ${slug} freed`
       : `slug ${slug} freed (taken from ${nip19.npubEncode(result.owner)})`;
+  }
+  if (command === 'reports') {
+    const given = flags(
+      [subject, ...rest].filter((arg): arg is string => arg !== undefined),
+      ['days'],
+    );
+    const days = given.has('days') ? positiveInt('days', given.get('days')) : 30;
+    const rows = await storefront.reports(now - days * 24 * 60 * 60);
+    if (rows.length === 0) {
+      return `No reports in ${days} days`;
+    }
+    return rows
+      .map(
+        (row) =>
+          `${nip19.npubEncode(row.owner)} ${row.reports} report${row.reports === 1 ? '' : 's'} from ${row.reporters} address${row.reporters === 1 ? '' : 'es'}: ${row.reasons.join(', ')}`,
+      )
+      .join('\n');
   }
   if ((command === 'deny' || command === 'allow') && subject !== undefined && rest.length === 0) {
     const pattern = subject.toLowerCase();

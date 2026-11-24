@@ -1,0 +1,305 @@
+import { createHmac } from 'node:crypto';
+import { type CatalogItem, type FieldReading, STOREFRONT_ORIGIN } from '@elisym/askr';
+import type { StoreCatalog } from '@elisym/askr-agent';
+import * as z from 'zod';
+import type { SlugLookup } from '../state/storefront';
+import type { StoreRecord } from '../state/types';
+import type { StoreSide } from '../worker/catalog-loader';
+import type { GatewayRequest } from './gateway';
+import { WindowLimiter, ipKey } from './limits';
+
+/** Items per storefront page and the page's byte cap (2.5). */
+export const STOREFRONT_PAGE_ITEMS = 200;
+export const STOREFRONT_PAGE_BYTES = 256 * 1024;
+/** A product's byte cap; its description is cut to fit (2.5). */
+export const STOREFRONT_PRODUCT_BYTES = 128 * 1024;
+const CARD_SUMMARY_CHARS = 300;
+const MAX_PRODUCT_LINKS = 5;
+const REQUESTS_PER_IP_PER_MINUTE = 120;
+const REPORTS_PER_IP_PER_HOUR = 5;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const MAX_AGE_SECS = 60;
+const MAX_BODY_BYTES = 1024;
+const SLUG_PATH_RE = /^\/v1\/storefront\/([a-z0-9-]{1,64})(?:\/(p\/[^/]+|report))?$/;
+
+export const REPORT_REASONS = ['scam', 'illegal', 'impersonation', 'adult', 'other'] as const;
+const ReportSchema = z.object({ reason: z.enum(REPORT_REASONS) });
+
+export interface StorefrontApiDeps {
+  lookupSlug: (slug: string, now: number) => Promise<SlugLookup | undefined>;
+  store: (owner: string) => Promise<StoreRecord | undefined>;
+  catalogFor: (owner: string) => StoreCatalog | undefined;
+  sideFor: (owner: string) => StoreSide | undefined;
+  isUnservable: (owner: string) => boolean;
+  report: (owner: string, reason: string, ipHash: string, now: number) => Promise<void>;
+  /** Keys the reporter's IP hash. */
+  secretKey: Uint8Array;
+  now?: () => number;
+}
+
+const CORS = {
+  'access-control-allow-origin': STOREFRONT_ORIGIN,
+  vary: 'origin',
+};
+
+function json(body: unknown, status: number, cache = false): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': cache ? `public, max-age=${MAX_AGE_SECS}` : 'no-store',
+      'x-content-type-options': 'nosniff',
+      ...CORS,
+    },
+  });
+}
+
+/** At most `max` code points, never half a surrogate pair. */
+function cut(text: string, max: number): string {
+  const points = [...text];
+  return points.length <= max ? text : points.slice(0, max).join('');
+}
+
+/** Character order of `d`, the cursor's order. */
+function byD(left: CatalogItem, right: CatalogItem): number {
+  if (left.d === right.d) {
+    return 0;
+  }
+  return left.d < right.d ? -1 : 1;
+}
+
+function bytesOf(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
+/** The fields a card shows (2.2): `onCard` ones with data, and every strict one, unknown written out. */
+function cardFields(catalog: StoreCatalog, item: CatalogItem): FieldReading[] {
+  const onCard = new Set(
+    (catalog.schema?.fields ?? []).filter((field) => field.onCard).map((field) => field.name),
+  );
+  return catalog
+    .viewOf(item)
+    .fields.filter(
+      (reading) => reading.strict || (onCard.has(reading.name) && reading.state !== 'unknown'),
+    );
+}
+
+function priceOf(item: CatalogItem) {
+  return {
+    amount: item.price.amount,
+    currency: item.price.currency,
+    ...(item.price.frequency === undefined ? {} : { frequency: item.price.frequency }),
+    ...(item.priceFrom ? { from: true } : {}),
+  };
+}
+
+function card(catalog: StoreCatalog, item: CatalogItem) {
+  const [image] = item.images;
+  return {
+    d: item.d,
+    title: item.title,
+    summary: cut(item.summary ?? item.description, CARD_SUMMARY_CHARS),
+    ...(image === undefined ? {} : { image }),
+    price: priceOf(item),
+    visibility: item.visibility,
+    topics: item.topics,
+    fields: cardFields(catalog, item),
+  };
+}
+
+/** The store header every storefront answer starts with (2.2). */
+function header(record: StoreRecord, catalog: StoreCatalog) {
+  const { config } = catalog;
+  const storefront = config.storefront;
+  return {
+    name: config.name,
+    language: config.language,
+    languages: [config.language, ...(storefront?.languages ?? [])],
+    currency: config.currency,
+    handoff: storefront?.handoff ?? 'link',
+    strictNote: storefront?.strictNote ?? null,
+    listTotal: storefront?.listTotal ?? true,
+    logo: storefront?.logo ?? null,
+    branding: record.tier?.branding ?? true,
+    owner: record.owner,
+    assistant: config.assistant,
+  };
+}
+
+/** A product's own page (2.2): every field with data and every strict one, cut to its byte cap. */
+function product(catalog: StoreCatalog, item: CatalogItem) {
+  const fields = catalog
+    .viewOf(item)
+    .fields.filter((reading) => reading.strict || reading.state !== 'unknown');
+  const ownPage = catalog.pageUrl(item);
+  const body = {
+    d: item.d,
+    title: item.title,
+    ...(item.summary === undefined ? {} : { summary: item.summary }),
+    description: '',
+    images: item.images,
+    price: priceOf(item),
+    visibility: item.visibility,
+    topics: item.topics,
+    options: item.options,
+    variants: item.variants,
+    fields,
+    // The merchant's own page, never the storefront itself; other links show their host (2.2).
+    ...(ownPage === undefined || ownPage.startsWith(`${STOREFRONT_ORIGIN}/`)
+      ? {}
+      : { page: ownPage }),
+    links: item.links.slice(0, MAX_PRODUCT_LINKS),
+    attrs: catalog.viewOf(item).freeAttrs,
+  };
+  const room = STOREFRONT_PRODUCT_BYTES - bytesOf(body);
+  if (room <= 2) {
+    return { ...body, truncated: item.description.length > 0 };
+  }
+  // The longest prefix of the description whose JSON fits the room left.
+  const points = [...item.description];
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (bytesOf(points.slice(0, middle).join('')) <= room) {
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return {
+    ...body,
+    description: points.slice(0, low).join(''),
+    ...(low < points.length ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * The public storefront API (2.5): a store's catalog page by slug, one product, and "Report this
+ * page". Read from the worker's cached catalog, no LLM work; readable only by the storefront
+ * origin; rate-limited per IP. Undefined for other paths.
+ */
+export function createStorefrontApi(
+  deps: StorefrontApiDeps,
+): (input: GatewayRequest) => Promise<Response | undefined> {
+  const now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+  const requestsPerIp = new WindowLimiter(REQUESTS_PER_IP_PER_MINUTE, MINUTE_MS);
+  const reportsPerIp = new WindowLimiter(REPORTS_PER_IP_PER_HOUR, HOUR_MS);
+
+  /** The live store behind a slug, or the answer that says why there is none. */
+  const resolve = async (
+    slug: string,
+  ): Promise<{ record: StoreRecord; catalog: StoreCatalog } | Response> => {
+    const found = await deps.lookupSlug(slug, now());
+    if (found === undefined) {
+      return json({ error: 'not_found' }, 404, true);
+    }
+    if (found.state === 'moved') {
+      return json({ moved: found.to }, 200, true);
+    }
+    if (found.takenDown) {
+      return json({ unavailable: true, reason: 'taken_down' }, 410, true);
+    }
+    const record = await deps.store(found.owner);
+    if (record === undefined || record.status !== 'active' || record.tier === undefined) {
+      return json({ unavailable: true, reason: 'inactive' }, 410, true);
+    }
+    const catalog = deps.catalogFor(found.owner);
+    if (catalog === undefined) {
+      return deps.isUnservable(found.owner)
+        ? json({ unavailable: true, reason: 'inactive' }, 410, true)
+        : json({ error: 'not_ready' }, 503);
+    }
+    if (catalog.config.storefront === undefined) {
+      return json({ unavailable: true, reason: 'disabled' }, 410, true);
+    }
+    return { record, catalog };
+  };
+
+  const page = (record: StoreRecord, catalog: StoreCatalog, url: URL): Response => {
+    const cursor = url.searchParams.get('cursor') ?? '';
+    const sorted = [...catalog.items.values()].sort(byD);
+    const after = sorted.filter((item) => item.d > cursor);
+    const top = {
+      store: header(record, catalog),
+      schema: { fields: deps.sideFor(record.owner)?.schema.schema.fields ?? [] },
+      total: sorted.length,
+    };
+    let room = STOREFRONT_PAGE_BYTES - bytesOf(top) - 64;
+    const items: ReturnType<typeof card>[] = [];
+    for (const item of after) {
+      if (items.length >= STOREFRONT_PAGE_ITEMS) {
+        break;
+      }
+      const entry = card(catalog, item);
+      const size = bytesOf(entry) + 1;
+      if (size > room && items.length > 0) {
+        break;
+      }
+      items.push(entry);
+      room -= size;
+    }
+    const last = items.at(-1);
+    const more = last !== undefined && after.length > items.length;
+    return json({ ...top, items, cursor: more ? last.d : null }, 200, true);
+  };
+
+  return async ({ request, clientAddress }) => {
+    const url = new URL(request.url);
+    const match = SLUG_PATH_RE.exec(url.pathname);
+    if (match === null) {
+      return undefined;
+    }
+    const [, slug = '', rest] = match;
+    const method = request.method;
+    const isReport = rest === 'report';
+    if (isReport ? method !== 'POST' : method !== 'GET') {
+      return json({ error: 'not_found' }, 404);
+    }
+    if (!requestsPerIp.hit(ipKey(clientAddress), now() * 1000)) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+    const resolved = await resolve(slug);
+    if (resolved instanceof Response) {
+      return resolved;
+    }
+    const { record, catalog } = resolved;
+    if (isReport) {
+      const text = await request.text();
+      let parsed: unknown;
+      try {
+        parsed = text.length > MAX_BODY_BYTES ? undefined : JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+      const report = ReportSchema.safeParse(parsed);
+      if (!report.success) {
+        return json({ error: 'bad_request' }, 400);
+      }
+      if (!reportsPerIp.hit(ipKey(clientAddress), now() * 1000)) {
+        return json({ error: 'rate_limited' }, 429);
+      }
+      const ipHash = createHmac('sha256', deps.secretKey)
+        .update(`askr-report:${ipKey(clientAddress)}`)
+        .digest('hex')
+        .slice(0, 32);
+      await deps.report(record.owner, report.data.reason, ipHash, now());
+      return new Response(null, { status: 204, headers: CORS });
+    }
+    if (rest === undefined) {
+      return page(record, catalog, url);
+    }
+    let d: string;
+    try {
+      d = decodeURIComponent(rest.slice('p/'.length));
+    } catch {
+      return json({ error: 'not_found' }, 404, true);
+    }
+    const item = catalog.items.get(d);
+    if (item === undefined) {
+      return json({ error: 'not_found' }, 404, true);
+    }
+    return json({ store: header(record, catalog), product: product(catalog, item) }, 200, true);
+  };
+}

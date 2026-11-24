@@ -13,6 +13,8 @@ export interface RouteHandlers {
   adminPages?: ((input: GatewayRequest) => Response | undefined) | undefined;
   admin: (input: GatewayRequest) => Promise<Response | undefined>;
   storeDocs: (input: GatewayRequest) => Promise<Response | undefined>;
+  /** The public storefront API (2.5); undefined for other paths. */
+  storefrontApi?: ((input: GatewayRequest) => Promise<Response | undefined>) | undefined;
   /** Stripe's webhook (`POST /v1/stripe/webhook`); undefined for other paths. */
   stripeWebhook?: ((request: Request) => Promise<Response | undefined>) | undefined;
   gateway: (input: GatewayRequest) => Promise<Response>;
@@ -33,6 +35,7 @@ export function composeHandler(
     serverLlmsTxt(input) ??
     (await handlers.admin(input)) ??
     (await handlers.storeDocs(input)) ??
+    (await handlers.storefrontApi?.(input)) ??
     (await handlers.stripeWebhook?.(input.request)) ??
     handlers.gateway(input);
 }
@@ -54,6 +57,7 @@ export interface RoutesDeps extends Pick<
   stripeFor: (secretKey: string) => StripeGateway;
   adminPages?: (input: GatewayRequest) => Response | undefined;
   storeDocs: (input: GatewayRequest) => Promise<Response | undefined>;
+  storefrontApi?: (input: GatewayRequest) => Promise<Response | undefined>;
   gateway: (input: GatewayRequest) => Promise<Response>;
   now?: () => number;
   log: (message: string) => void;
@@ -100,6 +104,7 @@ export function createRoutes(deps: RoutesDeps): {
     adminPages: deps.adminPages,
     admin,
     storeDocs: deps.storeDocs,
+    storefrontApi: deps.storefrontApi,
     stripeWebhook: createStripeWebhook(billing),
     gateway: deps.gateway,
   });

@@ -350,8 +350,16 @@ export class StorefrontDirectory {
     });
   }
 
-  /** The merchant lets the slug go (held as a rename would be); false when there was none. */
-  async releaseSlug(owner: string, now: number): Promise<boolean> {
+  /**
+   * The slug is let go (held as a rename would be): by the merchant (`limited`, counted like a
+   * rename, so release and claim cannot cycle past the monthly cap) or by the idle sweep. False
+   * when there was none, or the merchant's cap is reached.
+   */
+  async releaseSlug(
+    owner: string,
+    now: number,
+    options: { limited: boolean } = { limited: false },
+  ): Promise<{ released: boolean; refusal?: 'daily_limit' | 'monthly_limit' }> {
     return this.db.transaction(async (tx) => {
       await tx.query('select pg_advisory_xact_lock($1)', [SLUG_LOCK_ID]);
       const [current] = await tx.query<{ slug: string | null; slug_set_at: number | null }>(
@@ -359,7 +367,13 @@ export class StorefrontDirectory {
         [owner],
       );
       if (current?.slug === null || current === undefined) {
-        return false;
+        return { released: false };
+      }
+      if (options.limited) {
+        const refusal = await this.changeLimit(tx, owner, true, now);
+        if (refusal !== undefined) {
+          return { released: false, refusal };
+        }
       }
       await this.release(tx, owner, current.slug, current.slug_set_at, now, null);
       await tx.query('update stores set slug = null, slug_set_at = null where owner = $1', [owner]);
@@ -368,7 +382,7 @@ export class StorefrontDirectory {
         'release',
         now,
       ]);
-      return true;
+      return { released: true };
     });
   }
 
@@ -447,7 +461,7 @@ export class StorefrontDirectory {
     );
     const released: string[] = [];
     for (const { owner } of idle) {
-      if (await this.releaseSlug(owner, now)) {
+      if ((await this.releaseSlug(owner, now)).released) {
         released.push(owner);
       }
     }
@@ -462,24 +476,29 @@ export class StorefrontDirectory {
     return released;
   }
 
-  /** Why the merchant may not change the slug now: the daily or monthly cap (2.4, R3). */
+  /**
+   * Why the merchant may not change the slug now: the daily or monthly cap (2.4, R3). Renames
+   * and releases count against the month; a first claim does not.
+   */
   private async changeLimit(
     tx: Queryable,
     owner: string,
-    isRename: boolean,
+    countsMonthly: boolean,
     now: number,
   ): Promise<'daily_limit' | 'monthly_limit' | undefined> {
     const [counts] = await tx.query<{ today: number; month: number }>(
       `select
          count(*) filter (where changed_at >= $2)::int as today,
-         count(*) filter (where kind = 'rename' and changed_at >= $3)::int as month
+         count(*) filter (where kind in ('rename', 'release') and changed_at >= $3)::int as month
        from slug_changes where owner = $1`,
       [owner, Math.floor(now / DAY_SECS) * DAY_SECS, monthStart(now)],
     );
     if ((counts?.today ?? 0) >= SLUG_CHANGES_PER_DAY) {
       return 'daily_limit';
     }
-    return isRename && (counts?.month ?? 0) >= SLUG_RENAMES_PER_MONTH ? 'monthly_limit' : undefined;
+    return countsMonthly && (counts?.month ?? 0) >= SLUG_RENAMES_PER_MONTH
+      ? 'monthly_limit'
+      : undefined;
   }
 
   /** Why `slug` is not free for `owner`: live elsewhere, held for another, quarantined, a lookalike. */
@@ -547,6 +566,33 @@ export class StorefrontDirectory {
         entry.released_at + SLUG_HOLD_SECS,
       ]);
     }
+  }
+
+  /** "Report this page" (2.6): a reason and the reporter's IP hash, no content. */
+  async report(owner: string, reason: string, ipHash: string, now: number): Promise<void> {
+    await this.db.query(
+      'insert into storefront_reports (owner, reason, ip_hash, created_at) values ($1, $2, $3, $4)',
+      [owner, reason, ipHash, now],
+    );
+  }
+
+  /** Reports per store since `since`, most reported first, distinct reporters counted (2.6). */
+  async reports(
+    since: number,
+  ): Promise<{ owner: string; reports: number; reporters: number; reasons: string[] }[]> {
+    const rows = await this.db.query<{
+      owner: string;
+      reports: number;
+      reporters: number;
+      reasons: string[];
+    }>(
+      `select owner, count(*)::int as reports, count(distinct ip_hash)::int as reporters,
+         array_agg(distinct reason order by reason) as reasons
+       from storefront_reports where created_at >= $1
+       group by owner order by reporters desc, reports desc, owner`,
+      [since],
+    );
+    return rows;
   }
 
   /** Drop names from the sticky strict set on the merchant's explicit request (4.5); the count removed. */

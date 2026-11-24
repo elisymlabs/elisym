@@ -1,5 +1,11 @@
 import { createHmac } from 'node:crypto';
-import { type StoreConfig, buildTicket, checkTicket, parseAddress } from '@elisym/askr';
+import {
+  STOREFRONT_ORIGIN,
+  type StoreConfig,
+  buildTicket,
+  checkTicket,
+  parseAddress,
+} from '@elisym/askr';
 import { HEX_PUBKEY_RE } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
@@ -113,6 +119,11 @@ export interface GatewayDeps {
   widget?: WidgetSource;
   /** A loaded store's effective schema (4.1); absent: `/v1/schema` is not served. */
   sideFor?: (owner: string) => StoreSide | undefined;
+  /**
+   * The store's live storefront page (`https://askr.elisym.network/s/<slug>`): its config turns it
+   * on, a slug is set and it is not taken down (2.4). Absent: no store has one.
+   */
+  storefrontBaseFor?: (owner: string) => string | undefined;
   now?: () => number;
 }
 
@@ -229,8 +240,25 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
     return earlier.state === 'found' ? pinnedWidget(earlier.script) : undefined;
   };
 
-  const allowedOrigin = (config: StoreConfig | undefined, origin: string | null) =>
-    config !== undefined && origin !== null && config.origins.includes(origin) ? origin : undefined;
+  /**
+   * The page's origin when the store allows it: one of its config origins, or the storefront
+   * origin while its storefront is live (M5).
+   */
+  const allowedOrigin = (
+    owner: string | undefined,
+    config: StoreConfig | undefined,
+    origin: string | null,
+  ): string | undefined => {
+    if (config === undefined || origin === null || owner === undefined) {
+      return undefined;
+    }
+    if (config.origins.includes(origin)) {
+      return origin;
+    }
+    return origin === STOREFRONT_ORIGIN && deps.storefrontBaseFor?.(owner) !== undefined
+      ? origin
+      : undefined;
+  };
 
   const session = async ({ request, clientAddress }: GatewayRequest): Promise<Response> => {
     const parsed = SessionRequestSchema.safeParse(await readJson(request));
@@ -265,8 +293,15 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
       // Active but its catalog is not loaded yet (a relay outage at boot): the widget retries later.
       return json({ error: 'not_ready' }, 503, requestOrigin);
     }
-    const origin = allowedOrigin(config, request.headers.get('origin'));
-    if (origin === undefined) {
+    const origin = allowedOrigin(owner, config, request.headers.get('origin'));
+    // The storefront origin also needs the store's record to say the slug is live: a takedown
+    // or rename reaches the catalog only at its next reload.
+    if (
+      origin === undefined ||
+      (origin === STOREFRONT_ORIGIN &&
+        !config.origins.includes(origin) &&
+        record.storefrontSlug === undefined)
+    ) {
       return json({ error: 'forbidden' }, 403, requestOrigin);
     }
     if (!ticketsPerStore.hit(owner, nowSecs * 1000, record.tier.ticketsPerStorePerMinute)) {
@@ -290,8 +325,16 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
     const side = deps.sideFor?.(owner);
     const schemaHash =
       side !== undefined && side.schema.schema.fields.length > 0 ? side.schema.hash : null;
+    // Product pages of a store without a site of its own are on the storefront (2.3).
+    const storefrontBase = deps.storefrontBaseFor?.(owner) ?? null;
     return json(
-      { ticket, assistant: config.assistant, branding: record.tier.branding, schemaHash },
+      {
+        ticket,
+        assistant: config.assistant,
+        branding: record.tier.branding,
+        schemaHash,
+        storefrontBase,
+      },
       200,
       origin,
     );
@@ -306,7 +349,7 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
     const owner = ticket.tags.find((tag) => tag[0] === 'store')?.[1];
     const visitor = ticket.tags.find((tag) => tag[0] === 'p')?.[1];
     const config = owner === undefined ? undefined : deps.configFor(owner);
-    const origin = allowedOrigin(config, request.headers.get('origin'));
+    const origin = allowedOrigin(owner, config, request.headers.get('origin'));
     if (owner === undefined || visitor === undefined || origin === undefined) {
       return json({ error: 'forbidden' }, 403);
     }

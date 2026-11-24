@@ -770,7 +770,10 @@ export function createAdminApi(
       return json({ error: 'rate_limited' }, 429);
     }
     if (slug === undefined) {
-      await storefront.directory.releaseSlug(owner, now());
+      const result = await storefront.directory.releaseSlug(owner, now(), { limited: true });
+      if (result.refusal !== undefined) {
+        return json({ error: 'slug_refused', reason: result.refusal }, 409);
+      }
     } else {
       const result = await storefront.directory.setSlug(owner, slug, now(), { limited: true });
       if (!result.ok) {

@@ -183,6 +183,22 @@ describe('slug lifecycle (2.4, N6, N14, R3, S3)', () => {
     expect(
       await storefront.setSlug(store, 'a-5', Date.UTC(2030, 1, 1) / 1000, { limited: true }),
     ).toEqual({ ok: true, previous: 'a-4' });
+    // Letting go and claiming again counts like a rename: no way around the month's cap.
+    const cycle = await stores(1);
+    const cycled = owner(cycle, 0);
+    const day1 = Date.UTC(2030, 2, 1) / 1000;
+    await cycle.storefront.setSlug(cycled, 'c-0', day1, { limited: true });
+    for (let index = 1; index <= 3; index += 1) {
+      const at = day1 + index * DAY;
+      expect(await cycle.storefront.releaseSlug(cycled, at, { limited: true })).toEqual({
+        released: true,
+      });
+      await cycle.storefront.setSlug(cycled, `c-${index}`, at + 1, { limited: true });
+    }
+    expect(await cycle.storefront.releaseSlug(cycled, day1 + 5 * DAY, { limited: true })).toEqual({
+      released: false,
+      refusal: 'monthly_limit',
+    });
     // The operator is not limited.
     expect(await storefront.setSlug(store, 'a-9', nextDay + 2, { limited: false })).toMatchObject({
       ok: true,

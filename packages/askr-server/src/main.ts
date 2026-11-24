@@ -28,6 +28,7 @@ import { createGateway } from './gateway/gateway';
 import { serveGateway } from './gateway/http';
 import { createRoutes } from './gateway/routes';
 import { createStoreDocs, statusFromDirectory } from './gateway/store-docs-http';
+import { createStorefrontApi } from './gateway/storefront';
 import { WidgetVersions, widgetBundle } from './gateway/widget';
 import { StoreEventPublisher } from './publisher';
 import { createServerPool } from './relay/pool';
@@ -213,6 +214,16 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     isListed: (owner, address) => isListed(catalogs.get(owner), address),
     isUnservable: (owner) => worker.isUnservable(owner),
     sideFor: (owner) => worker.sides.get(owner),
+    storefrontBaseFor: (owner) => catalogs.get(owner)?.storefrontBase,
+  });
+  const storefrontApi = createStorefrontApi({
+    lookupSlug: (slug, now) => storefrontDirectory.lookupSlug(slug, now),
+    store: (owner) => state.store(owner),
+    catalogFor: (owner) => catalogs.get(owner),
+    sideFor: (owner) => worker.sides.get(owner),
+    isUnservable: (owner) => worker.isUnservable(owner),
+    report: (owner, reason, ipHash, now) => storefrontDirectory.report(owner, reason, ipHash, now),
+    secretKey: gatewaySecretKey,
   });
   // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
   const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
@@ -242,6 +253,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     stripeFor: (secretKey) => createStripeGateway(secretKey),
     ...(adminPages === undefined ? {} : { adminPages }),
     storeDocs,
+    storefrontApi,
     gateway,
     log,
   });
