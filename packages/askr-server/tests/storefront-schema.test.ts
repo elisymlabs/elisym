@@ -3,7 +3,9 @@ import {
   type FieldSchemaInput,
   FIELD_SCHEMA_D_TAG,
   KIND_FIELD_SCHEMA,
+  KIND_CONFIG,
   buildCatalogItemEvent,
+  buildConfigEvent,
   buildFieldSchemaEvent,
 } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
@@ -23,6 +25,7 @@ import { FakePool } from './fake-pool';
 import {
   HOLDER,
   NOW,
+  ORIGIN,
   type SyntheticStore,
   stateWith,
   storeRecord,
@@ -247,10 +250,11 @@ async function loaded(
   for (const event of events) {
     pool.relay(RELAY).accept(event);
   }
-  const record = await seeded.state.store(store.owner);
-  if (record === undefined) {
+  const found = await seeded.state.store(store.owner);
+  if (found === undefined) {
     throw new Error('no store');
   }
+  const record = { ...found, storefrontSlug: 'cafe' };
   const directory = new StorefrontDirectory(seeded.db);
   const logs: string[] = [];
   const loader = new CatalogLoader({
@@ -262,7 +266,6 @@ async function loaded(
     side: {
       storedSchema: (owner) => directory.storedSchema(owner),
       recordSchema: (owner, key, reading) => directory.recordSchema(owner, key, reading),
-      storefrontBase: async () => 'https://askr.elisym.network/s/cafe',
     },
   });
   loaders.push(loader);
@@ -278,7 +281,8 @@ describe('the catalog loader with schemas (4.1, N12)', () => {
     const first = await loaded(store, [...store.events, valid]);
     const catalog = first.loader.catalogs.get(store.owner);
     expect(catalog?.schema?.fields.map((field) => field.name)).toEqual(['allergens', 'spicy']);
-    expect(catalog?.storefrontBase).toBe('https://askr.elisym.network/s/cafe');
+    // The config does not turn the storefront on: no storefront links, whatever the slug.
+    expect(catalog?.storefrontBase).toBeUndefined();
     expect(first.loader.sides.get(store.owner)?.productKey).toBe(store.catalogKey);
     expect((await first.directory.storedSchema(store.owner)).stickyStrictNames).toEqual([
       'allergens',
@@ -293,6 +297,43 @@ describe('the catalog loader with schemas (4.1, N12)', () => {
     expect(
       second.loader.catalogs.get(store.owner)?.schema?.fields.map((field) => field.name),
     ).toEqual(['allergens', 'spicy']);
+  });
+
+  it('links products to the storefront only when the config turns it on and a slug is live', async () => {
+    const store = syntheticStore();
+    const config = finalizeEvent(
+      buildConfigEvent(
+        {
+          assistant: store.assistant,
+          origins: [ORIGIN],
+          name: 'Cafe',
+          language: 'en',
+          currency: 'USD',
+          source: { kind: 'catalog' },
+          catalogKey: store.catalogKey,
+          storefront: {},
+          createdAt: NOW - 90,
+        },
+        store.ownerSecret,
+      ),
+      store.ownerSecret,
+    );
+    const hosted = finalizeEvent(
+      buildCatalogItemEvent({
+        d: 'google:h1',
+        title: 'Hosted only',
+        description: 'No page of its own.',
+        price: { amount: '5', currency: 'USD' },
+        createdAt: NOW - 40,
+      }),
+      store.catalogSecret,
+    );
+    const events = [...store.events.filter((event) => event.kind !== KIND_CONFIG), config, hosted];
+    const { loader } = await loaded(store, events);
+    const catalog = loader.catalogs.get(store.owner);
+    expect(catalog?.storefrontBase).toBe('https://askr.elisym.network/s/cafe');
+    const item = catalog?.items.get('google:h1');
+    expect(item && catalog?.pageUrl(item)).toBe('https://askr.elisym.network/s/cafe/p/google%3Ah1');
   });
 
   it('a strict value past the 30th attr tag reads after the schema loads (B1)', async () => {
@@ -346,7 +387,6 @@ describe('the catalog loader with schemas (4.1, N12)', () => {
           throw new Error('db down');
         },
         recordSchema: async () => undefined,
-        storefrontBase: async () => undefined,
       },
     });
     loaders.push(loader);
@@ -401,8 +441,6 @@ describe('schema routes (4.2, N11) and the public schema file (N25)', () => {
       storefront: {
         directory,
         sideFor,
-        ownerForCatalogKey: (key) =>
-          [...loader.sides].find(([, side]) => side.productKey === key)?.[0],
         reloadStore: (owner) => reloads.push(owner),
       },
       now: () => NOW,
@@ -439,9 +477,16 @@ describe('schema routes (4.2, N11) and the public schema file (N25)', () => {
     const byOwner = await call('GET', '/v1/admin/schema', store.ownerSecret);
     expect(byOwner.status).toBe(200);
     expect(byOwner.body.stickyStrictNames).toEqual(['allergens']);
-    const byKey = await call('GET', '/v1/admin/schema', store.catalogSecret);
+    const byKey = await call('GET', `/v1/admin/schema?store=${store.owner}`, store.catalogSecret);
     expect(byKey.body).toEqual(byOwner.body);
-    expect((await call('GET', '/v1/admin/schema', other.catalogSecret)).status).toBe(404);
+    // K never names a store by itself, and another store's K is refused for this one.
+    expect((await call('GET', '/v1/admin/schema', store.catalogSecret)).status).toBe(404);
+    expect(
+      (await call('GET', `/v1/admin/schema?store=${store.owner}`, other.catalogSecret)).status,
+    ).toBe(404);
+    expect(
+      (await call('GET', `/v1/admin/schema?store=${other.owner}`, store.catalogSecret)).status,
+    ).toBe(404);
     // A store not loaded here yet answers not_ready, never an empty schema.
     expect((await call('GET', '/v1/admin/schema', other.ownerSecret)).status).toBe(503);
     // K is accepted on the schema routes only.
@@ -450,9 +495,14 @@ describe('schema routes (4.2, N11) and the public schema file (N25)', () => {
 
   it('unstrict drops sticky names and reloads the store', async () => {
     const { store, call, reloads, directory } = await setup();
-    const result = await call('POST', '/v1/admin/schema/unstrict', store.catalogSecret, {
-      names: ['allergens'],
-    });
+    const result = await call(
+      'POST',
+      `/v1/admin/schema/unstrict?store=${store.owner}`,
+      store.catalogSecret,
+      {
+        names: ['allergens'],
+      },
+    );
     expect(result).toEqual({ status: 200, body: { removed: 1 } });
     expect(reloads).toEqual([store.owner]);
     expect((await directory.storedSchema(store.owner)).stickyStrictNames).toEqual([]);

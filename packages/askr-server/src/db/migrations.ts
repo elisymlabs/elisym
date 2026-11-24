@@ -443,6 +443,7 @@ create table slug_denylist (
 -- Slug claims and changes, for the per-store daily and monthly caps (2.4, R3).
 create table slug_changes (
   owner text not null references stores (owner) on delete cascade on update cascade,
+  kind text not null check (kind in ('claim', 'rename', 'release')),
   changed_at bigint not null
 );
 create index slug_changes_owner on slug_changes (owner, changed_at);

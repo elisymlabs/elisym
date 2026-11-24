@@ -1,6 +1,140 @@
+import { STOREFRONT_ORIGIN } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
-import type { Db } from '../db/db';
+import type { Db, Queryable } from '../db/db';
 import type { SchemaReading, StoredSchema } from '../worker/schema';
+
+const DAY_SECS = 24 * 60 * 60;
+/** A slug a store let go after real use stays its owner's this long (N6). */
+export const SLUG_HOLD_SECS = 365 * DAY_SECS;
+/** Only a slug live this long is held at all; one renamed away sooner is freed (R3). */
+export const SLUG_MIN_LIVE_SECS = 30 * DAY_SECS;
+/** A store with no sign of life this long loses its slug, held for its owner (S3). */
+export const SLUG_IDLE_SECS = 90 * DAY_SECS;
+/** Held slugs per store; a further one sends the oldest into quarantine (N14). */
+export const MAX_HELD_SLUGS = 3;
+/** Slug claims and changes per store per UTC day, and renames per calendar month (2.4, R3). */
+export const SLUG_CHANGES_PER_DAY = 3;
+export const SLUG_RENAMES_PER_MONTH = 3;
+/** `storefront_active_at` is written at most this often per store (S3). */
+const ACTIVE_THROTTLE_SECS = 60 * 60;
+const SLUG_LOCK_ID = 7_301_996;
+
+export const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/;
+/**
+ * Slugs nobody may take (2.4): our own names and paths, and words a page could pose as a bank or
+ * a payment service with.
+ */
+export const RESERVED_SLUGS: readonly string[] = [
+  'askr',
+  'elisym',
+  'admin',
+  'api',
+  'app',
+  's',
+  'q',
+  'www',
+  'help',
+  'support',
+  'login',
+  'signin',
+  'pay',
+  'payment',
+  'payments',
+  'checkout',
+  'bank',
+  'banking',
+  'wallet',
+  'paypal',
+  'stripe',
+  'visa',
+  'mastercard',
+  'amex',
+  'secure',
+  'verify',
+  'account',
+  'billing',
+  'official',
+];
+
+export type SlugRefusal =
+  | 'invalid'
+  | 'reserved'
+  | 'taken'
+  | 'held'
+  | 'confusable'
+  | 'daily_limit'
+  | 'monthly_limit';
+
+/** What a public slug names (2.5): a live store, a store that moved off it, or nothing. */
+export type SlugLookup =
+  | { state: 'live'; owner: string; takenDown: boolean }
+  | { state: 'moved'; owner: string; to: string };
+
+/** A store's slug and the ones it holds (2.4), for its admin. */
+export interface SlugState {
+  slug: string | null;
+  setAt: number | null;
+  takenDown: boolean;
+  held: { slug: string; releasedAt: number; quarantinedUntil: number | null }[];
+}
+
+/** A plan's storefront numbers (Q1), beside its chat limits. */
+export interface StorefrontLimits {
+  maxQrCodes: number;
+  /** Translated languages beyond the catalog's own. */
+  storefrontLanguages: number;
+  /** The import and translation job budget per month, USD as a decimal string (5.8). */
+  jobBudgetUsd: string;
+  mediaBytes: number;
+}
+
+interface LimitsRow extends Record<string, unknown> {
+  max_qr_codes: number;
+  storefront_languages: number;
+  job_budget_usd: string;
+  media_bytes: number;
+}
+
+function limitsOf(row: LimitsRow): StorefrontLimits {
+  return {
+    maxQrCodes: row.max_qr_codes,
+    storefrontLanguages: row.storefront_languages,
+    jobBudgetUsd: row.job_budget_usd,
+    mediaBytes: row.media_bytes,
+  };
+}
+
+/** A slug's storefront page (2.3). */
+export function storefrontBaseOf(slug: string): string {
+  return `${STOREFRONT_ORIGIN}/s/${slug}`;
+}
+
+/** The form two slugs are compared in for lookalikes: hyphens do not count (2.4). */
+export function slugSkeleton(slug: string): string {
+  return slug.replaceAll('-', '');
+}
+
+/** Why a slug can never be taken, whoever asks: its form, a reserved word, a denied pattern. */
+export function slugFormRefusal(
+  slug: string,
+  denylist: readonly string[],
+): 'invalid' | 'reserved' | undefined {
+  if (!SLUG_RE.test(slug)) {
+    return 'invalid';
+  }
+  const skeleton = slugSkeleton(slug);
+  if (RESERVED_SLUGS.some((word) => slugSkeleton(word) === skeleton)) {
+    return 'reserved';
+  }
+  return denylist.some((pattern) => pattern.length > 0 && skeleton.includes(slugSkeleton(pattern)))
+    ? 'reserved'
+    : undefined;
+}
+
+function monthStart(now: number): number {
+  const date = new Date(now * 1000);
+  return Math.floor(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) / 1000);
+}
 
 function isEvent(value: unknown): value is NostrEvent {
   if (typeof value !== 'object' || value === null) {
@@ -24,6 +158,45 @@ function isEvent(value: unknown): value is NostrEvent {
  */
 export class StorefrontDirectory {
   constructor(private readonly db: Db) {}
+
+  /** The storefront numbers of a tier (Q1); undefined for an unknown tier. */
+  async tierLimits(name: string): Promise<StorefrontLimits | undefined> {
+    const [row] = await this.db.query<LimitsRow>(
+      'select max_qr_codes, storefront_languages, job_budget_usd, media_bytes from tiers where name = $1',
+      [name],
+    );
+    return row === undefined ? undefined : limitsOf(row);
+  }
+
+  /** The storefront numbers of the store's tier; undefined while it has none (pending). */
+  async storeLimits(owner: string): Promise<StorefrontLimits | undefined> {
+    const [row] = await this.db.query<LimitsRow>(
+      `select t.max_qr_codes, t.storefront_languages, t.job_budget_usd, t.media_bytes
+       from stores s join tiers t on t.name = s.tier where s.owner = $1`,
+      [owner],
+    );
+    return row === undefined ? undefined : limitsOf(row);
+  }
+
+  /** Change the storefront numbers given; the rest stay. False for an unknown tier. */
+  async setTierLimits(name: string, limits: Partial<StorefrontLimits>): Promise<boolean> {
+    const rows = await this.db.query(
+      `update tiers set
+         max_qr_codes = coalesce($2, max_qr_codes),
+         storefront_languages = coalesce($3, storefront_languages),
+         job_budget_usd = coalesce($4::numeric, job_budget_usd),
+         media_bytes = coalesce($5, media_bytes)
+       where name = $1 returning 1`,
+      [
+        name,
+        limits.maxQrCodes ?? null,
+        limits.storefrontLanguages ?? null,
+        limits.jobBudgetUsd ?? null,
+        limits.mediaBytes ?? null,
+      ],
+    );
+    return rows.length > 0;
+  }
 
   /** What the database remembers of a store's schema (4.1). */
   async storedSchema(owner: string): Promise<StoredSchema> {
@@ -69,6 +242,311 @@ export class StorefrontDirectory {
         );
       }
     });
+  }
+
+  async slugState(owner: string, now: number): Promise<SlugState> {
+    const [row] = await this.db.query<{
+      slug: string | null;
+      slug_set_at: number | null;
+      storefront_takedown_at: number | null;
+    }>('select slug, slug_set_at, storefront_takedown_at from stores where owner = $1', [owner]);
+    const held = await this.db.query<{
+      slug: string;
+      released_at: number;
+      quarantined_until: number | null;
+    }>(
+      `select slug, released_at, quarantined_until from slug_history
+       where owner = $1 and (released_at > $2 or quarantined_until > $3)
+       order by released_at`,
+      [owner, now - SLUG_HOLD_SECS, now],
+    );
+    return {
+      slug: row?.slug ?? null,
+      setAt: row?.slug_set_at ?? null,
+      takenDown: (row?.storefront_takedown_at ?? null) !== null,
+      held: held.map((entry) => ({
+        slug: entry.slug,
+        releasedAt: entry.released_at,
+        quarantinedUntil: entry.quarantined_until,
+      })),
+    };
+  }
+
+  /** The operator's denied patterns (2.4). */
+  async denylist(): Promise<string[]> {
+    const rows = await this.db.query<{ pattern: string }>(
+      'select pattern from slug_denylist order by pattern',
+    );
+    return rows.map((row) => row.pattern);
+  }
+
+  async denySlugPattern(pattern: string): Promise<void> {
+    await this.db.query('insert into slug_denylist (pattern) values ($1) on conflict do nothing', [
+      pattern,
+    ]);
+  }
+
+  async allowSlugPattern(pattern: string): Promise<boolean> {
+    const rows = await this.db.query('delete from slug_denylist where pattern = $1 returning 1', [
+      pattern,
+    ]);
+    return rows.length > 0;
+  }
+
+  /**
+   * Claim or change a store's slug (2.4). The merchant's way is limited per day and month
+   * (`limited`); the operator's (`rename`) is not. A slug held for this store is taken back; a
+   * slug held for another, quarantined, live elsewhere or a lookalike of one is refused.
+   */
+  async setSlug(
+    owner: string,
+    slug: string,
+    now: number,
+    options: { limited: boolean },
+  ): Promise<{ ok: true; previous: string | null } | { ok: false; reason: SlugRefusal }> {
+    const form = slugFormRefusal(slug, await this.denylist());
+    if (form !== undefined) {
+      return { ok: false, reason: form };
+    }
+    return this.db.transaction(async (tx) => {
+      await tx.query('select pg_advisory_xact_lock($1)', [SLUG_LOCK_ID]);
+      const [current] = await tx.query<{ slug: string | null; slug_set_at: number | null }>(
+        'select slug, slug_set_at from stores where owner = $1 for update',
+        [owner],
+      );
+      if (current === undefined) {
+        return { ok: false as const, reason: 'invalid' as const };
+      }
+      if (current.slug === slug) {
+        return { ok: true as const, previous: slug };
+      }
+      if (options.limited) {
+        const refusal = await this.changeLimit(tx, owner, current.slug !== null, now);
+        if (refusal !== undefined) {
+          return { ok: false as const, reason: refusal };
+        }
+      }
+      const conflict = await this.conflictOf(tx, owner, slug, now);
+      if (conflict !== undefined) {
+        return { ok: false as const, reason: conflict };
+      }
+      // Taken back from this store's own hold: the history row goes.
+      await tx.query('delete from slug_history where slug = $1 and owner = $2', [slug, owner]);
+      if (current.slug !== null) {
+        await this.release(tx, owner, current.slug, current.slug_set_at, now, slug);
+      }
+      await tx.query(
+        `update stores set slug = $2, slug_set_at = $3,
+           storefront_active_at = greatest(coalesce(storefront_active_at, 0), $3)
+         where owner = $1`,
+        [owner, slug, now],
+      );
+      await tx.query('insert into slug_changes (owner, kind, changed_at) values ($1, $2, $3)', [
+        owner,
+        current.slug === null ? 'claim' : 'rename',
+        now,
+      ]);
+      return { ok: true as const, previous: current.slug };
+    });
+  }
+
+  /** The merchant lets the slug go (held as a rename would be); false when there was none. */
+  async releaseSlug(owner: string, now: number): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('select pg_advisory_xact_lock($1)', [SLUG_LOCK_ID]);
+      const [current] = await tx.query<{ slug: string | null; slug_set_at: number | null }>(
+        'select slug, slug_set_at from stores where owner = $1 for update',
+        [owner],
+      );
+      if (current?.slug === null || current === undefined) {
+        return false;
+      }
+      await this.release(tx, owner, current.slug, current.slug_set_at, now, null);
+      await tx.query('update stores set slug = null, slug_set_at = null where owner = $1', [owner]);
+      await tx.query('insert into slug_changes (owner, kind, changed_at) values ($1, $2, $3)', [
+        owner,
+        'release',
+        now,
+      ]);
+      return true;
+    });
+  }
+
+  /**
+   * The operator frees a slug at once (2.4): out of hold or quarantine, or off the store using
+   * it, never held. The store it was taken from, if any.
+   */
+  async operatorReleaseSlug(slug: string): Promise<{ freed: boolean; owner?: string }> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('select pg_advisory_xact_lock($1)', [SLUG_LOCK_ID]);
+      const history = await tx.query('delete from slug_history where slug = $1 returning 1', [
+        slug,
+      ]);
+      const live = await tx.query<{ owner: string }>(
+        'update stores set slug = null, slug_set_at = null where slug = $1 returning owner',
+        [slug],
+      );
+      const [first] = live;
+      return {
+        freed: history.length > 0 || first !== undefined,
+        ...(first === undefined ? {} : { owner: first.owner }),
+      };
+    });
+  }
+
+  async setTakedown(owner: string, takenDown: boolean, now: number): Promise<boolean> {
+    const rows = await this.db.query(
+      'update stores set storefront_takedown_at = $2 where owner = $1 returning 1',
+      [owner, takenDown ? now : null],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * A sign that someone runs the store (S3): a storefront answer, a QR code open, an admin
+   * action. Written at most once an hour per store.
+   */
+  async touchStorefront(owner: string, now: number): Promise<void> {
+    await this.db.query(
+      `update stores set storefront_active_at = $2
+       where owner = $1 and slug is not null
+         and (storefront_active_at is null or storefront_active_at <= $3)`,
+      [owner, now, now - ACTIVE_THROTTLE_SECS],
+    );
+  }
+
+  /** What a public slug names (2.5); undefined: nothing (unknown, freed or quarantined). */
+  async lookupSlug(slug: string, now: number): Promise<SlugLookup | undefined> {
+    const [live] = await this.db.query<{ owner: string; storefront_takedown_at: number | null }>(
+      'select owner, storefront_takedown_at from stores where slug = $1',
+      [slug],
+    );
+    if (live !== undefined) {
+      return { state: 'live', owner: live.owner, takenDown: live.storefront_takedown_at !== null };
+    }
+    const [held] = await this.db.query<{ owner: string; current: string | null }>(
+      `select h.owner, s.slug as current from slug_history h join stores s on s.owner = h.owner
+       where h.slug = $1 and h.quarantined_until is null and h.released_at > $2`,
+      [slug, now - SLUG_HOLD_SECS],
+    );
+    return held?.current === null || held?.current === undefined
+      ? undefined
+      : { state: 'moved', owner: held.owner, to: held.current };
+  }
+
+  /**
+   * The storefront's periodic cleanup: slugs of idle stores are released (held for their
+   * owner, S3), holds and quarantines past their year end, past days' QR open dedupe and
+   * QR ask counters go. The owners whose slug was released.
+   */
+  async sweep(now: number): Promise<string[]> {
+    const idle = await this.db.query<{ owner: string }>(
+      `select owner from stores
+       where slug is not null and coalesce(storefront_active_at, slug_set_at, 0) < $1`,
+      [now - SLUG_IDLE_SECS],
+    );
+    const released: string[] = [];
+    for (const { owner } of idle) {
+      if (await this.releaseSlug(owner, now)) {
+        released.push(owner);
+      }
+    }
+    await this.db.query(
+      `delete from slug_history
+       where released_at <= $1 and (quarantined_until is null or quarantined_until <= $2)`,
+      [now - SLUG_HOLD_SECS, now],
+    );
+    const today = Math.floor(now / DAY_SECS);
+    await this.db.query('delete from qr_code_open_ips where day < $1', [today - 1]);
+    await this.db.query('delete from ip_store_days where day < $1', [today - 1]);
+    return released;
+  }
+
+  /** Why the merchant may not change the slug now: the daily or monthly cap (2.4, R3). */
+  private async changeLimit(
+    tx: Queryable,
+    owner: string,
+    isRename: boolean,
+    now: number,
+  ): Promise<'daily_limit' | 'monthly_limit' | undefined> {
+    const [counts] = await tx.query<{ today: number; month: number }>(
+      `select
+         count(*) filter (where changed_at >= $2)::int as today,
+         count(*) filter (where kind = 'rename' and changed_at >= $3)::int as month
+       from slug_changes where owner = $1`,
+      [owner, Math.floor(now / DAY_SECS) * DAY_SECS, monthStart(now)],
+    );
+    if ((counts?.today ?? 0) >= SLUG_CHANGES_PER_DAY) {
+      return 'daily_limit';
+    }
+    return isRename && (counts?.month ?? 0) >= SLUG_RENAMES_PER_MONTH ? 'monthly_limit' : undefined;
+  }
+
+  /** Why `slug` is not free for `owner`: live elsewhere, held for another, quarantined, a lookalike. */
+  private async conflictOf(
+    tx: Queryable,
+    owner: string,
+    slug: string,
+    now: number,
+  ): Promise<'taken' | 'held' | 'confusable' | undefined> {
+    const [live] = await tx.query('select 1 from stores where slug = $1', [slug]);
+    if (live !== undefined) {
+      return 'taken';
+    }
+    const [history] = await tx.query<{ owner: string; quarantined_until: number | null }>(
+      `select owner, quarantined_until from slug_history
+       where slug = $1 and (released_at > $2 or quarantined_until > $3)`,
+      [slug, now - SLUG_HOLD_SECS, now],
+    );
+    if (history !== undefined && (history.owner !== owner || history.quarantined_until !== null)) {
+      return 'held';
+    }
+    const skeleton = slugSkeleton(slug);
+    const [lookalike] = await tx.query(
+      `select 1 from stores where owner <> $1 and replace(slug, '-', '') = $2
+       union all
+       select 1 from slug_history where owner <> $1 and replace(slug, '-', '') = $2
+         and (released_at > $3 or quarantined_until > $4)
+       limit 1`,
+      [owner, skeleton, now - SLUG_HOLD_SECS, now],
+    );
+    return lookalike === undefined ? undefined : 'confusable';
+  }
+
+  /**
+   * A slug leaves its store (rename, release, idle): held for a year when it was live for 30
+   * days, else freed at once (R3); past the hold cap the oldest hold is quarantined (N14).
+   */
+  private async release(
+    tx: Queryable,
+    owner: string,
+    slug: string,
+    setAt: number | null,
+    now: number,
+    movedTo: string | null,
+  ): Promise<void> {
+    if (setAt === null || now - setAt < SLUG_MIN_LIVE_SECS) {
+      return;
+    }
+    await tx.query(
+      `insert into slug_history (slug, owner, released_at, moved_to, quarantined_until)
+       values ($1, $2, $3, $4, null)
+       on conflict (slug) do update set owner = $2, released_at = $3, moved_to = $4,
+         quarantined_until = null`,
+      [slug, owner, now, movedTo],
+    );
+    const held = await tx.query<{ slug: string; released_at: number }>(
+      `select slug, released_at from slug_history
+       where owner = $1 and quarantined_until is null and released_at > $2
+       order by released_at, slug`,
+      [owner, now - SLUG_HOLD_SECS],
+    );
+    for (const entry of held.slice(0, Math.max(0, held.length - MAX_HELD_SLUGS))) {
+      await tx.query('update slug_history set quarantined_until = $2 where slug = $1', [
+        entry.slug,
+        entry.released_at + SLUG_HOLD_SECS,
+      ]);
+    }
   }
 
   /** Drop names from the sticky strict set on the merchant's explicit request (4.5); the count removed. */

@@ -236,7 +236,10 @@ export function buildStore(
     usedPolicies,
     {
       schema: schema.schema,
-      ...(extras.storefrontBase === undefined ? {} : { storefrontBase: extras.storefrontBase }),
+      // A storefront link only while the config turns the storefront on (2.3).
+      ...(extras.storefrontBase === undefined || config.storefront === undefined
+        ? {}
+        : { storefrontBase: extras.storefrontBase }),
     },
   );
   return { catalog, schema, productKey: keys.productKey };

@@ -39,6 +39,8 @@ const CODES: Readonly<Record<string, string>> = {
     'This secret key was replaced, so it opens no store. Sign in with the new key; if you did not replace it, take your store back with "Lost your secret key?" on the sign-in page.',
   read_failed: "Your store's settings could not be read just now. Retry in a moment.",
   not_ready: "Your store's catalog is still loading on the server. Retry in a minute.",
+  slug_refused:
+    'This page address cannot be used. Pick another: 3 to 40 lowercase letters, digits and hyphens.',
   proof_running:
     "Your store's site is being checked for another request right now. Retry in a minute.",
   moved_meanwhile: 'Your store was moved by another request while your site was checked. Retry.',

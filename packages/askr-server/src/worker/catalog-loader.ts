@@ -5,6 +5,7 @@ import { Backoff } from '../relay/backoff';
 import { chunkByBytes } from '../relay/chunks';
 import type { RelayLike, ServerPool } from '../relay/pool';
 import { readAllPages } from '../relay/read-all';
+import { storefrontBaseOf } from '../state/storefront';
 import type { StoreRecord } from '../state/types';
 import {
   type BuiltStore,
@@ -21,7 +22,8 @@ export interface StoreSideState {
   storedSchema: (owner: string) => Promise<StoredSchema>;
   /** Persist a newly accepted schema and new sticky strict names. */
   recordSchema: (owner: string, catalogKey: string, reading: SchemaReading) => Promise<void>;
-  storefrontBase: (owner: string) => Promise<string | undefined>;
+  /** The storefront's periodic cleanup (2.4, 3); the owners whose slug it released. */
+  sweep?: (now: number) => Promise<string[]>;
 }
 
 /** What the server knows of a loaded store beyond its catalog. */
@@ -202,17 +204,13 @@ export class CatalogLoader {
       byId.set(event.id, event);
     }
     const side = this.deps.side;
-    let extras: Parameters<typeof buildStore>[5] = {};
+    let extras: Parameters<typeof buildStore>[5] =
+      store.storefrontSlug === undefined
+        ? {}
+        : { storefrontBase: storefrontBaseOf(store.storefrontSlug) };
     if (side !== undefined) {
       try {
-        const [storedSchema, storefrontBase] = await Promise.all([
-          side.storedSchema(store.owner),
-          side.storefrontBase(store.owner),
-        ]);
-        extras = {
-          storedSchema,
-          ...(storefrontBase === undefined ? {} : { storefrontBase }),
-        };
+        extras = { ...extras, storedSchema: await side.storedSchema(store.owner) };
       } catch (error) {
         // Without the stored state a strict field could read as free text: keep the old cache.
         this.deps.log(

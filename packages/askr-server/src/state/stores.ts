@@ -415,6 +415,11 @@ export class StoreDirectory {
     );
   }
 
+  /** Tell the running server a store changed (7.3): it re-reads its lease and catalog. */
+  async notifyStoresChanged(owner: string): Promise<void> {
+    await this.db.query('select pg_notify($1, $2)', [STORES_CHANNEL, owner]);
+  }
+
   /**
    * Set a store's state (and tier on activation) and notify the running
    * server (7.3); false when there is no such store or tier, or when the

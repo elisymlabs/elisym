@@ -128,7 +128,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       storedSchema: (owner) => storefrontDirectory.storedSchema(owner),
       recordSchema: (owner, catalogKey, reading) =>
         storefrontDirectory.recordSchema(owner, catalogKey, reading),
-      storefrontBase: async () => undefined,
+      sweep: (now) => storefrontDirectory.sweep(now),
     },
     log,
   });
@@ -236,14 +236,6 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     storefront: {
       directory: storefrontDirectory,
       sideFor: (owner) => worker.sides.get(owner),
-      ownerForCatalogKey: (key) => {
-        for (const [owner, side] of worker.sides) {
-          if (side.productKey === key) {
-            return owner;
-          }
-        }
-        return undefined;
-      },
       reloadStore: (owner) => worker.reloadStore(owner),
     },
     billingSecrets,
@@ -283,7 +275,7 @@ function cliDeps(db: Db, vault: KeyVault, args: readonly string[]): CliDeps {
   const directory = new StoreDirectory(db, vault);
   const reserveUsd = turnReserveFromEnv(process.env);
   if (args[0] !== 'stats') {
-    return { directory, reserveUsd };
+    return { directory, storefront: new StorefrontDirectory(db), reserveUsd };
   }
   const freeTier = freeTierFromEnv(process.env);
   return {

@@ -33,7 +33,7 @@ import type { GatewayRequest } from '../gateway/gateway';
 import { WindowLimiter, ipKey } from '../gateway/limits';
 import { budgetReached } from '../state/budget';
 import { randomId } from '../state/pg-state';
-import type { StorefrontDirectory } from '../state/storefront';
+import { type StorefrontDirectory, storefrontBaseOf } from '../state/storefront';
 import { type CatalogSyncEnd, proofOrigins, type StoreDirectory } from '../state/stores';
 import type { StoreRecord } from '../state/types';
 import type { StoreSide } from '../worker/catalog-loader';
@@ -182,8 +182,6 @@ export interface StorefrontAccess {
   directory: StorefrontDirectory;
   /** A loaded store's effective schema and authorized catalog key; undefined until loaded. */
   sideFor: (owner: string) => StoreSide | undefined;
-  /** The store whose authorized catalog key is `key` (N11), among the loaded ones. */
-  ownerForCatalogKey: (key: string) => string | undefined;
   /** Reload a store: its schema state or slug changed. */
   reloadStore: (owner: string) => void;
 }
@@ -191,6 +189,11 @@ export interface StorefrontAccess {
 const UnstrictRequestSchema = z.object({
   names: z.array(z.string().min(1).max(32)).min(1).max(LIMITS.MAX_RETIRED_VALUES),
 });
+
+const SlugRequestSchema = z.object({ slug: z.string().max(64) });
+/** Slug claims and changes one client address may make per day (2.4). */
+const SLUG_CHANGES_PER_IP_PER_DAY = 10;
+const DAY_MS = 24 * HOUR_MS;
 
 /** Routes a store's catalog key K may call as well as its owner O (N11). */
 const CATALOG_KEY_ROUTES: readonly string[] = [
@@ -734,6 +737,49 @@ export function createAdminApi(
   };
 
   const storesPerIp = new WindowLimiter(NEW_STORES_PER_IP_PER_HOUR, HOUR_MS);
+  const slugChangesPerIp = new WindowLimiter(SLUG_CHANGES_PER_IP_PER_DAY, DAY_MS);
+
+  /** The storefront's state for its admin: the slug, its page, a takedown, held slugs (2.4). */
+  const storefrontView = async (storefront: StorefrontAccess, owner: string) => {
+    const state = await storefront.directory.slugState(owner, now());
+    return {
+      slug: state.slug,
+      url: state.slug === null ? null : storefrontBaseOf(state.slug),
+      takenDown: state.takenDown,
+      held: state.held,
+    };
+  };
+
+  /** `PUT` / `DELETE /v1/admin/storefront/slug` (2.4): claim, change or let go of the slug. */
+  const slugRoute = async (
+    storefront: StorefrontAccess,
+    owner: string,
+    method: string,
+    body: string,
+    clientAddress: string,
+  ): Promise<Response> => {
+    let slug: string | undefined;
+    if (method === 'PUT') {
+      const parsed = SlugRequestSchema.safeParse(parseJson(body));
+      if (!parsed.success) {
+        return json({ error: 'bad_request' }, 400);
+      }
+      slug = parsed.data.slug.trim().toLowerCase();
+    }
+    if (!slugChangesPerIp.hit(ipKey(clientAddress), now() * 1000)) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+    if (slug === undefined) {
+      await storefront.directory.releaseSlug(owner, now());
+    } else {
+      const result = await storefront.directory.setSlug(owner, slug, now(), { limited: true });
+      if (!result.ok) {
+        return json({ error: 'slug_refused', reason: result.reason }, 409);
+      }
+    }
+    storefront.reloadStore(owner);
+    return json(await storefrontView(storefront, owner), 200);
+  };
 
   /**
    * The schema routes (4.2, N11): the effective schema a writer validates against, and the
@@ -799,14 +845,20 @@ export function createAdminApi(
       if (storefront === undefined) {
         return json({ error: 'not_found' }, 404);
       }
-      // O first; else the K a loaded store's config names and its 30497 authorizes (N11).
+      // O's own store; else K names the store (`?store=<O>`) and must be the key that store's
+      // config names and its 30497 authorizes (N11). Several stores may name one K: it is never
+      // resolved from K alone.
       const ownStore = await deps.directory.store(auth.pubkey);
-      const schemaOwner =
-        ownStore === undefined ? storefront.ownerForCatalogKey(auth.pubkey) : ownStore.owner;
-      if (schemaOwner === undefined) {
+      if (ownStore !== undefined) {
+        return schemaRoute(storefront, ownStore.owner, route, body);
+      }
+      const named = url.searchParams.get('store')?.toLowerCase();
+      const namedSide =
+        named !== undefined && HEX_PUBKEY_RE.test(named) ? storefront.sideFor(named) : undefined;
+      if (named === undefined || namedSide?.productKey !== auth.pubkey) {
         return json({ error: 'no_store' }, 404);
       }
-      return schemaRoute(storefront, schemaOwner, route, body);
+      return schemaRoute(storefront, named, route, body);
     }
     const owner = auth.pubkey;
     if (route === 'POST /v1/admin/store/recover') {
@@ -847,8 +899,25 @@ export function createAdminApi(
         ? json({ error: 'moved' }, 409)
         : json({ error: 'no_store' }, 404);
     }
+    // Any call of the store's owner shows someone runs the store (S3).
+    await storefront?.directory.touchStorefront(owner, now());
     if (route === 'GET /v1/admin/store') {
       return json(await view(store), 200);
+    }
+    if (route === 'GET /v1/admin/storefront') {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : json(await storefrontView(storefront, owner), 200);
+    }
+    if (route === 'PUT /v1/admin/storefront/slug' || route === 'DELETE /v1/admin/storefront/slug') {
+      if (storefront === undefined) {
+        return json({ error: 'not_found' }, 404);
+      }
+      // Only a store that is served may hold a slug: pending stores cost nothing to make.
+      if (store.status !== 'active' && request.method === 'PUT') {
+        return json({ error: 'inactive' }, 409);
+      }
+      return slugRoute(storefront, owner, request.method, body, clientAddress);
     }
     if (route === 'POST /v1/admin/store/events') {
       return storeEvents(store, body);

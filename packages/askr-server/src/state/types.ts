@@ -36,6 +36,8 @@ export interface StoreRecord {
   catalogSecretKey: Uint8Array;
   /** Absent only while `pending` (K19). */
   tier: Tier | undefined;
+  /** The storefront slug, when set and not taken down (2.4). */
+  storefrontSlug?: string;
 }
 
 /** A store this worker holds the lease on (5.8), with the lease's epoch. */

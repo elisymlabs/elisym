@@ -66,12 +66,15 @@ interface StoreRow extends Record<string, unknown> {
   max_products: number | null;
   sync_interval_minutes: number | null;
   branding: boolean | null;
+  slug: string | null;
+  storefront_takedown_at: number | null;
 }
 
 const STORE_COLUMNS = `
   s.owner, s.status, s.assistant, s.assistant_key, s.catalog_key, s.catalog_key_secret, s.tier,
   t.messages_per_session_per_day, t.monthly_budget_usd,
-  t.tickets_per_store_per_minute, t.max_products, t.sync_interval_minutes, t.branding`;
+  t.tickets_per_store_per_minute, t.max_products, t.sync_interval_minutes, t.branding,
+  s.slug, s.storefront_takedown_at`;
 const STORE_FROM = 'from stores s left join tiers t on t.name = s.tier';
 export const STORE_SELECT = `select ${STORE_COLUMNS} ${STORE_FROM}`;
 
@@ -130,6 +133,10 @@ export function storeOf(row: StoreRow, vault: KeyVault): StoreRecord {
     catalogKey: row.catalog_key,
     catalogSecretKey: vault.open(row.catalog_key_secret, row.owner, 'catalog'),
     tier: tierOf(row),
+    // A slug serves only while the operator has not taken the storefront down (2.6).
+    ...(row.slug !== null && row.storefront_takedown_at === null
+      ? { storefrontSlug: row.slug }
+      : {}),
   };
 }
 

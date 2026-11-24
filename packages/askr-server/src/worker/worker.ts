@@ -198,6 +198,16 @@ export class Worker {
     this.deps.state.sweep(this.now()).catch((error: unknown) => {
       this.log(`sweep failed: ${error instanceof Error ? error.message : 'unknown'}`);
     });
+    this.deps.side
+      ?.sweep?.(this.now())
+      .then((released) => {
+        for (const owner of released) {
+          this.reloadStore(owner);
+        }
+      })
+      .catch((error: unknown) => {
+        this.log(`storefront sweep failed: ${error instanceof Error ? error.message : 'unknown'}`);
+      });
     this.noteLoadedOrigins();
   }
 
@@ -235,9 +245,16 @@ export class Worker {
     return this.loader.sides;
   }
 
-  /** Reload a leased store's catalog: its slug or schema state changed (2.3, 4.1). */
+  /**
+   * Reload a leased store's catalog: its slug or schema state changed (2.3, 4.1). The lease is
+   * read first, so the store's record (its slug) is current.
+   */
   reloadStore(owner: string): void {
-    this.loader.enqueue(owner);
+    void this.refreshLeases().then(() => {
+      if (this.leasedStores().some((store) => store.owner === owner)) {
+        this.loader.enqueue(owner);
+      }
+    });
   }
 
   /** A leased store read in full with nothing to serve (3). */
@@ -299,9 +316,11 @@ export class Worker {
     // A store whose tier now indexes a different number of products is read again (9).
     for (const [assistant, lease] of next) {
       const before = previous.get(assistant);
+      // ...and so is one whose storefront slug changed or was taken down: its page links (2.3).
       if (
         before !== undefined &&
-        before.store.tier?.maxProducts !== lease.store.tier?.maxProducts
+        (before.store.tier?.maxProducts !== lease.store.tier?.maxProducts ||
+          before.store.storefrontSlug !== lease.store.storefrontSlug)
       ) {
         this.loader.enqueue(lease.store.owner);
       }

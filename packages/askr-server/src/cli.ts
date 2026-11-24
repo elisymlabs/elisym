@@ -5,6 +5,12 @@ import * as z from 'zod';
 import { DEFAULT_TURN_RESERVE_USD, type FreeTier, positiveUsd } from './config';
 import type { Db } from './db/db';
 import { reserveWarning } from './state/budget';
+import {
+  MAX_HELD_SLUGS,
+  type StorefrontDirectory,
+  type StorefrontLimits,
+  storefrontBaseOf,
+} from './state/storefront';
 import type { StoreDirectory } from './state/stores';
 import type { Tier } from './state/types';
 import {
@@ -24,7 +30,15 @@ export const CLI_USAGE = `Usage:
   askr-server tier list
   askr-server tier set <name> --messages <n> --monthly <usd>
       --tickets <n> --products <n> --sync-minutes <n> --branding <true|false>
+      [--qr-codes <n>] [--sf-languages <n>] [--job-monthly <usd>] [--media-mb <n>]
   askr-server tier delete <name>
+  askr-server storefront show <O npub|hex>       slug, takedown, held slugs
+  askr-server storefront rename <O npub|hex> <slug>
+  askr-server storefront takedown <O npub|hex>   the storefront and its QR codes stop answering
+  askr-server storefront restore <O npub|hex>
+  askr-server storefront release <slug>          frees a live, held or quarantined slug at once
+  askr-server storefront deny <pattern>          no new slug may contain it
+  askr-server storefront allow <pattern>
   askr-server stats [--days <n>] [--json]       stores, plans, usage, cost and health (read-only)`;
 
 const POSITIVE_INT_RE = /^[1-9]\d{0,8}$/;
@@ -38,7 +52,55 @@ const TIER_FLAGS = [
   'products',
   'sync-minutes',
   'branding',
+  'qr-codes',
+  'sf-languages',
+  'job-monthly',
+  'media-mb',
 ] as const;
+const COUNT_RE = /^(0|[1-9]\d{0,8})$/;
+const MAX_STOREFRONT_LANGUAGES = 8;
+const BYTES_PER_MB = 1024 * 1024;
+const SLUG_PATTERN_RE = /^[a-z0-9-]{1,40}$/;
+
+function count(name: string, value: string): number {
+  if (!COUNT_RE.test(value)) {
+    throw new Error(`--${name} must be a whole number`);
+  }
+  return Number(value);
+}
+
+/** The storefront numbers given to `tier set` (Q1); the ones left out keep their value. */
+function tierLimitsFrom(args: readonly string[]): Partial<StorefrontLimits> {
+  const given = flags(args, TIER_FLAGS);
+  const limits: Partial<StorefrontLimits> = {};
+  const qrCodes = given.get('qr-codes');
+  if (qrCodes !== undefined) {
+    limits.maxQrCodes = count('qr-codes', qrCodes);
+  }
+  const languages = given.get('sf-languages');
+  if (languages !== undefined) {
+    const value = count('sf-languages', languages);
+    if (value > MAX_STOREFRONT_LANGUAGES) {
+      throw new Error(`--sf-languages is at most ${MAX_STOREFRONT_LANGUAGES}`);
+    }
+    limits.storefrontLanguages = value;
+  }
+  const jobMonthly = given.get('job-monthly');
+  if (jobMonthly !== undefined) {
+    limits.jobBudgetUsd = jobMonthly === '0' ? '0' : positiveUsd('--job-monthly', jobMonthly);
+  }
+  const media = given.get('media-mb');
+  if (media !== undefined) {
+    limits.mediaBytes = count('media-mb', media) * BYTES_PER_MB;
+  }
+  return limits;
+}
+
+function limitsText(limits: StorefrontLimits | undefined): string {
+  return limits === undefined
+    ? ''
+    : ` --qr-codes ${limits.maxQrCodes} --sf-languages ${limits.storefrontLanguages} --job-monthly ${new Decimal(limits.jobBudgetUsd).toFixed()} --media-mb ${Math.floor(limits.mediaBytes / BYTES_PER_MB)}`;
+}
 
 /** O from an npub or 64-char hex; undefined when it is neither. */
 export function parseOwner(value: string): string | undefined {
@@ -121,6 +183,8 @@ export function migratesFirst(args: readonly string[]): boolean {
 /** What the CLI works with; `db`, `freeTier`, `loadPrices` and `now` are read by `stats` only. */
 export interface CliDeps {
   directory: StoreDirectory;
+  /** The storefront's state; unset, `storefront` commands are refused. */
+  storefront?: StorefrontDirectory;
   db?: Db;
   freeTier?: FreeTier;
   /** The plan prices from Stripe; called before the report's transaction opens. */
@@ -239,12 +303,17 @@ export async function runCli(args: readonly string[], deps: CliDeps): Promise<st
     if (tiers.length === 0) {
       return 'No tiers yet: add one with tier set';
     }
-    return tiers
-      .map(
-        ({ tier, stores }) =>
-          `${tier.name}: ${stores} store${stores === 1 ? '' : 's'}, --messages ${tier.messagesPerSessionPerDay} --monthly ${new Decimal(tier.monthlyBudgetUsd).toFixed()} --tickets ${tier.ticketsPerStorePerMinute} --products ${tier.maxProducts} --sync-minutes ${tier.syncIntervalMinutes} --branding ${tier.branding}`,
-      )
-      .join('\n');
+    const lines: string[] = [];
+    for (const { tier, stores } of tiers) {
+      const limits = await deps.storefront?.tierLimits(tier.name);
+      lines.push(
+        `${tier.name}: ${stores} store${stores === 1 ? '' : 's'}, --messages ${tier.messagesPerSessionPerDay} --monthly ${new Decimal(tier.monthlyBudgetUsd).toFixed()} --tickets ${tier.ticketsPerStorePerMinute} --products ${tier.maxProducts} --sync-minutes ${tier.syncIntervalMinutes} --branding ${tier.branding}${limitsText(limits)}`,
+      );
+    }
+    return lines.join('\n');
+  }
+  if (group === 'storefront') {
+    return storefrontCommand(deps, command, subject, rest);
   }
   if (group === 'tier' && command === 'delete' && subject !== undefined && rest.length === 0) {
     const result = await directory.deleteTier(subject);
@@ -261,11 +330,100 @@ export async function runCli(args: readonly string[], deps: CliDeps): Promise<st
   }
   if (group === 'tier' && command === 'set' && subject !== undefined) {
     const tier = tierFrom(subject, rest);
+    const limits = tierLimitsFrom(rest);
+    if (Object.keys(limits).length > 0 && deps.storefront === undefined) {
+      throw new Error('The storefront numbers need the database');
+    }
     await directory.setTier(tier);
+    await deps.storefront?.setTierLimits(tier.name, limits);
     const warning = reserveWarning(tier, reserveUsd);
     return warning === undefined
       ? `tier ${tier.name} saved`
       : `tier ${tier.name} saved\nwarning: ${warning}`;
+  }
+  throw new Error(CLI_USAGE);
+}
+
+function ownerArg(value: string | undefined): string {
+  const owner = value === undefined ? undefined : parseOwner(value);
+  if (owner === undefined) {
+    throw new Error('Give the store as its owner npub or hex key');
+  }
+  return owner;
+}
+
+function dateOf(unixSecs: number): string {
+  return new Date(unixSecs * 1000).toISOString().slice(0, 10);
+}
+
+/** `storefront ...` (2.4, 2.6): the operator's slug and takedown tools. Notifies the server. */
+async function storefrontCommand(
+  deps: CliDeps,
+  command: string | undefined,
+  subject: string | undefined,
+  rest: readonly string[],
+): Promise<string> {
+  const { storefront } = deps;
+  if (storefront === undefined) {
+    throw new Error('storefront commands need the database');
+  }
+  const now = deps.now?.() ?? Math.floor(Date.now() / 1000);
+  if (command === 'show' && rest.length === 0) {
+    const state = await storefront.slugState(ownerArg(subject), now);
+    return [
+      `slug: ${state.slug === null ? '-' : `${state.slug} (${storefrontBaseOf(state.slug)})`}`,
+      `taken down: ${state.takenDown ? 'yes' : 'no'}`,
+      `held (at most ${MAX_HELD_SLUGS}): ${state.held.length === 0 ? '-' : ''}`,
+      ...state.held.map(
+        (entry) =>
+          `  ${entry.slug} released ${dateOf(entry.releasedAt)}${entry.quarantinedUntil === null ? '' : ` quarantined until ${dateOf(entry.quarantinedUntil)}`}`,
+      ),
+    ].join('\n');
+  }
+  if (command === 'rename' && rest.length === 1) {
+    const owner = ownerArg(subject);
+    const slug = (rest[0] ?? '').toLowerCase();
+    const result = await storefront.setSlug(owner, slug, now, { limited: false });
+    if (!result.ok) {
+      throw new Error(`Slug ${slug} refused: ${result.reason}`);
+    }
+    await deps.directory.notifyStoresChanged(owner);
+    return `${nip19.npubEncode(owner)} is at ${storefrontBaseOf(slug)}`;
+  }
+  if ((command === 'takedown' || command === 'restore') && rest.length === 0) {
+    const owner = ownerArg(subject);
+    if (!(await storefront.setTakedown(owner, command === 'takedown', now))) {
+      throw new Error('No such store');
+    }
+    await deps.directory.notifyStoresChanged(owner);
+    return `${nip19.npubEncode(owner)} storefront ${command === 'takedown' ? 'taken down' : 'restored'}`;
+  }
+  if (command === 'release' && subject !== undefined && rest.length === 0) {
+    const slug = subject.toLowerCase();
+    const result = await storefront.operatorReleaseSlug(slug);
+    if (!result.freed) {
+      throw new Error(`Slug ${slug} is not in use, held or quarantined`);
+    }
+    if (result.owner !== undefined) {
+      await deps.directory.notifyStoresChanged(result.owner);
+    }
+    return result.owner === undefined
+      ? `slug ${slug} freed`
+      : `slug ${slug} freed (taken from ${nip19.npubEncode(result.owner)})`;
+  }
+  if ((command === 'deny' || command === 'allow') && subject !== undefined && rest.length === 0) {
+    const pattern = subject.toLowerCase();
+    if (!SLUG_PATTERN_RE.test(pattern)) {
+      throw new Error('A pattern is 1 to 40 of a-z, 0-9 and -');
+    }
+    if (command === 'deny') {
+      await storefront.denySlugPattern(pattern);
+      return `no new slug may contain ${pattern} (slugs in use keep theirs: release them to free them)`;
+    }
+    if (!(await storefront.allowSlugPattern(pattern))) {
+      throw new Error(`${pattern} is not denied`);
+    }
+    return `${pattern} allowed again`;
   }
   throw new Error(CLI_USAGE);
 }
