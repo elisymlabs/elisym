@@ -8,6 +8,13 @@ export {
   tokenize,
   topAttrs,
 } from './catalog/store-catalog';
+export {
+  type ExtractionInput,
+  type ExtractionResult,
+  type TextUnit,
+  MAX_ITEMS_PER_CALL,
+  extractItems,
+} from './extract';
 export { FENCE_RULE, fence, sanitizeText } from './fence';
 export {
   type AnthropicConfig,
@@ -23,6 +30,8 @@ export {
 export {
   ANSWER_STOP_REASONS,
   type ContentBlock,
+  type ImageBlock,
+  type ImageMediaType,
   DECLINED_STOP_REASONS,
   type LlmMessage,
   type LlmProvider,

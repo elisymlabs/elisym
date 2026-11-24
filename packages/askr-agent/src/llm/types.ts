@@ -35,12 +35,23 @@ export interface RedactedThinkingBlock {
   data: string;
 }
 
+/** The image types a vision model reads (5.3): what the server re-encodes uploads to. */
+export type ImageMediaType = 'image/jpeg' | 'image/png' | 'image/webp';
+
+/** An image in a user message (5.3), base64 without a data: prefix. */
+export interface ImageBlock {
+  type: 'image';
+  mediaType: ImageMediaType;
+  data: string;
+}
+
 export type ContentBlock =
   | TextBlock
   | ToolUseBlock
   | ToolResultBlock
   | ThinkingBlock
-  | RedactedThinkingBlock;
+  | RedactedThinkingBlock
+  | ImageBlock;
 
 export interface LlmMessage {
   role: 'user' | 'assistant';

@@ -43,6 +43,12 @@ function toAnthropicContent(block: ContentBlock): Record<string, unknown> {
   if (block.type === 'redacted_thinking') {
     return { type: 'redacted_thinking', data: block.data };
   }
+  if (block.type === 'image') {
+    return {
+      type: 'image',
+      source: { type: 'base64', media_type: block.mediaType, data: block.data },
+    };
+  }
   return {
     type: 'tool_result',
     tool_use_id: block.toolUseId,

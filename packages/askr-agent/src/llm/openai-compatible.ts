@@ -54,14 +54,26 @@ function toOpenAiMessages(messages: LlmMessage[]): Record<string, unknown>[] {
       continue;
     }
     const texts: string[] = [];
+    const images: string[] = [];
     for (const block of message.content) {
       if (block.type === 'tool_result') {
         converted.push({ role: 'tool', tool_call_id: block.toolUseId, content: block.content });
       } else if (block.type === 'text') {
         texts.push(block.text);
+      } else if (block.type === 'image') {
+        images.push(`data:${block.mediaType};base64,${block.data}`);
       }
     }
-    if (texts.length > 0) {
+    if (images.length > 0) {
+      // A vision request (5.3): the parts form, the text first.
+      converted.push({
+        role: 'user',
+        content: [
+          ...(texts.length > 0 ? [{ type: 'text', text: texts.join('\n\n') }] : []),
+          ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+        ],
+      });
+    } else if (texts.length > 0) {
       converted.push({ role: 'user', content: texts.join('\n\n') });
     }
   }
