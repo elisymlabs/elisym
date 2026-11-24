@@ -217,6 +217,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       storefront: storefrontDirectory,
       proveSite: (origins, owner) => connectors.proveSite(origins, owner),
       configFor: (owner) => catalogs.get(owner)?.config,
+      servedOwners: () => [...catalogs.keys()],
       now: () => Math.floor(Date.now() / 1000),
       log,
     }).catch((error: unknown) => {

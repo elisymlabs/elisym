@@ -31,21 +31,27 @@ describe('verified origins in the database (3, N19)', () => {
     const { store, storefront } = await setup();
     await storefront.markVerified(store.owner, ORIGIN, NOW);
     expect(await storefront.verifiedOrigins(store.owner)).toEqual([ORIGIN]);
-    expect(await storefront.verifiedDue(NOW + VERIFIED_RECHECK_SECS - 1, 10)).toEqual([]);
-    expect(await storefront.verifiedDue(NOW + VERIFIED_RECHECK_SECS, 10)).toEqual([
+    expect(
+      await storefront.verifiedDue(NOW + VERIFIED_RECHECK_SECS - 1, 10, [store.owner]),
+    ).toEqual([]);
+    expect(await storefront.verifiedDue(NOW + VERIFIED_RECHECK_SECS, 10, [store.owner])).toEqual([
       { owner: store.owner, origin: ORIGIN, failures: 0 },
     ]);
     let at = NOW + VERIFIED_RECHECK_SECS;
     for (let failure = 1; failure < MAX_VERIFIED_FAILURES; failure += 1) {
       await storefront.recordRecheck(store.owner, ORIGIN, 'unreadable', at);
       expect(await storefront.verifiedOrigins(store.owner)).toEqual([ORIGIN]);
-      expect(await storefront.verifiedDue(at + VERIFIED_RETRY_SECS - 1, 10)).toEqual([]);
+      expect(await storefront.verifiedDue(at + VERIFIED_RETRY_SECS - 1, 10, [store.owner])).toEqual(
+        [],
+      );
       at += VERIFIED_RETRY_SECS;
-      expect((await storefront.verifiedDue(at, 10))[0]?.failures).toBe(failure);
+      expect((await storefront.verifiedDue(at, 10, [store.owner]))[0]?.failures).toBe(failure);
     }
     // A pass in between starts the count again.
     await storefront.recordRecheck(store.owner, ORIGIN, 'passed', at);
-    expect((await storefront.verifiedDue(at + VERIFIED_RECHECK_SECS, 10))[0]?.failures).toBe(0);
+    expect(
+      (await storefront.verifiedDue(at + VERIFIED_RECHECK_SECS, 10, [store.owner]))[0]?.failures,
+    ).toBe(0);
     for (let failure = 0; failure < MAX_VERIFIED_FAILURES; failure += 1) {
       await storefront.recordRecheck(store.owner, ORIGIN, 'unreadable', at);
     }
@@ -65,7 +71,7 @@ describe('verified origins in the database (3, N19)', () => {
 
 describe('recheckVerifiedOrigins (3, N19)', () => {
   async function run(input: {
-    reason: VerificationFailure['reason'] | undefined;
+    reason: VerificationFailure['reason'] | 'throws' | undefined;
     origins?: string[];
     loaded?: boolean;
   }) {
@@ -76,6 +82,9 @@ describe('recheckVerifiedOrigins (3, N19)', () => {
       storefront: data.storefront,
       proveSite: async (origins) => {
         asked.push(...origins);
+        if (input.reason === 'throws') {
+          throw new Error('boom');
+        }
         return input.reason === undefined
           ? { proven: ORIGIN }
           : { failures: [{ origin: ORIGIN, reason: input.reason }] };
@@ -84,6 +93,7 @@ describe('recheckVerifiedOrigins (3, N19)', () => {
         input.loaded === false
           ? undefined
           : ({ origins: input.origins ?? [ORIGIN] } as StoreConfig),
+      servedOwners: () => (input.loaded === false ? [] : [data.store.owner]),
       now: () => NOW + VERIFIED_RECHECK_SECS,
       log: () => undefined,
     });
@@ -103,6 +113,40 @@ describe('recheckVerifiedOrigins (3, N19)', () => {
       asked: [],
       left: [ORIGIN],
     });
+  });
+
+  it('a check that throws counts as a failed read', async () => {
+    const data = await setup();
+    await data.storefront.markVerified(data.store.owner, ORIGIN, NOW);
+    let at = NOW + VERIFIED_RECHECK_SECS;
+    for (let round = 0; round < MAX_VERIFIED_FAILURES; round += 1) {
+      await recheckVerifiedOrigins({
+        storefront: data.storefront,
+        proveSite: async () => {
+          throw new Error('boom');
+        },
+        configFor: () => ({ origins: [ORIGIN] }) as StoreConfig,
+        servedOwners: () => [data.store.owner],
+        now: () => at,
+        log: () => undefined,
+      });
+      at += VERIFIED_RETRY_SECS;
+    }
+    expect(await data.storefront.verifiedOrigins(data.store.owner)).toEqual([]);
+  });
+
+  it('due proofs of stores served elsewhere never take the places of ours', async () => {
+    const data = await setup();
+    const other = syntheticStore();
+    const seeded = await stateWith([storeRecord(data.store), storeRecord(other)]);
+    const storefront = new StorefrontDirectory(seeded.db);
+    await storefront.markVerified(other.owner, ORIGIN, NOW - 10);
+    await storefront.markVerified(data.store.owner, ORIGIN, NOW);
+    expect(
+      (await storefront.verifiedDue(NOW + VERIFIED_RECHECK_SECS, 1, [data.store.owner])).map(
+        (row) => row.owner,
+      ),
+    ).toEqual([data.store.owner]);
   });
 });
 

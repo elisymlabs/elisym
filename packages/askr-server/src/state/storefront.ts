@@ -741,18 +741,24 @@ export class StorefrontDirectory {
   }
 
   /**
-   * Proofs due for a re-check (N19): checked 7 days ago, or failed to read a day ago. Oldest
-   * first, at most `limit`.
+   * Proofs of `owners` due for a re-check (N19): checked 7 days ago, or failed to read a day
+   * ago. Oldest first, at most `limit`. Only the stores the caller serves, so rows it cannot
+   * check never crowd out the ones it can.
    */
   async verifiedDue(
     now: number,
     limit: number,
+    owners: readonly string[],
   ): Promise<{ owner: string; origin: string; failures: number }[]> {
+    if (owners.length === 0) {
+      return [];
+    }
     return this.db.query<{ owner: string; origin: string; failures: number }>(
       `select owner, origin, failures from verified_origins
-       where (failures = 0 and last_checked_at <= $1) or (failures > 0 and last_checked_at <= $2)
+       where owner = any($4::text[])
+         and ((failures = 0 and last_checked_at <= $1) or (failures > 0 and last_checked_at <= $2))
        order by last_checked_at, owner, origin limit $3`,
-      [now - VERIFIED_RECHECK_SECS, now - VERIFIED_RETRY_SECS, limit],
+      [now - VERIFIED_RECHECK_SECS, now - VERIFIED_RETRY_SECS, limit, [...owners]],
     );
   }
 

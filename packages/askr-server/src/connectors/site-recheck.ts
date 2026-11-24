@@ -14,6 +14,8 @@ export interface SiteRecheckDeps {
   ) => Promise<{ proven: string } | { failures: VerificationFailure[] }>;
   /** A store's config as this instance loaded it; undefined: not served here, left alone. */
   configFor: (owner: string) => StoreConfig | undefined;
+  /** The stores this instance serves: only their proofs are read here. */
+  servedOwners: () => readonly string[];
   now: () => number;
   log: (message: string) => void;
 }
@@ -34,7 +36,7 @@ function outcomeOf(
  * third in a row ends the proof. Only stores this instance serves are checked.
  */
 export async function recheckVerifiedOrigins(deps: SiteRecheckDeps): Promise<void> {
-  const due = await deps.storefront.verifiedDue(deps.now(), RECHECKS_PER_RUN);
+  const due = await deps.storefront.verifiedDue(deps.now(), RECHECKS_PER_RUN, deps.servedOwners());
   for (const { owner, origin } of due) {
     const config = deps.configFor(owner);
     if (config === undefined) {
@@ -49,9 +51,11 @@ export async function recheckVerifiedOrigins(deps: SiteRecheckDeps): Promise<voi
       const reason = 'proven' in proof ? undefined : proof.failures[0]?.reason;
       await deps.storefront.recordRecheck(owner, origin, outcomeOf(reason), deps.now());
     } catch (error) {
+      // Counted as a failed read: a check that keeps throwing ends the proof, never keeps it.
       deps.log(
         `site re-check of ${origin} failed: ${error instanceof Error ? error.message : 'unknown'}`,
       );
+      await deps.storefront.recordRecheck(owner, origin, 'unreadable', deps.now());
     }
   }
 }
