@@ -375,7 +375,63 @@ alter table billing_subscriptions add column billing_cycle_anchor bigint;
 `,
   },
   {
-    id: '0013_storefront',
+    id: '0013_shopify',
+    sql: `
+-- The Shopify app (askr-shopify plan 3.1). Every column is null or false for a store without a
+-- linked shop, so nothing changes for one.
+-- The config delegate D: its key (sealed like the catalog key, context = owner), and a D' minted
+-- for a give-back until the owner's grant promotes it. delegate_active: D is the owner's active
+-- delegate, from onboarding until the owner revokes it.
+alter table stores add column config_delegate text unique;
+alter table stores add column config_delegate_secret bytea;
+alter table stores add column pending_delegate text unique;
+alter table stores add column pending_delegate_secret bytea;
+alter table stores add column delegate_active boolean not null default false;
+-- Set while a Shopify onboarding is unfinished (unix seconds it expires at): such a store is
+-- refused by every admin route and deleted once expired.
+alter table stores add column shopify_onboarding_until bigint;
+alter table stores drop constraint stores_plan_source_check;
+alter table stores add constraint stores_plan_source_check
+  check (plan_source in ('operator', 'free', 'billing', 'shopify'));
+
+-- One row per shop that installed the app. Tokens sealed with the shop as context.
+create table shopify_shops (
+  shop text primary key,
+  owner text unique references stores (owner) on delete set null on update cascade,
+  onboarded boolean not null default false,
+  access_token bytea,
+  refresh_token bytea,
+  token_expires_at bigint,
+  needs_reauth boolean not null default false,
+  needs_relink boolean not null default false,
+  scopes text,
+  shop_id text,
+  primary_origin text,
+  installed_at bigint,
+  uninstalled_at bigint
+);
+
+-- Webhook deliveries recorded on receipt (deduped by Shopify's webhook id) and worked off later.
+create table shopify_webhooks (
+  id text primary key,
+  shop text not null,
+  topic text not null,
+  payload jsonb not null,
+  received_at bigint not null,
+  -- Until when one instance works on it (unix seconds); another takes it over after that.
+  claimed_until bigint not null default 0,
+  done_at bigint
+);
+create index shopify_webhooks_open on shopify_webhooks (received_at) where done_at is null;
+
+-- A connector the Shopify app manages (read through the Admin API, not public pages), and a
+-- request to run it at once (the first import after activation).
+alter table connectors add column via text check (via in ('shopify_app'));
+alter table connectors add column run_requested boolean not null default false;
+`,
+  },
+  {
+    id: '0014_storefront',
     sql: `
 -- Per-plan storefront numbers (Q1): QR codes, extra storefront languages, the import and
 -- translation job budget (USD per month, apart from the chat budget) and media storage (bytes).
@@ -620,7 +676,7 @@ create table translation_overrides (
 `,
   },
   {
-    id: '0014_slug_history_set_at',
+    id: '0015_slug_history_set_at',
     sql: `
 -- When a held slug was first set (R3): a store taking it back keeps that time, so a long-used
 -- slug renamed away again is held, not freed. Null on rows from before this column: taken back,
@@ -629,7 +685,7 @@ alter table slug_history add column slug_set_at bigint;
 `,
   },
   {
-    id: '0015_import_apply_sync',
+    id: '0016_import_apply_sync',
     sql: `
 -- The catalog sync the last Apply of a draft started (5.4): the admin reads from that sync's state
 -- whether the Apply still runs or failed, an interrupted one included.
@@ -637,7 +693,7 @@ alter table imports add column apply_sync_id text;
 `,
   },
   {
-    id: '0016_translation_kept_source',
+    id: '0017_translation_kept_source',
     sql: `
 -- A machine translation refused for a changed number or unit keeps the source text (7): marked so
 -- the admin says so instead of offering it for approval as a translation.

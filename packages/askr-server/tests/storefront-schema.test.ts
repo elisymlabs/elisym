@@ -549,13 +549,13 @@ describe('schema routes (4.2, N11) and the public schema file (N25)', () => {
   });
 });
 
-describe('migration 0013_storefront', () => {
+describe('migration 0014_storefront', () => {
   it("gives the paid plans their numbers (Q1) and every other tier Free's", async () => {
     const client = await PGlite.create();
     const db = pgliteDb(client);
     const before = MIGRATIONS.slice(
       0,
-      MIGRATIONS.findIndex((entry) => entry.id === '0013_storefront'),
+      MIGRATIONS.findIndex((entry) => entry.id === '0014_storefront'),
     );
     await db.script(
       'create table migrations (id text primary key, applied_at timestamptz not null default now())',

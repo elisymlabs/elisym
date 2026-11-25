@@ -14,6 +14,15 @@ const WEBHOOK_PATH = '/v1/stripe/webhook';
 export const MAX_FILE_BODY_BYTES = 15 * 1024 * 1024;
 /** Paths whose body is a file, read and handed on as bytes, never as text. */
 export const BINARY_PATHS: readonly string[] = ['/v1/admin/uploads', '/v1/admin/media'];
+/**
+ * Shopify's webhooks (askr-shopify 3.2): every subscribed topic is read whole to check its HMAC,
+ * a product's included, so it gets the webhook cap.
+ */
+const SHOPIFY_WEBHOOK_PATH = '/v1/shopify/webhooks';
+const SHOPIFY_PATH_PREFIX = '/v1/shopify/';
+/** The embedded admin's calls (settings with their private part), behind a session token. */
+const MAX_SHOPIFY_BODY_BYTES = 256 * 1024;
+const BEARER_AUTH_RE = /^Bearer [A-Za-z0-9_.-]+$/;
 const CATALOG_PATH = '/v1/admin/catalog';
 const METHODS_WITH_BODY = new Set(['POST', 'PUT', 'DELETE']);
 /** The shape of a NIP-98 header; checked before an admin body is read, the signature after. */
@@ -29,8 +38,13 @@ export function bodyLimitOf(
   path: string,
   authorization: string | undefined,
 ): number | 'unauthorized' {
-  if (method === 'POST' && path === WEBHOOK_PATH) {
+  if (method === 'POST' && (path === WEBHOOK_PATH || path === SHOPIFY_WEBHOOK_PATH)) {
     return MAX_WEBHOOK_BODY_BYTES;
+  }
+  if (path.startsWith(SHOPIFY_PATH_PREFIX)) {
+    return authorization !== undefined && BEARER_AUTH_RE.test(authorization)
+      ? MAX_SHOPIFY_BODY_BYTES
+      : MAX_BODY_BYTES;
   }
   if (!path.startsWith(ADMIN_PATH_PREFIX)) {
     return MAX_BODY_BYTES;

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { ASKR_API_BASE, ASKR_RELAYS, type StoreConfig } from '@elisym/askr';
 import { getPublicKey } from 'nostr-tools/pure';
 import { hexToBytes } from 'nostr-tools/utils';
-import { type AdminFile, createAdminPages, loadAdminFiles } from './admin/pages';
+import { type AdminFile, createAdminPages, createShopifyPage, loadAdminFiles } from './admin/pages';
 import { createStripeGateway } from './billing/stripe';
 import { type CliDeps, migratesFirst, runCli } from './cli';
 import {
@@ -14,6 +14,7 @@ import {
   freeTierWarning,
   publicBaseOf,
   serveConfigFromEnv,
+  shopifyFromEnv,
   turnReserveFromEnv,
   workerSettings,
   positiveInteger,
@@ -42,6 +43,9 @@ import { ParserPool } from './parser/pool';
 import { StoreEventPublisher } from './publisher';
 import { createServerPool } from './relay/pool';
 import { poolSyncClient } from './relay/sync-client';
+import { ShopifyApp } from './shopify/app';
+import { ShopifyClient } from './shopify/client';
+import { ShopDirectory } from './shopify/shops';
 import { BlobStore } from './state/blobs';
 import { reserveWarning } from './state/budget';
 import { ImportDirectory } from './state/imports';
@@ -64,6 +68,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const STORE_POLL_MS = 60_000;
 /** Media images that may wait for an encoding child; past it an upload is answered busy (5.6). */
 const MEDIA_MAX_WAITING = 8;
+/** How often the Shopify app works off webhooks and expires onboardings (a webhook also runs it). */
+const SHOPIFY_JOBS_MS = 30_000;
 
 function required(name: string): string {
   const value = process.env[name];
@@ -146,6 +152,8 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   const freeTier = freeTierFromEnv(process.env);
   // Refuses to start on one Stripe secret without the other; neither turns billing off.
   const billingSecrets = billingFromEnv(process.env, (path) => readFileSync(path, 'utf8'));
+  // Refuses to start on some but not all Shopify settings; none turns the Shopify app off.
+  const shopifySecrets = shopifyFromEnv(process.env, (path) => readFileSync(path, 'utf8'));
   // A tier whose monthly budget is below one turn's reservation still answers, one turn at a time.
   for (const { tier } of await directory.listTiers()) {
     const warning = reserveWarning(tier, config.reserveUsd);
@@ -218,6 +226,24 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     }
   };
   const syncClient = poolSyncClient(pool, relayUrl);
+  // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
+  const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
+  let storesChanged: () => void = () => undefined;
+  const shopify =
+    shopifySecrets === undefined
+      ? undefined
+      : new ShopifyApp({
+          secrets: shopifySecrets,
+          db,
+          shops: new ShopDirectory(db, vault),
+          directory,
+          client: new ShopifyClient(shopifySecrets),
+          syncClient,
+          publicBase,
+          ...(freeTier === undefined ? {} : { freeTier }),
+          storesChanged: () => storesChanged(),
+          log,
+        });
   const connectors = new ConnectorService({
     directory,
     holder: worker.holderId,
@@ -225,6 +251,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     configFor: (owner) => catalogs.get(owner)?.config,
     readConfig: (owner) => readStoreConfig(pool, relayUrl, owner, Math.floor(Date.now() / 1000)),
     limiter: new ShopRateLimiter(),
+    ...(shopify === undefined ? {} : { shopifyApp: shopify }),
     log,
   });
 
@@ -233,6 +260,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   let recheckTimer: ReturnType<typeof setInterval> | undefined;
   let importRunner: ImportRunner | undefined;
   let dailyTimer: ReturnType<typeof setInterval> | undefined;
+  let shopifyTimer: ReturnType<typeof setInterval> | undefined;
   let unlisten: (() => Promise<void>) | undefined;
   let shuttingDown = false;
   async function stopServing(): Promise<void> {
@@ -242,6 +270,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     importRunner?.stop();
     translationRunner?.stop();
     clearInterval(dailyTimer);
+    clearInterval(shopifyTimer);
     connectors.stop();
     await unlisten?.().catch(() => undefined);
     // Turns in flight get a bounded wait, then the leases are given up so another instance
@@ -282,8 +311,12 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   if (shuttingDown) {
     return;
   }
+  storesChanged = onStoresChanged;
   // The poll covers a notify missed while the listening connection was down (7.3).
   pollTimer = setInterval(onStoresChanged, STORE_POLL_MS);
+  if (shopify !== undefined) {
+    shopifyTimer = setInterval(() => shopify.kickJobs(), SHOPIFY_JOBS_MS);
+  }
   onStoresChanged();
   await connectors.start();
   if (shuttingDown) {
@@ -410,8 +443,6 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     ),
   });
   media.onRemoved = (publicId, sha256) => mediaRoute.invalidate(publicId, sha256);
-  // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
-  const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
   // The public store files for AI agents: from the worker's cached catalogs, never the model.
   const storeDocs = createStoreDocs({
     statusOf: statusFromDirectory(directory),
@@ -421,6 +452,11 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   });
   const files = adminFiles(log);
   const adminPages = files === undefined ? undefined : createAdminPages(files, relayUrl);
+  // The embedded admin is served only where the Shopify app is on and the admin is built in.
+  const shopifyPage =
+    files === undefined || shopifySecrets === undefined
+      ? undefined
+      : createShopifyPage(files, relayUrl, shopifySecrets.apiKey);
   const { handler, billing } = createRoutes({
     db,
     directory,
@@ -443,6 +479,11 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     billingSecrets,
     stripeFor: (secretKey) => createStripeGateway(secretKey),
     ...(adminPages === undefined ? {} : { adminPages }),
+    ...(shopify === undefined
+      ? {}
+      : {
+          shopify: async (input) => shopifyPage?.(input) ?? (await shopify.handle(input)),
+        }),
     storeDocs,
     storefrontApi,
     qr,
@@ -450,6 +491,11 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     gateway,
     log,
   });
+  log(
+    shopify === undefined
+      ? 'the Shopify app is off (no ASKR_SHOPIFY_* settings)'
+      : 'the Shopify app is on',
+  );
   log(
     billing === undefined
       ? 'billing is off (no ASKR_STRIPE_SECRET_KEY_FILE): paid plans go through us'

@@ -347,3 +347,6 @@ exceljs
 yauzl
 qrcode
 Sinhala
+myshopify
+metafields
+Metafields

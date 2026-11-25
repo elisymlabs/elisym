@@ -8,9 +8,9 @@ const MIGRATIONS = readFileSync(
   'utf8',
 );
 
-/** The storefront languages migration `0013` gives each plan: its default for Free, the rest by name. */
+/** The storefront languages migration `0014` gives each plan: its default for Free, the rest by name. */
 function migrationLanguages(): Record<string, number> {
-  const start = MIGRATIONS.indexOf("id: '0013_storefront'");
+  const start = MIGRATIONS.indexOf("id: '0014_storefront'");
   const end = MIGRATIONS.indexOf("id: '", start + 1);
   const sql = MIGRATIONS.slice(start, end === -1 ? undefined : end);
   const fallback = /storefront_languages integer not null default (\d+)/u.exec(sql);
