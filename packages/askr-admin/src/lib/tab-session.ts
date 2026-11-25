@@ -43,3 +43,27 @@ export function clearTabSignedIn(): void {
     // Nothing to clear when storage is blocked.
   }
 }
+
+const IMPORT_KEY = 'askr-admin:import';
+
+/** The import this tab is running (5): a reload comes back to its draft. An id only, nothing secret. */
+export function keptImportId(): string | undefined {
+  try {
+    return storage()?.getItem(IMPORT_KEY) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Keep the tab's running import, or forget it with undefined. */
+export function keepImportId(id: string | undefined): void {
+  try {
+    if (id === undefined) {
+      storage()?.removeItem(IMPORT_KEY);
+    } else {
+      storage()?.setItem(IMPORT_KEY, id);
+    }
+  } catch {
+    // Blocked storage: a reload starts a new import instead.
+  }
+}

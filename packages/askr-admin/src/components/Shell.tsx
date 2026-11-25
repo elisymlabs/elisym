@@ -25,6 +25,7 @@ import { type RefreshStatus, RefreshState } from './RefreshState';
 import { SettingsSection } from './SettingsSection';
 import { StorefrontSection } from './StorefrontSection';
 import { TabBar } from './TabBar';
+import { TranslationsSection } from './TranslationsSection';
 
 interface Props {
   deps: SessionDeps;
@@ -211,6 +212,7 @@ export function Shell({
         <div className="flex flex-col gap-32">
           <StorefrontSection storefront={deps.storefront} config={config} />
           <QrCodesSection storefront={deps.storefront} storeName={config?.name ?? ''} />
+          <TranslationsSection storefront={deps.storefront} config={config} />
         </div>
       );
   } else if (tab === 'policies') {

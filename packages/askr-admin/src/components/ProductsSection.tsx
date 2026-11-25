@@ -21,6 +21,7 @@ import { readCatalog } from '../lib/store-data';
 import type { StoreView } from '../lib/types';
 import { useQueueEntries } from '../lib/use-catalog-queue';
 import { CsvImport, type ReplacePrepared } from './CsvImport';
+import { ImportPanel } from './ImportPanel';
 import { InfoTip } from './InfoTip';
 import { NeedsActiveStore } from './NeedsActiveStore';
 import { Notice } from './Notice';
@@ -784,6 +785,17 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
       )}
       {notice === '' ? null : <Notice tone="success">{notice}</Notice>}
       {error === '' ? null : <Notice tone="error">{error}</Notice>}
+      {storefrontApi === undefined ||
+      products === undefined ||
+      !active ||
+      config?.source.kind !== 'admin' ? null : (
+        <ImportPanel
+          storefront={storefrontApi}
+          products={products}
+          schemaFields={schemaFields ?? []}
+          onApplied={() => void read()}
+        />
+      )}
       {products === undefined || editing === undefined || !active ? null : (
         <ProductEditor
           key={editing.mode === 'edit' ? editing.item.d : 'new'}

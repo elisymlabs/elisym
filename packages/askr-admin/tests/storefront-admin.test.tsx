@@ -259,3 +259,48 @@ describe('storefront settings in the signed config (2.4)', () => {
     ]);
   });
 });
+
+describe('translations (7, m7)', () => {
+  it('lists a language, marks machine ones, saves and clears the merchant own', async () => {
+    const { TranslationsSection } = await import('../src/components/TranslationsSection');
+    const saved: unknown[][] = [];
+    const api = {
+      translations: async () => ({
+        lang: 'de',
+        strings: [
+          { hash: 'a'.repeat(64), text: 'Soup', machine: 'Suppe' },
+          { hash: 'b'.repeat(64), text: 'Tea' },
+        ],
+      }),
+      setTranslation: async (...args: unknown[]) => {
+        saved.push(args);
+        return { ok: true };
+      },
+    } as unknown as StorefrontApi;
+    mounted = await mount(
+      <TranslationsSection
+        storefront={api}
+        config={adminConfig({
+          storefront: { handoff: 'link', languages: ['de'], listTotal: true },
+        })}
+      />,
+    );
+    const { container } = mounted;
+    await settle(() => (container.textContent ?? '').includes('machine translated'));
+    const tea = container.querySelector('[aria-label="Translation of Tea"]') as HTMLElement;
+    await typeInto(tea, 'Tee');
+    const [, teaSave] = [...container.querySelectorAll('button')].filter(
+      (button) => button.textContent === 'Save',
+    );
+    if (teaSave === undefined) {
+      throw new Error('no save');
+    }
+    await click(teaSave);
+    await settle(() => saved.length > 0);
+    expect(saved[0]).toEqual(['de', 'b'.repeat(64), 'Tee']);
+    // A storefront with no other language shows nothing.
+    await mounted.unmount();
+    mounted = await mount(<TranslationsSection storefront={api} config={adminConfig()} />);
+    expect(mounted.container.textContent).toBe('');
+  });
+});
