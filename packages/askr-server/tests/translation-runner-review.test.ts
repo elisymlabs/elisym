@@ -3,6 +3,8 @@ import {
   LlmError,
   type LlmProvider,
   StoreCatalog,
+  maskNumbers,
+  tooNumberHeavy,
   type TurnRequest,
   type TurnResponse,
 } from '@elisym/askr-agent';
@@ -90,6 +92,26 @@ async function setup(items: CatalogItem[], budget = '1') {
   return { seeded, owner, translations, jobs, catalog, runner, job };
 }
 
+/**
+ * What a batch counts toward its 12 000 characters (F2): each string as sent, placeholders
+ * numbered across the batch, plus 8 a placeholder and 70 a string; a number-heavy one nothing.
+ */
+function accounted(strings: readonly string[]): number {
+  let total = 0;
+  let offset = 0;
+  for (const text of strings) {
+    if (!tooNumberHeavy(text)) {
+      const masked = maskNumbers(text, offset);
+      total += masked.text.length + masked.numbers.length * 8 + 70;
+      offset += masked.numbers.length;
+    }
+  }
+  return total;
+}
+
+/** The placeholders a sent batch holds. */
+const placeholderCount = (batch: readonly string[]) => batch.join('').split('\u27e6').length - 1;
+
 const titles = (count: number, prefix = 'Dish') =>
   Array.from({ length: count }, (_unused, index) => itemFor(`d${index}`, `${prefix} ${index}`, ''));
 
@@ -116,18 +138,94 @@ describe('the translation runner batches (7)', () => {
     expect((await data.job())?.status).toBe('done');
   });
 
-  it('asks at most 12 000 characters a call', async () => {
+  it('asks at most 12 000 characters a call, 70 more counted a string (F2)', async () => {
     const long = (index: number) =>
-      itemFor(`l${index}`, `T${index}`, String.fromCharCode(97 + index).repeat(3_998));
+      itemFor(`l${index}`, `T${index}`, String.fromCharCode(97 + index).repeat(3_858));
     const data = await setup([long(0), long(1), long(2), long(3)]);
     const provider = translator();
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
-    const sizes = provider.asked.map((batch) => batch.join('').length);
-    expect(sizes.every((size) => size <= 12_000)).toBe(true);
-    // T0 a… T1 b… T2 c… is 12 000 characters exactly: T3 waits for the next call.
+    // T0 a… T1 b… T2 c… is 11 580 characters and six strings, 12 000 counted exactly: T3 waits
+    // for the next call.
+    expect(provider.asked.map((batch) => batch.join('').length)).toEqual([11_580, 3_860]);
+    expect(provider.asked.map((batch) => accounted(batch))).toEqual([12_000, 4_000]);
     expect(provider.asked[0]).toHaveLength(6);
-    expect(provider.asked).toHaveLength(2);
+    // One more character in the first three strings and T2's description waits too.
+    const over = await setup([itemFor('l0', 'T0', 'a'.repeat(3_859)), long(1), long(2), long(3)]);
+    const second = translator();
+    await over.runner(second).enqueueFor(over.owner);
+    await over.runner(second).tick();
+    expect(second.asked.map((batch) => batch.length)).toEqual([5, 3]);
+  });
+
+  it('counts each placeholder 8 characters more than sent (F2)', async () => {
+    // 100 numbers, sent as 100 placeholders: counted 800 more than their text as sent.
+    const numbers = Array.from({ length: 100 }, () => 'pack of 7 cups').join(', ');
+    const strings = (filler: number) => [
+      'Aa',
+      numbers,
+      'Bb',
+      'b'.repeat(4_000),
+      'Ee',
+      'e'.repeat(4_000),
+      'Cc',
+      'c'.repeat(filler),
+      'Dd',
+    ];
+    // Filled to count 12 001 with Dd: it waits, though it would fit without the 800.
+    const filler = 1 + 12_001 - accounted(strings(1));
+    expect(accounted(strings(filler))).toBe(12_001);
+    expect(tooNumberHeavy(numbers)).toBe(false);
+    const data = await setup([
+      itemFor('a', 'Aa', numbers),
+      itemFor('b', 'Bb', 'b'.repeat(4_000)),
+      itemFor('e', 'Ee', 'e'.repeat(4_000)),
+      itemFor('c', 'Cc', 'c'.repeat(filler)),
+      itemFor('d', 'Dd', ''),
+    ]);
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(placeholderCount(provider.asked[0] ?? [])).toBe(100);
+    expect(filler).toBeLessThan(DESCRIPTION_TRANSLATED_CHARS);
+    expect(provider.asked.map((batch) => batch.length)).toEqual([8, 1]);
+    expect(provider.asked[1]).toEqual(['Dd']);
+  });
+
+  it('counts ids numbered across the batch: a tenth placeholder is one character longer (F2)', async () => {
+    // Nine numbers in the first title, so "5 x" is sent as "⟦10:5⟧ x", not "⟦1:5⟧ x".
+    const nine = '1 2 3 4 5 6 7 8 9';
+    const ask = async (filler: number) => {
+      const data = await setup([
+        itemFor('a', nine, 'a'.repeat(4_000)),
+        itemFor('b', 'Bb', 'b'.repeat(4_000)),
+        itemFor('c', 'Cc', 'c'.repeat(filler)),
+        itemFor('d', '5 x', ''),
+      ]);
+      const provider = translator();
+      await data.runner(provider).enqueueFor(data.owner);
+      await data.runner(provider).tick();
+      return provider.asked;
+    };
+    const strings = (filler: number) => [
+      nine,
+      'a'.repeat(4_000),
+      'Bb',
+      'b'.repeat(4_000),
+      'Cc',
+      'c'.repeat(filler),
+      '5 x',
+    ];
+    expect(accounted(strings(3_365))).toBe(12_000);
+    // At 12 000 counted "⟦10:5⟧ x" goes in the same call.
+    const fits = await ask(3_365);
+    expect(fits).toHaveLength(1);
+    expect(fits[0]?.at(-1)).toBe('⟦10:5⟧ x');
+    // One character more and it waits for the next call, where it is "⟦1:5⟧ x": counted with the
+    // id it would have had in this batch, not its first one.
+    const waits = await ask(3_366);
+    expect(waits.map((batch) => batch.length)).toEqual([6, 1]);
+    expect(waits[1]).toEqual(['⟦1:5⟧ x']);
   });
 
   it('counts the characters as sent, numbers as placeholders', async () => {
@@ -174,6 +272,23 @@ describe('the translation runner batches (7)', () => {
     expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
   });
 
+  it('counts a number-heavy string as nothing: the strings after it share its call (F2)', async () => {
+    // Three descriptions of 4 095 characters each, more than 12 000 together, never sent.
+    const heavy = (digit: number) => Array.from({ length: 2_048 }, () => `${digit}`).join(' ');
+    const data = await setup([
+      itemFor('a', 'Nails a', heavy(1)),
+      itemFor('b', 'Nails b', heavy(2)),
+      itemFor('c', 'Nails c', heavy(3)),
+      itemFor('d', 'Soup', ''),
+    ]);
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Nails a', 'Nails b', 'Nails c', 'Soup']]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(7);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+  });
+
   it('a dropped language is not translated; a store with no job budget left is not queued', async () => {
     const data = await setup(titles(2));
     const provider = translator();
@@ -203,9 +318,9 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     expect(Number((await data.job())?.cost)).toBe(0.001);
   });
 
-  it('a cut-off answer is charged its price and the job fails', async () => {
+  it('an answer declined is charged its price and the job fails', async () => {
     const data = await setup(titles(2));
-    const provider = translator(() => ({ stopReason: 'max_tokens' }));
+    const provider = translator(() => ({ stopReason: 'refusal' }));
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
@@ -232,6 +347,137 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider, { maxUsd: '0.2' }).tick();
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.2');
+    expect((await data.job())?.status).toBe('failed');
+  });
+});
+
+describe('a batch cut at the answer token cap is asked again in halves (round 11 F2)', () => {
+  it('splits within the run, charging each call, and stores every string', async () => {
+    const data = await setup(titles(5));
+    const provider = translator((asked) =>
+      Object.keys(asked).length > 2 ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([5, 3, 2, 1, 2]);
+    expect(await data.translations.listing(data.owner, 'de')).toHaveLength(5);
+    expect(
+      (await data.translations.listing(data.owner, 'de')).every(
+        (entry) => entry.keptSource === undefined,
+      ),
+    ).toBe(true);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0055');
+    expect(await data.job()).toMatchObject({ status: 'done' });
+    expect(Number((await data.job())?.cost)).toBe(0.0055);
+  });
+
+  it('a single string still cut keeps its source text and is never asked again', async () => {
+    const data = await setup([itemFor('a', 'Soup', 'Endless'), itemFor('b', 'Tea', '')]);
+    const provider = translator((asked) =>
+      Object.values(asked).includes('Endless') ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([
+      ['Soup', 'Endless', 'Tea'],
+      ['Soup', 'Endless'],
+      ['Soup'],
+      ['Endless'],
+      ['Tea'],
+    ]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [
+        contentHash('Soup'),
+        contentHash('Endless'),
+        contentHash('Tea'),
+      ]),
+    ).toEqual(
+      new Map([
+        [contentHash('Soup'), 'DE Soup'],
+        [contentHash('Endless'), 'Endless'],
+        [contentHash('Tea'), 'DE Tea'],
+      ]),
+    );
+    expect(
+      (await data.translations.listing(data.owner, 'de')).find(
+        (entry) => entry.hash === contentHash('Endless'),
+      ),
+    ).toEqual({ hash: contentHash('Endless'), machine: 'Endless', keptSource: true });
+    expect((await data.job())?.status).toBe('done');
+    expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
+  });
+
+  it('a single string cut alone keeps its source text too', async () => {
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const provider = translator(() => ({ stopReason: 'length' }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Soup']]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
+      new Map([[contentHash('Soup'), 'Soup']]),
+    );
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('stops at its cap between halves, storing what came back', async () => {
+    const data = await setup(titles(4));
+    const provider = translator((asked) =>
+      Object.keys(asked).length > 2 ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.0022' }).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Dish 0')])).toEqual(
+      new Map([[contentHash('Dish 0'), 'DE Dish 0']]),
+    );
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0022');
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('a half that fails after another answered stores that one, then fails the job', async () => {
+    const data = await setup(titles(4));
+    const provider = translator((asked) => {
+      const count = Object.keys(asked).length;
+      if (count > 2) {
+        return { stopReason: 'max_tokens' };
+      }
+      // "Dish 3", sent as "Dish ⟦2:3⟧" in the second half.
+      if (Object.values(asked).some((value) => value.endsWith(':3\u27e7'))) {
+        return { stopReason: 'refusal' };
+      }
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2, 2]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0033');
+    expect((await data.job())?.status).toBe('failed');
+  });
+
+  it('a failure deep in a split stops the halves after it and fails the job', async () => {
+    const data = await setup(titles(4));
+    const provider = translator((asked) => {
+      const values = Object.values(asked);
+      // "Dish 0" with others is cut, "Dish 1" alone is declined.
+      if (values.length > 1 && values.some((value) => value.endsWith(':0\u27e7'))) {
+        return { stopReason: 'max_tokens' };
+      }
+      if (values.length === 1 && values[0]?.endsWith(':1\u27e7')) {
+        return { stopReason: 'refusal' };
+      }
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    // Dish 2 and Dish 3 are never asked: the run ends at the failure, Dish 0 stored first.
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2, 1, 1]);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(
+      new Set([contentHash('Dish 0')]),
+    );
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0044');
     expect((await data.job())?.status).toBe('failed');
   });
 });

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
-import { maskNumbers, translateStrings, unmaskNumbers } from '../src/translate';
+import {
+  TranslationCutError,
+  maskNumbers,
+  tooNumberHeavy,
+  translateStrings,
+  unmaskNumbers,
+} from '../src/translate';
 
 const PRICE = { input: '1', cachedInput: '0.1', cacheWrite: '1', output: '2' };
 
@@ -220,6 +226,7 @@ describe('maskNumbers (7)', () => {
       // A number after an x between numbers is a number too (F1).
       ['6x330ml', '⟦1:6⟧x⟦2:330⟧ml', ['6', '330']],
       ['6х330 мл', '⟦1:6⟧х⟦2:330⟧ мл', ['6', '330']],
+      ['6Х330', '⟦1:6⟧Х⟦2:330⟧', ['6', '330']],
       ['2X4', '⟦1:2⟧X⟦2:4⟧', ['2', '4']],
       ['Pizza Ø30cm, 6x330ml', 'Pizza Ø30cm, ⟦1:6⟧x⟦2:330⟧ml', ['6', '330']],
       ['Soup', 'Soup', []],
@@ -463,5 +470,131 @@ describe('translateStrings, round 10', () => {
     expect(asked).toContain('⟦200:1234567⟧');
     expect(asked).toContain('⟦201:5⟧ g');
     expect([...mixed.keptSource]).toEqual(['ones']);
+  });
+});
+
+describe('translateStrings, round 11', () => {
+  it('refuses a digit or a placeholder glued to a placeholder: the numbers would merge (F1)', () => {
+    /** Source, a translation of its masked text, and whether it is kept. */
+    const cases: [string, string, boolean][] = [
+      ['RM12.90', 'RM12⟦1:90⟧', false],
+      ['CHF12.50', 'CHF12⟦1:50⟧', false],
+      ['A1,5', 'A1⟦1:5⟧', false],
+      ['A1,5', 'A1,⟦1:5⟧', true],
+      ['v2.0.1', 'v2⟦1:0.1⟧', false],
+      ['v2.0.1', 'v2.⟦1:0.1⟧', true],
+      ['Vitamin B12, 5 g', 'Vitamin B, 12⟦1:5⟧ g', false],
+      ['Vitamin B12, 5 g', 'Vitamin B12, ⟦1:5⟧ g', true],
+      ['5 g, 0 sugar', '⟦1:5⟧⟦2:0⟧ g', false],
+      ['5 g, 0 sugar', '⟦1:5⟧ g, ⟦2:0⟧ Zucker', true],
+      ['5 g', '⟦1:5⟧0 g', false],
+      // The same loose digits, moved to glue onto a placeholder.
+      ['B0 5 g', 'B ⟦1:5⟧0 g', false],
+      ['B0 5 g', 'B0 ⟦1:5⟧ g', true],
+      // A loose digit on both sides of a placeholder (M9): glued, refused; apart, kept.
+      ['A1 5 B2', 'A1⟦1:5⟧B2', false],
+      ['A1 5 B2', 'A1 ⟦1:5⟧ B2', true],
+      ['A1 5 B2', 'B2 ⟦1:5⟧ A1', true],
+    ];
+    for (const [source, translated, kept] of cases) {
+      expect(unmaskNumbers(translated, maskNumbers(source)) !== undefined, translated).toBe(kept);
+    }
+  });
+
+  it('masking never glues a digit or another placeholder to a placeholder (F1)', () => {
+    const glued = /\p{Nd}\u27e6|\u27e7\p{Nd}|\u27e7\u27e6/u;
+    const sources = [
+      'RM12.90',
+      'CHF12.50',
+      'A1,5',
+      'v2.0.1',
+      'Vitamin B12, 5 g',
+      '5 g, 0 sugar',
+      '1..5',
+      '1,.5',
+      '1.,5',
+      '6x330ml',
+      '6X330',
+      '6х330',
+      '1x2x3',
+      '12ab34',
+      '約5個6',
+      '١٢٫٥١٢',
+      '१२३४',
+      '$.99.5',
+      'B12.5,6',
+      '0.5.5,5',
+      "1'2'3",
+    ];
+    for (const source of sources) {
+      const masked = maskNumbers(source);
+      expect(masked.numbers.length, source).toBeGreaterThan(0);
+      expect(glued.test(masked.text), masked.text).toBe(false);
+      // Its own copy always restores.
+      expect(unmaskNumbers(masked.text, masked), source).toBe(source);
+    }
+  });
+
+  it('accepts loose digit runs in another order (M7)', () => {
+    const masked = maskNumbers('B12 or C34');
+    expect(masked.numbers).toEqual([]);
+    expect(unmaskNumbers('C34 oder B12', masked)).toBe('C34 oder B12');
+    expect(unmaskNumbers('C34 oder B21', masked)).toBeUndefined();
+  });
+
+  it('a source masked to exactly twice its length plus 20 is still sent; one more is not (M11)', () => {
+    const tens = (letters: number) =>
+      `${Array.from({ length: 10 }, () => '1').join(' ')} ${'x'.repeat(letters)}`;
+    expect(maskNumbers(tens(1)).text.length).toBe(tens(1).length * 2 + 20);
+    expect(tooNumberHeavy(tens(1))).toBe(false);
+    expect(maskNumbers(tens(0)).text.length).toBe(tens(0).length * 2 + 21);
+    expect(tooNumberHeavy(tens(0))).toBe(true);
+  });
+
+  it('says to keep a placeholder where the number would be a word, and the other number rules (F3)', async () => {
+    const provider = stub(JSON.stringify({ translations: { a: 'Für ⟦1:1⟧ Person' } }));
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [{ id: 'a', text: 'For 1 person' }],
+      from: 'en',
+      to: 'de',
+    });
+    const rules = provider.requests[0]?.system[0]?.text ?? '';
+    expect(rules).toContain(
+      'Even where the target language would write the number as a word (one, ein, una, eine), keep the placeholder: "for ⟦1:1⟧ person" is "für ⟦1:1⟧ Person", never "für eine Person".',
+    );
+    expect(rules).toContain(
+      'Use the number to get the words around it right (plural forms, agreement, ordinals). You may move a placeholder to where the target language puts that number.',
+    );
+    expect(rules).toContain(
+      '- Never write a digit of your own outside a placeholder; keep digits that are part of a word or a code exactly as written.',
+    );
+    expect(rules).toContain(
+      '- Keep every placeholder apart from digits and from other placeholders, as the source does: never glue a digit or another placeholder to it.',
+    );
+    expect([...result.texts]).toEqual([['a', 'Für 1 Person']]);
+  });
+
+  it('throws a TranslationCutError for an answer cut at its token cap, a plain LlmError otherwise (F2)', async () => {
+    const run = (stop: string) =>
+      translateStrings({
+        provider: stub('{"translations": {', stop),
+        price: PRICE,
+        sources: [{ id: 'a', text: 'Soup' }],
+        from: 'en',
+        to: 'de',
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    for (const stop of ['max_tokens', 'length']) {
+      const error = await run(stop);
+      expect(error, stop).toBeInstanceOf(TranslationCutError);
+      expect(error instanceof LlmError ? error.cost?.toString() : undefined).toBe('0.002');
+    }
+    const declined = await run('refusal');
+    expect(declined).toBeInstanceOf(LlmError);
+    expect(declined).not.toBeInstanceOf(TranslationCutError);
   });
 });

@@ -6,6 +6,7 @@ import {
   type Usage,
   ANSWER_STOP_REASONS,
   LlmError,
+  TRUNCATED_STOP_REASONS,
   costOf,
 } from './llm/types';
 
@@ -32,7 +33,8 @@ const RULES = `You translate a shop's product texts for its storefront.
 
 Answer with one JSON object and nothing else: {"translations": {"<id>": "<translated text>"}}, one entry per id you were given.
 - Translate the meaning naturally, keeping the tone of a menu or a catalog.
-- Every number is written as a placeholder holding an id and the number itself: ⟦1:20⟧ is the number 20. Copy each placeholder exactly as written, id and number unchanged, each exactly once, never translate it, never add one, and never put one inside a word. Use the number to get the words around it right (plural forms, agreement, ordinals). You may move a placeholder to where the target language puts that number.
+- Every number is written as a placeholder holding an id and the number itself: ⟦1:20⟧ is the number 20. Copy each placeholder exactly as written, id and number unchanged, each exactly once, never translate it, never add one, and never put one inside a word. Use the number to get the words around it right (plural forms, agreement, ordinals). You may move a placeholder to where the target language puts that number. Even where the target language would write the number as a word (one, ein, una, eine), keep the placeholder: "for ⟦1:1⟧ person" is "für ⟦1:1⟧ Person", never "für eine Person".
+- Keep every placeholder apart from digits and from other placeholders, as the source does: never glue a digit or another placeholder to it.
 - Never write a digit of your own outside a placeholder; keep digits that are part of a word or a code exactly as written.
 - Never change prices, units, sizes, codes or product names that are brands.
 - Keep line breaks. Never add notes, quotes or explanations.
@@ -80,6 +82,20 @@ const BRACKETED_RE = /\u27e6[^\u27e6\u27e7]*\u27e7/gu;
 /** The placeholder brackets: a source holding one is never sent, an answer holding a stray one is refused. */
 const BRACKET_RE = /[\u27e6\u27e7]/u;
 const DIGITS_RE = /\p{Nd}+/gu;
+/**
+ * A digit or a placeholder glued to a placeholder (F1): put back, the numbers would merge into
+ * another one ("RM12⟦1:90⟧" is "RM1290", "⟦1:5⟧⟦2:0⟧" is "50"). Masking never produces it: a
+ * number token starts only where no digit stands before it and runs to its last digit.
+ */
+const GLUED_RE = /\p{Nd}\u27e6|\u27e7\p{Nd}|\u27e7\u27e6/u;
+
+/** A translation call cut at its answer's token cap: the batch may be asked again in halves (F2). */
+export class TranslationCutError extends LlmError {
+  constructor(stopReason: string, cost: Decimal) {
+    super(`translation stopped: ${stopReason}`, undefined, cost);
+    this.name = 'TranslationCutError';
+  }
+}
 
 /**
  * A source text with its number tokens replaced by placeholders, the tokens in order, and the
@@ -125,7 +141,8 @@ function looseDigits(text: string): string[] {
  * A masked translation with its numbers put back, or undefined when it does not hold each of
  * the source's placeholders exactly once (in any order: "Bake ⟦1:20⟧ min at ⟦2:180⟧ °C" may say
  * ⟦2:180⟧ first) with its id and token unchanged, holds another bracket, or changes, drops or
- * adds a digit outside the placeholders ("Ø30cm" stays "Ø30cm", no "2 servings" is invented).
+ * adds a digit outside the placeholders ("Ø30cm" stays "Ø30cm", no "2 servings" is invented),
+ * or glues a digit or another placeholder to a placeholder (F1).
  */
 export function unmaskNumbers(translated: string, source: MaskedText): string | undefined {
   const seen = new Set<number>();
@@ -148,7 +165,12 @@ export function unmaskNumbers(translated: string, source: MaskedText): string | 
       return number;
     },
   );
-  if (!valid || seen.size !== source.numbers.length || BRACKET_RE.test(restored)) {
+  if (
+    !valid ||
+    seen.size !== source.numbers.length ||
+    BRACKET_RE.test(restored) ||
+    GLUED_RE.test(translated)
+  ) {
     return undefined;
   }
   if (looseDigits(translated).join(' ') !== looseDigits(source.text).join(' ')) {
@@ -177,7 +199,8 @@ function answerJson(text: string): unknown {
  * run); ones that lose, repeat, edit or invent a placeholder (another string's included) or
  * change a digit outside them are listed in `keptSource`, as is a source holding a placeholder
  * bracket itself (never sent: its numbers could not be told apart) or too number-heavy to send
- * (F3). With nothing left to send, no call is made.
+ * (F3). With nothing left to send, no call is made. An answer cut at its token cap throws a
+ * TranslationCutError, other unusable answers an LlmError, both carrying the call's cost.
  */
 export async function translateStrings(input: {
   provider: LlmProvider;
@@ -224,6 +247,9 @@ export async function translateStrings(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const cost = costOf(response.usage, input.price);
+  if (TRUNCATED_STOP_REASONS.includes(response.stopReason)) {
+    throw new TranslationCutError(response.stopReason, cost);
+  }
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
     throw new LlmError(`translation stopped: ${response.stopReason}`, undefined, cost);
   }

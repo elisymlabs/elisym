@@ -72,6 +72,7 @@ export {
   type MaskedText,
   type TranslationResult,
   type TranslationSource,
+  TranslationCutError,
   maskNumbers,
   tooNumberHeavy,
   translateStrings,

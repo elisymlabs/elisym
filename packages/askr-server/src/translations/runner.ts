@@ -2,13 +2,16 @@ import {
   type LlmProvider,
   type ModelPrice,
   type StoreCatalog,
+  type TranslationResult,
+  type TranslationSource,
+  TranslationCutError,
   maskNumbers,
   tooNumberHeavy,
   translateStrings,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
 import { chargeOf, keepLease } from '../imports/job-run';
-import type { JobBudget } from '../state/job-budget';
+import type { JobAttempt, JobBudget } from '../state/job-budget';
 import {
   type ClaimedTranslation,
   TRANSLATION_LEASE_SECS,
@@ -16,9 +19,15 @@ import {
 } from '../state/translations';
 import { catalogStrings } from './strings';
 
-/** Strings and characters per translation call: characters as sent, numbers as placeholders. */
+/**
+ * Strings and characters per translation call: characters as sent, numbers as placeholders, each
+ * placeholder counted PLACEHOLDER_CHARS more (its tokens in the answer) and each string
+ * STRING_CHARS more (its 64-character id, asked and answered), so the answer fits its token cap.
+ */
 const STRINGS_PER_CALL = 40;
 const CHARS_PER_CALL = 12_000;
+const PLACEHOLDER_CHARS = 8;
+const STRING_CHARS = 70;
 const POLL_MS = 5_000;
 
 export interface TranslationModel {
@@ -123,14 +132,14 @@ export class TranslationRunner {
   }
 
   private async run(job: ClaimedTranslation): Promise<void> {
-    const { holder, model } = this.deps;
-    const attempt = {
+    const { holder } = this.deps;
+    const attempt: JobAttempt = {
       jobId: job.id,
       attempt: job.attempt,
       owner: job.owner,
-      kind: 'translation' as const,
+      kind: 'translation',
     };
-    let spent = new Decimal(0);
+    const spending = { spent: new Decimal(0) };
     let status: 'done' | 'failed' = 'done';
     // The lease (and the reservation's deadline with it) is renewed while a model call runs.
     const lease = keepLease(
@@ -154,76 +163,32 @@ export class TranslationRunner {
         if (missing.length === 0) {
           break;
         }
-        const batch: { id: string; text: string }[] = [];
-        let chars = 0;
-        let placeholders = 0;
-        for (const [hash, text] of missing) {
-          // As sent: placeholders numbered across the batch; a number-heavy string is never sent.
-          const masked = tooNumberHeavy(text) ? undefined : maskNumbers(text, placeholders);
-          const sent = masked?.text.length ?? 0;
-          if (
-            batch.length >= STRINGS_PER_CALL ||
-            (batch.length > 0 && chars + sent > CHARS_PER_CALL)
-          ) {
-            break;
-          }
-          batch.push({ id: hash, text });
-          chars += sent;
-          placeholders += masked?.numbers.length ?? 0;
-        }
-        const room = new Decimal(model.maxUsd).minus(spent);
-        const now = this.now();
-        if (
-          room.lessThanOrEqualTo(0) ||
-          !(await this.deps.translations.renew(job, holder, now)) ||
-          !(await this.deps.jobs.reserve(
-            attempt,
-            room.toString(),
-            now + TRANSLATION_LEASE_SECS,
-            now,
-          ))
-        ) {
-          break;
-        }
-        let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
-        const texts = new Map<string, string>();
-        const kept = new Set<string>();
-        try {
-          const result = await translateStrings({
-            provider: model.provider,
-            price: model.price,
-            sources: batch,
-            from: catalog.config.language,
-            to: job.lang,
-          });
-          outcome = { cost: result.cost };
-          for (const [hash, text] of result.texts) {
-            texts.set(hash, text);
-          }
-          // A string whose answer lost or invented a number keeps its source text in this language: it is
-          // recorded as its own translation, so it is never asked (and paid for) again (7).
-          for (const hash of result.keptSource) {
-            const source = batch.find((entry) => entry.id === hash);
-            if (source !== undefined) {
-              texts.set(hash, source.text);
-              kept.add(hash);
-            }
-          }
-        } catch (error) {
-          outcome = { error };
-          throw error;
-        } finally {
-          // The call's own price (a failed one's too), never more than its reservation.
-          const charged = chargeOf(outcome, room);
-          await this.deps.jobs.settle(attempt, charged.toString());
-          spent = spent.plus(charged);
-        }
+        const batch = nextBatch(missing);
+        const outcome = await this.translateBatch({
+          job,
+          attempt,
+          batch,
+          from: catalog.config.language,
+          spending,
+          lease,
+        });
         if (
           lease.lost() ||
-          texts.size === 0 ||
-          !(await this.deps.translations.put(job, holder, texts, this.now(), kept))
+          outcome.texts.size === 0 ||
+          !(await this.deps.translations.put(
+            job,
+            holder,
+            outcome.texts,
+            this.now(),
+            outcome.kept,
+          )) ||
+          outcome.stopped
         ) {
-          // Nothing usable came back, or the lease was lost: the next run tries again.
+          // Nothing usable came back, the run hit its cap or budget, or the lease was lost: the
+          // next run tries again.
+          if (outcome.error !== undefined) {
+            throw outcome.error;
+          }
           break;
         }
       }
@@ -239,6 +204,148 @@ export class TranslationRunner {
       // Another holder runs it now: nothing more is written here.
       return;
     }
-    await this.deps.translations.finish(job, holder, status, spent.toString());
+    await this.deps.translations.finish(job, holder, status, spending.spent.toString());
   }
+
+  /**
+   * One call for a batch, each call reserved and charged. An answer cut at its token cap (F2) is
+   * asked again in halves within the run; a single string still cut keeps its source text, so it
+   * is not asked (and paid for) again. `stopped`: the cap, the budget or the lease ended the run
+   * before every string was asked; what came back so far is still returned, with the error of a
+   * half that failed after others answered.
+   */
+  private async translateBatch(input: {
+    job: ClaimedTranslation;
+    attempt: JobAttempt;
+    batch: readonly TranslationSource[];
+    from: string;
+    spending: { spent: Decimal };
+    lease: { lost: () => boolean };
+  }): Promise<BatchOutcome> {
+    const { holder, model } = this.deps;
+    const { job, attempt, batch, spending } = input;
+    const texts = new Map<string, string>();
+    const kept = new Set<string>();
+    const room = new Decimal(model.maxUsd).minus(spending.spent);
+    const now = this.now();
+    if (
+      input.lease.lost() ||
+      room.lessThanOrEqualTo(0) ||
+      !(await this.deps.translations.renew(job, holder, now)) ||
+      !(await this.deps.jobs.reserve(attempt, room.toString(), now + TRANSLATION_LEASE_SECS, now))
+    ) {
+      return { texts, kept, stopped: true };
+    }
+    let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
+    let result: TranslationResult | undefined;
+    try {
+      result = await translateStrings({
+        provider: model.provider,
+        price: model.price,
+        sources: batch,
+        from: input.from,
+        to: job.lang,
+      });
+      outcome = { cost: result.cost };
+    } catch (error) {
+      outcome = { error };
+      if (!(error instanceof TranslationCutError)) {
+        throw error;
+      }
+    } finally {
+      // The call's own price (a failed one's too), never more than its reservation.
+      const charged = chargeOf(outcome, room);
+      await this.deps.jobs.settle(attempt, charged.toString());
+      spending.spent = spending.spent.plus(charged);
+    }
+    if (result !== undefined) {
+      for (const [hash, text] of result.texts) {
+        texts.set(hash, text);
+      }
+      // A string whose answer lost or invented a number keeps its source text in this language: it is
+      // recorded as its own translation, so it is never asked (and paid for) again (7).
+      for (const hash of result.keptSource) {
+        keepSource(batch, hash, texts, kept);
+      }
+      return { texts, kept, stopped: false };
+    }
+    const [only] = batch;
+    if (batch.length === 1 && only !== undefined) {
+      keepSource(batch, only.id, texts, kept);
+      return { texts, kept, stopped: false };
+    }
+    const middle = Math.ceil(batch.length / 2);
+    for (const half of [batch.slice(0, middle), batch.slice(middle)]) {
+      let part: BatchOutcome;
+      try {
+        part = await this.translateBatch({ ...input, batch: half });
+      } catch (error) {
+        // The halves already answered were paid for: they are still stored before the job fails.
+        return { texts, kept, stopped: true, error };
+      }
+      for (const [hash, text] of part.texts) {
+        texts.set(hash, text);
+      }
+      for (const hash of part.kept) {
+        kept.add(hash);
+      }
+      if (part.stopped) {
+        return {
+          texts,
+          kept,
+          stopped: true,
+          ...(part.error === undefined ? {} : { error: part.error }),
+        };
+      }
+    }
+    return { texts, kept, stopped: false };
+  }
+}
+
+interface BatchOutcome {
+  texts: Map<string, string>;
+  /** The strings recorded in their source language (7). */
+  kept: Set<string>;
+  stopped: boolean;
+  /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
+  error?: unknown;
+}
+
+/** Record a batch string as its own translation, kept in the source language (7). */
+function keepSource(
+  batch: readonly TranslationSource[],
+  hash: string,
+  texts: Map<string, string>,
+  kept: Set<string>,
+): void {
+  const source = batch.find((entry) => entry.id === hash);
+  if (source !== undefined) {
+    texts.set(hash, source.text);
+    kept.add(hash);
+  }
+}
+
+/**
+ * The next call's strings: at most STRINGS_PER_CALL and CHARS_PER_CALL as sent (the first one
+ * always), placeholders numbered across the batch as translateStrings numbers them. A
+ * number-heavy string is never sent, so it counts nothing.
+ */
+export function nextBatch(missing: readonly (readonly [string, string])[]): TranslationSource[] {
+  const batch: TranslationSource[] = [];
+  let chars = 0;
+  let placeholders = 0;
+  for (const [hash, text] of missing) {
+    const masked = tooNumberHeavy(text) ? undefined : maskNumbers(text, placeholders);
+    const sent =
+      masked === undefined
+        ? 0
+        : masked.text.length + masked.numbers.length * PLACEHOLDER_CHARS + STRING_CHARS;
+    if (batch.length >= STRINGS_PER_CALL || (batch.length > 0 && chars + sent > CHARS_PER_CALL)) {
+      break;
+    }
+    batch.push({ id: hash, text });
+    chars += sent;
+    placeholders += masked?.numbers.length ?? 0;
+  }
+  return batch;
 }
