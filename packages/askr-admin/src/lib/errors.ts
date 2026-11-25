@@ -39,6 +39,9 @@ const CODES: Readonly<Record<string, string>> = {
     'This secret key was replaced, so it opens no store. Sign in with the new key; if you did not replace it, take your store back with "Lost your secret key?" on the sign-in page.',
   read_failed: "Your store's settings could not be read just now. Retry in a moment.",
   not_ready: "Your store's catalog is still loading on the server. Retry in a minute.",
+  schema_by_merchant_key:
+    'Your products are signed with your own catalog key: publish your fields with the SDK, the MCP tool or the CLI.',
+  bad_schema: 'Some fields are not valid. Check the names, labels and values, then publish again.',
   import_admin_only:
     'Imports write your products here, so they need the products to be kept here: switch the product source to this admin first.',
   busy: 'Imports are busy right now. Retry in a few minutes.',

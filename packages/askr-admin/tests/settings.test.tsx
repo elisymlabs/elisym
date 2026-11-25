@@ -243,7 +243,7 @@ describe('an undecryptable private part', () => {
     const { container } = await mountSettings({ deps, config: configOf(event) });
     expect(container.textContent).toContain('could not be read, so the fields');
     expect(buttonNamed(container, 'Sign and save').disabled).toBe(true);
-    const replace = container.querySelector('input[type="checkbox"]');
+    const replace = container.querySelector('#replace-private');
     if (!(replace instanceof HTMLInputElement)) {
       throw new Error('no replace checkbox');
     }

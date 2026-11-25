@@ -121,6 +121,46 @@ export class AdminApi {
     }
   }
 
+  /**
+   * Send a file as raw bytes (5.2, 5.6): its NIP-98 payload hashes the bytes. The server's JSON
+   * answer in its documented shape.
+   */
+  async upload<T>(path: string, bytes: Uint8Array): Promise<T> {
+    const url = `${this.base}${path}`;
+    const authorization = await nip98Header({
+      signEvent: (template) => this.signer.signEvent(template),
+      url,
+      method: 'POST',
+      body: bytes,
+    });
+    let response: Response;
+    try {
+      response = await this.fetcher(url, {
+        method: 'POST',
+        headers: { authorization, 'content-type': 'application/octet-stream' },
+        body: new Blob([new Uint8Array(bytes)]),
+        cache: 'no-store',
+      });
+    } catch {
+      throw new ApiError(0, 'network');
+    }
+    if (!response.ok) {
+      const refused = await readJson(response);
+      const detail = isRecord(refused) ? refused : {};
+      throw new ApiError(
+        response.status,
+        typeof detail.error === 'string' ? detail.error : 'unexpected',
+        detail,
+      );
+    }
+    try {
+      const parsed: T = await response.json();
+      return parsed;
+    } catch {
+      throw new ApiError(response.status, 'unexpected');
+    }
+  }
+
   /** Create the store (or open it), with the owner's contact email when given. */
   createStore(email?: string): Promise<StoreView> {
     return email === undefined

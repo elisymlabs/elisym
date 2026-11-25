@@ -9,6 +9,7 @@ import {
   buildCatalogAuth,
   buildConfigEventWith,
   normalizeShopUrl,
+  type StorefrontHandoff,
 } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
 import { DEFAULT_CURRENCY, DEFAULT_LANGUAGE } from '../constants';
@@ -42,6 +43,15 @@ export interface StoreForm {
   voice: string;
   instructions: string;
   notes: string;
+  /** The hosted storefront (2.4): on, how cards hand off, its languages and strict note. */
+  storefront: boolean;
+  handoff: StorefrontHandoff;
+  /** Translated languages, comma separated. */
+  storefrontLanguages: string;
+  strictNote: string;
+  listTotal: boolean;
+  /** The logo's media id (sha256), from the storefront's media. */
+  logo: string;
   /**
    * A policy key the read config names other than its source's default (one
    * signed elsewhere, such as with the SDK): kept as long as the source and
@@ -84,7 +94,36 @@ export const EMPTY_FORM: StoreForm = {
   voice: '',
   instructions: '',
   notes: '',
+  storefront: false,
+  handoff: 'link',
+  storefrontLanguages: '',
+  strictNote: '',
+  listTotal: true,
+  logo: '',
 };
+
+const LANGUAGE_TAG_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
+
+/** The storefront block the config signs (2.4), from the form. */
+function storefrontInputOf(form: StoreForm): NonNullable<StoreConfigInput['storefront']> {
+  const languages = form.storefrontLanguages
+    .split(/[\s,]+/u)
+    .map((lang) => lang.trim())
+    .filter((lang) => lang.length > 0);
+  const bad = languages.find((lang) => !LANGUAGE_TAG_RE.test(lang));
+  if (bad !== undefined) {
+    throw new FormError(`Storefront languages: ${bad} is not a language tag, like de or pt-BR.`);
+  }
+  const strictNote = form.strictNote.trim();
+  const logo = form.logo.trim();
+  return {
+    handoff: form.handoff,
+    languages: [...new Set(languages)],
+    listTotal: form.listTotal,
+    ...(strictNote === '' ? {} : { strictNote }),
+    ...(logo === '' ? {} : { logo }),
+  };
+}
 
 /** A form problem worded for the merchant. */
 export class FormError extends Error {
@@ -207,8 +246,11 @@ export function configInputOf(
   createdAt: number,
 ): StoreConfigInput {
   const origins = parseOrigins(form.origins, 'Allowed origins');
-  if (origins.length === 0) {
-    throw new FormError('Allowed origins: add the address of at least one site the chat runs on.');
+  // A store with no site of its own lives on its storefront alone (2.4).
+  if (origins.length === 0 && !form.storefront) {
+    throw new FormError(
+      'Allowed origins: add the address of at least one site the chat runs on, or turn the storefront on.',
+    );
   }
   const { catalogKey, policyKey } = sourceKeysOf(form, keys.serverKey);
   const source: StoreConfigInput['source'] = { kind: form.source };
@@ -248,6 +290,7 @@ export function configInputOf(
     ...(launcherText === undefined ? {} : { launcherText }),
     ...(contact === undefined ? {} : { contact }),
     private: { voice: form.voice, instructions: form.instructions, notes: form.notes },
+    ...(form.storefront ? { storefront: storefrontInputOf(form) } : {}),
     createdAt,
   };
   const checked = StoreConfigInputSchema.safeParse(input);
@@ -326,6 +369,12 @@ export function formOfConfig(
     voice: privatePart?.voice ?? '',
     instructions: privatePart?.instructions ?? '',
     notes: privatePart?.notes ?? '',
+    storefront: config.storefront !== undefined,
+    handoff: config.storefront?.handoff ?? 'link',
+    storefrontLanguages: (config.storefront?.languages ?? []).join(', '),
+    strictNote: config.storefront?.strictNote ?? '',
+    listTotal: config.storefront?.listTotal ?? true,
+    logo: config.storefront?.logo ?? '',
   };
   // The read config's policy key stays while the source and its key do: a key other than the
   // default (one signed elsewhere, such as with the SDK) is never rewritten by a save.

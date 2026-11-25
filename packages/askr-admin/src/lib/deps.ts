@@ -4,6 +4,7 @@ import { type BillingReturn, takeBillingReturn } from './billing';
 import { SignedJournal } from './journal';
 import { type RelayReader, relayReader } from './relay';
 import type { Signer } from './signer';
+import { type StorefrontApi, storefrontApi } from './storefront';
 
 /** The API calls the screens make: the real client, or a test double. */
 export type AdminClient = Pick<
@@ -34,6 +35,8 @@ export type AdminClient = Pick<
 export interface SessionDeps {
   signer: Signer;
   api: AdminClient;
+  /** The storefront calls (2-7); absent in sessions that never show them. */
+  storefront?: StorefrontApi;
   reader: RelayReader;
   /** Unix seconds. */
   now: () => number;
@@ -49,10 +52,12 @@ export interface SessionDeps {
 }
 
 export function createSessionDeps(signer: Signer): SessionDeps {
+  const api = new AdminApi({ signer });
   let billingReturn: { value: BillingReturn | undefined } | undefined;
   return {
     signer,
-    api: new AdminApi({ signer }),
+    api,
+    storefront: storefrontApi(api),
     reader: relayReader(),
     now: () => Math.floor(Date.now() / 1000),
     journal: new SignedJournal(),

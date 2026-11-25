@@ -21,6 +21,16 @@ export const TABS = [
     description: 'The catalog your assistant recommends from.',
   },
   {
+    id: 'fields',
+    label: 'Fields',
+    description: 'What your products can say, like allergens: safety data is never guessed.',
+  },
+  {
+    id: 'storefront',
+    label: 'Storefront',
+    description: 'Your page on askr.elisym.network and the QR codes that lead to it.',
+  },
+  {
     id: 'policies',
     label: 'Policies',
     description: 'Shipping, returns and other pages the assistant quotes.',

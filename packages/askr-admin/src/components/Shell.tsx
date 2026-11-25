@@ -14,13 +14,16 @@ import { BudgetBanner } from './BudgetBanner';
 import { ConnectorSection } from './ConnectorSection';
 import { ContactEmailSection } from './ContactEmailSection';
 import { EmbedSection } from './EmbedSection';
+import { FieldsSection } from './FieldsSection';
 import { KeysSection } from './KeysSection';
 import { Notice } from './Notice';
 import { Overview } from './Overview';
 import { PoliciesSection } from './PoliciesSection';
 import { ProductsSection } from './ProductsSection';
+import { QrCodesSection } from './QrCodesSection';
 import { type RefreshStatus, RefreshState } from './RefreshState';
 import { SettingsSection } from './SettingsSection';
+import { StorefrontSection } from './StorefrontSection';
 import { TabBar } from './TabBar';
 
 interface Props {
@@ -92,7 +95,12 @@ export function Shell({
     intent !== undefined || billingReturn === 'updated' ? 'billing' : 'overview',
   );
   // The Connector section is for a connector set up in Settings: without one it is left out.
-  const tabs = view.connector === null ? TABS.filter((entry) => entry.id !== 'connector') : TABS;
+  // The storefront's tabs need its API (every real session has it).
+  const tabs = TABS.filter(
+    (entry) =>
+      (entry.id !== 'connector' || view.connector !== null) &&
+      ((entry.id !== 'fields' && entry.id !== 'storefront') || deps.storefront !== undefined),
+  );
   const tab = tabs.some((entry) => entry.id === chosen) ? chosen : 'overview';
   // A tab that went away is forgotten, so it does not come back by itself with its section.
   useEffect(() => {
@@ -192,6 +200,19 @@ export function Shell({
         {...(catalogQueue === undefined ? {} : { queue: catalogQueue })}
       />
     );
+  } else if (tab === 'fields') {
+    content =
+      deps.storefront === undefined ? null : (
+        <FieldsSection storefront={deps.storefront} config={config} />
+      );
+  } else if (tab === 'storefront') {
+    content =
+      deps.storefront === undefined ? null : (
+        <div className="flex flex-col gap-32">
+          <StorefrontSection storefront={deps.storefront} config={config} />
+          <QrCodesSection storefront={deps.storefront} storeName={config?.name ?? ''} />
+        </div>
+      );
   } else if (tab === 'policies') {
     content = <PoliciesSection deps={deps} view={view} config={config} onChoosePlan={choosePlan} />;
   } else if (tab === 'connector') {

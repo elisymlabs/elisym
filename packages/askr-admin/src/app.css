@@ -487,3 +487,62 @@ body {
     transform: rotate(45deg);
   }
 }
+
+/* QR codes print through the browser (3): on screen the sheet is hidden, in print only it shows. */
+.print-sheet {
+  display: none;
+}
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-sheet,
+  .print-sheet * {
+    visibility: visible;
+  }
+  .print-sheet {
+    display: block;
+    position: absolute;
+    inset: 0;
+  }
+  .print-code {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4mm;
+    text-align: center;
+  }
+  .print-tents .print-code {
+    width: 105mm;
+    height: 148mm;
+    justify-content: center;
+    break-after: page;
+  }
+  .print-tents svg {
+    width: 70mm;
+    height: 70mm;
+  }
+  .print-stickers {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6mm;
+    padding: 10mm;
+  }
+  .print-stickers .print-code {
+    break-inside: avoid;
+  }
+  .print-stickers svg {
+    width: 50mm;
+    height: 50mm;
+  }
+  .print-store {
+    font-size: 16pt;
+    font-weight: 700;
+  }
+  .print-label {
+    font-size: 12pt;
+  }
+  .print-hint {
+    font-size: 10pt;
+  }
+}

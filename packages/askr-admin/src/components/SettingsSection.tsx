@@ -202,6 +202,7 @@ export function SettingsSection({
         {undecryptable ? (
           <label className="text-14 text-error flex items-center gap-8">
             <input
+              id="replace-private"
               type="checkbox"
               checked={replacePrivate}
               onChange={(event) => setReplacePrivate(event.target.checked)}

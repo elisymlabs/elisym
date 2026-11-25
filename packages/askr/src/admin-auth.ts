@@ -5,8 +5,10 @@ export const KIND_HTTP_AUTH = 27235;
 /** Bytes of the random `nonce` tag: every authorization gets a new event id (the server refuses a replayed id). */
 const NONCE_BYTES = 16;
 
-export async function sha256Hex(body: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+/** The hex SHA-256 of a body: UTF-8 for text, the raw bytes for a file upload. */
+export async function sha256Hex(body: string | Uint8Array): Promise<string> {
+  const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes));
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -28,8 +30,8 @@ export interface Nip98Input {
   /** The full URL the request goes to: the API base plus the path and query. */
   url: string;
   method: string;
-  /** The exact body string sent; empty for none. */
-  body: string;
+  /** The exact body sent: its string, or a file's bytes; empty for none. */
+  body: string | Uint8Array;
   now?: number;
 }
 
@@ -43,7 +45,7 @@ export async function nip98Header(input: Nip98Input): Promise<string> {
     ['u', input.url],
     ['method', input.method.toUpperCase()],
   ];
-  if (input.body !== '') {
+  if (input.body.length > 0) {
     tags.push(['payload', await sha256Hex(input.body)]);
   }
   tags.push(['nonce', randomHex(NONCE_BYTES)]);

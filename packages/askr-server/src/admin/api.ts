@@ -4,6 +4,8 @@ import {
   type CatalogItemInput,
   CatalogItemInputSchema,
   DraftItemSchema,
+  FieldSchemaInputSchema,
+  buildFieldSchemaEvent,
   D_TAG_RE,
   KIND_CATALOG_AUTH,
   CONFIG_D_TAG,
@@ -28,7 +30,7 @@ import type { StoreCatalog } from '@elisym/askr-agent';
 import { HEX_PUBKEY_RE, KIND_PRODUCT } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { decode } from 'nostr-tools/nip19';
-import { verifyEvent } from 'nostr-tools/pure';
+import { finalizeEvent, verifyEvent } from 'nostr-tools/pure';
 import * as z from 'zod';
 import { BILLING_OFF, type BillingService } from '../billing/service';
 import { type FreeTier, publicBaseOf } from '../config';
@@ -204,6 +206,12 @@ export interface StorefrontAccess {
   imports: ImportDirectory;
   translations: TranslationDirectory;
 }
+
+const PublishSchemaRequestSchema = z.object({
+  schema: z.unknown(),
+  /** Strict fields the merchant deleted or made plain on purpose (4.5): no longer sticky. */
+  unstrict: z.array(z.string().min(1).max(32)).max(LIMITS.MAX_RETIRED_VALUES).optional(),
+});
 
 const UnstrictRequestSchema = z.object({
   names: z.array(z.string().min(1).max(32)).min(1).max(LIMITS.MAX_RETIRED_VALUES),
@@ -1271,6 +1279,49 @@ export function createAdminApi(
     return json({ error: 'not_found' }, 404);
   };
 
+  /**
+   * `PUT /v1/admin/schema` (4.5): the admin's "Fields" page publishes the schema, signed by the
+   * server K, for a store whose products the server writes (`admin` or `connector` source); a
+   * `catalog` store publishes its own with its K. Names the merchant unstricts stop being sticky.
+   */
+  const publishSchema = async (
+    storefront: StorefrontAccess,
+    store: StoreRecord,
+    body: string,
+  ): Promise<Response> => {
+    const catalogNow = storefront.catalogFor(store.owner);
+    if (store.status !== 'active' || catalogNow === undefined) {
+      return json({ error: 'inactive' }, 409);
+    }
+    if (catalogNow.config.source.kind === 'catalog') {
+      return json({ error: 'schema_by_merchant_key' }, 409);
+    }
+    const parsed = PublishSchemaRequestSchema.safeParse(parseJson(body));
+    const input = parsed.success ? FieldSchemaInputSchema.safeParse(parsed.data.schema) : undefined;
+    if (!parsed.success || input === undefined || !input.success) {
+      return json(
+        {
+          error: 'bad_schema',
+          issues: input?.success === false ? input.error.issues.slice(0, 20) : [],
+        },
+        400,
+      );
+    }
+    let event: NostrEvent;
+    try {
+      event = finalizeEvent(
+        { ...buildFieldSchemaEvent(input.data), created_at: now() },
+        store.catalogSecretKey,
+      );
+      await deps.syncClient.publish(ASKR_RELAYS, event);
+    } catch (error) {
+      return json({ error: 'publish_refused', message: errorText(error) }, 409);
+    }
+    await storefront.directory.unstrict(store.owner, parsed.data.unstrict ?? []);
+    storefront.reloadStore(store.owner);
+    return json({ id: event.id }, 200);
+  };
+
   /** `PUT` / `DELETE /v1/admin/storefront/slug` (2.4): claim, change or let go of the slug. */
   const slugRoute = async (
     storefront: StorefrontAccess,
@@ -1435,6 +1486,11 @@ export function createAdminApi(
       return storefront === undefined
         ? json({ error: 'not_found' }, 404)
         : json(await storefrontView(storefront, owner), 200);
+    }
+    if (route === 'PUT /v1/admin/schema') {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : publishSchema(storefront, store, body);
     }
     if (route === 'POST /v1/admin/storefront/verify-site') {
       return storefront === undefined

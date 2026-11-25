@@ -14,6 +14,12 @@ interface Props {
   onChange: (form: StoreForm) => void;
 }
 
+const HANDOFF_OPTIONS = [
+  { value: 'link', label: 'Open the product page' },
+  { value: 'list', label: 'Add to a list the visitor shows to staff' },
+  { value: 'cart', label: 'Add to cart (opens the page on the storefront)' },
+] as const;
+
 /** Every field of the store's Askr config (2.3), public and private. */
 export function StoreFields({ form, onChange }: Props) {
   const set = <Key extends keyof StoreForm>(key: Key, value: StoreForm[Key]) =>
@@ -61,6 +67,59 @@ export function StoreFields({ form, onChange }: Props) {
           hint="Other sites product links may point to, one per line."
           onChange={(value) => set('linkOrigins', value)}
         />
+      </FieldGroup>
+      <FieldGroup id="group-storefront" title="Storefront">
+        <label className="text-14 flex items-center gap-8">
+          <input
+            type="checkbox"
+            checked={form.storefront}
+            onChange={(event) => set('storefront', event.target.checked)}
+          />
+          A page of my products on askr.elisym.network, with the assistant
+        </label>
+        {form.storefront ? (
+          <>
+            <SelectField
+              id="storefront-handoff"
+              label="Product button"
+              value={form.handoff}
+              options={HANDOFF_OPTIONS}
+              hint="What a product card's button does on the storefront."
+              onChange={(value) => {
+                const handoff = HANDOFF_OPTIONS.find((option) => option.value === value)?.value;
+                if (handoff !== undefined) {
+                  set('handoff', handoff);
+                }
+              }}
+            />
+            <TextField
+              id="storefront-languages"
+              label="Translated languages (optional)"
+              value={form.storefrontLanguages}
+              placeholder="de, fr"
+              hint="Language tags, comma separated. Your plan sets how many are translated."
+              onChange={(value) => set('storefrontLanguages', value)}
+            />
+            <TextField
+              id="storefront-strict-note"
+              label="Note under safety fields (optional)"
+              value={form.strictNote}
+              placeholder="Please confirm with staff"
+              hint="Shown under allergens and other strict fields."
+              onChange={(value) => set('strictNote', value)}
+            />
+            {form.handoff === 'list' ? (
+              <label className="text-14 flex items-center gap-8">
+                <input
+                  type="checkbox"
+                  checked={form.listTotal}
+                  onChange={(event) => set('listTotal', event.target.checked)}
+                />
+                Show the total of a visitor list
+              </label>
+            ) : null}
+          </>
+        ) : null}
       </FieldGroup>
 
       <FieldGroup id="group-assistant" title="Assistant">

@@ -342,3 +342,4 @@ unstricted
 EXIF
 exceljs
 yauzl
+qrcode

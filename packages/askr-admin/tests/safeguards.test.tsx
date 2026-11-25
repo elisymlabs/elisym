@@ -364,9 +364,9 @@ describe('settings while the authorizations are unread', () => {
     mounted = await mount(render(configOf(signedConfig('Tea Shop', NOW - 100))));
     const { container } = mounted;
     await settle(() => (container.textContent ?? '').includes('could not be read, so the fields'));
-    await settle(() => container.querySelector('input[type="checkbox"]') !== null);
+    await settle(() => container.querySelector('#replace-private') !== null);
     const consent = () => {
-      const box = container.querySelector('input[type="checkbox"]');
+      const box = container.querySelector('#replace-private');
       if (!(box instanceof HTMLInputElement)) {
         throw new Error('no consent box');
       }
