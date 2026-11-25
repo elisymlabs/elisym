@@ -26,8 +26,23 @@ function llmsTxt(): Plugin {
   };
 }
 
+/** In dev, `/s/...` is the storefront shell, as the `vercel.json` rewrite serves it. */
+function storefrontRewrite(): Plugin {
+  return {
+    name: 'askr-storefront-rewrite',
+    configureServer(server) {
+      server.middlewares.use((request, _response, next) => {
+        if (request.url?.startsWith('/s/') === true) {
+          request.url = '/storefront.html';
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), llmsTxt()],
+  plugins: [react(), tailwindcss(), llmsTxt(), storefrontRewrite()],
   resolve: { dedupe: ['react', 'react-dom'] },
   build: {
     target: 'es2022',

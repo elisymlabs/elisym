@@ -90,15 +90,20 @@ function bytesOf(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8');
 }
 
-/** The fields a card shows (2.2): `onCard` ones with data, and every strict one, unknown written out. */
+/**
+ * The fields a card carries (2.2): every strict one, unknown written out, and the `onCard` and
+ * `facet` ones with data (the storefront filters on facets).
+ */
 function cardFields(catalog: StoreCatalog, item: CatalogItem): FieldReading[] {
-  const onCard = new Set(
-    (catalog.schema?.fields ?? []).filter((field) => field.onCard).map((field) => field.name),
+  const shown = new Set(
+    (catalog.schema?.fields ?? [])
+      .filter((field) => field.onCard || field.facet)
+      .map((field) => field.name),
   );
   return catalog
     .viewOf(item)
     .fields.filter(
-      (reading) => reading.strict || (onCard.has(reading.name) && reading.state !== 'unknown'),
+      (reading) => reading.strict || (shown.has(reading.name) && reading.state !== 'unknown'),
     );
 }
 

@@ -67,25 +67,29 @@ export class VisitorList {
 
   /** Add one of an item (with its picked variant): a line already there counts one more. */
   add(item: CatalogItem, variant?: { values: string[]; price: string }): boolean {
-    const lines = this.lines();
     const values = variant?.values;
-    const found = lines.find((line) => sameLine(line, item.d, values));
+    return this.addLine({
+      d: item.d,
+      title: item.title,
+      ...(values === undefined || values.length === 0 ? {} : { variant: values }),
+      amount: variant?.price ?? item.price.amount,
+      currency: item.price.currency,
+      ...(item.price.frequency === undefined ? {} : { frequency: item.price.frequency }),
+      ...(item.priceFrom && variant === undefined ? { priceFrom: true as const } : {}),
+    });
+  }
+
+  /** Add one of a line as a page shows it (the storefront's cards): one more when it is there. */
+  addLine(line: Omit<ListLine, 'quantity'>): boolean {
+    const lines = this.lines();
+    const found = lines.find((entry) => sameLine(entry, line.d, line.variant));
     if (found !== undefined) {
       found.quantity = Math.min(MAX_LINE_QUANTITY, found.quantity + 1);
     } else {
       if (lines.length >= MAX_LIST_LINES) {
         return false;
       }
-      lines.push({
-        d: item.d,
-        title: item.title,
-        ...(values === undefined || values.length === 0 ? {} : { variant: values }),
-        amount: variant?.price ?? item.price.amount,
-        currency: item.price.currency,
-        ...(item.price.frequency === undefined ? {} : { frequency: item.price.frequency }),
-        ...(item.priceFrom && variant === undefined ? { priceFrom: true as const } : {}),
-        quantity: 1,
-      });
+      lines.push({ ...line, quantity: 1 });
     }
     return this.save(lines);
   }

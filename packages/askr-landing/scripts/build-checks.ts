@@ -20,9 +20,12 @@ interface HeaderRule {
   headers: { key: string; value: string }[];
 }
 
-/** The CSP the `/(.*)` header rule sets, or `undefined`. */
-export function cspOfEveryPath(vercel: { headers?: HeaderRule[] }): string | undefined {
-  const rule = vercel.headers?.find((candidate) => candidate.source === '/(.*)');
+/** The CSP the header rule for `source` (by default every path) sets, or `undefined`. */
+export function cspOfEveryPath(
+  vercel: { headers?: HeaderRule[] },
+  source = '/(.*)',
+): string | undefined {
+  const rule = vercel.headers?.find((candidate) => candidate.source === source);
   return rule?.headers.find((header) => header.key.toLowerCase() === 'content-security-policy')
     ?.value;
 }
@@ -46,9 +49,10 @@ export function headerProblems(
 export function cspProblems(
   policy: string | undefined,
   expected: Record<string, string[]>,
+  source = '/(.*)',
 ): string[] {
   if (policy === undefined) {
-    return ['no Content-Security-Policy on /(.*)'];
+    return [`no Content-Security-Policy on ${source}`];
   }
   const directives = parseCsp(policy);
   const problems: string[] = [];
@@ -56,7 +60,7 @@ export function cspProblems(
     const found = directives.get(name);
     if (found === undefined || found.join(' ') !== sources.join(' ')) {
       problems.push(
-        `${name} is "${found?.join(' ') ?? '(missing)'}", must be "${sources.join(' ')}"`,
+        `${name} on ${source} is "${found?.join(' ') ?? '(missing)'}", must be "${sources.join(' ')}"`,
       );
     }
   }
@@ -130,4 +134,24 @@ export function llmsTxtProblems(built: string | undefined, expected: string): st
 /** Problems with a built page's styles: it must link its stylesheet, or it renders unstyled. */
 export function stylesheetProblems(html: string): string[] {
   return /<link\b[^>]*\brel=["']?stylesheet\b/i.test(html) ? [] : ['no stylesheet'];
+}
+
+interface PathRule {
+  source: string;
+  destination: string;
+}
+
+/** Problems with the rules `vercel.json` must hold exactly, source to destination. */
+export function routeProblems(
+  rules: readonly PathRule[] | undefined,
+  required: readonly PathRule[],
+  kind: string,
+): string[] {
+  return required.flatMap((rule) =>
+    rules?.some(
+      (candidate) => candidate.source === rule.source && candidate.destination === rule.destination,
+    ) === true
+      ? []
+      : [`no ${kind} ${rule.source} -> ${rule.destination}`],
+  );
 }

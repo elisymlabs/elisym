@@ -5,6 +5,14 @@ demo: the Askr server (`packages/askr-server`) serves `widget.js`, the chat sess
 admin on `https://app.askr.elisym.network`, so the landing never shares an origin with the admin
 that holds the store's secret key.
 
+The one exception is the storefront, `/s/<slug>`: `vercel.json` rewrites every `/s/` path to one
+shell page, `storefront.html`, whose bundle holds the widget and reads the store from
+`https://app.askr.elisym.network` (never through a Vercel proxy, so the server's per-IP limits see
+the visitor). `/s/` has its own CSP (the Askr API and relay, merchant images over `https:`);
+every other path keeps the landing CSP. `/storefront` and `/storefront.html` redirect to `/`. A
+Vercel deploy that lands before the server has the storefront API is harmless: the shell says the
+store has no page yet. `scripts/deploy-checks.ts` holds all of this.
+
 ## The Vercel project (once)
 
 | Setting          | Value                                                     |

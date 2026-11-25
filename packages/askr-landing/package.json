@@ -14,8 +14,11 @@
     "lint": "oxlint src/ tests/ scripts/"
   },
   "dependencies": {
+    "@elisym/askr": "~0.4.0",
+    "@elisym/askr-widget": "~0.1.0",
     "@fontsource-variable/inter": "~5.3.0",
     "@fontsource/instrument-serif": "~5.3.0",
+    "decimal.js-light": "~2.5.1",
     "react": "~19.2.0",
     "react-dom": "~19.2.0"
   },

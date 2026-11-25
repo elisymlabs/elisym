@@ -2,12 +2,15 @@
  * Everything the deployable site must hold, over a built `dist/` and `vercel.json`: each page
  * loads only its own files with no inline script or style, each legal page holds its text
  * (prerendered), and `vercel.json` serves the pages at their clean paths and sets the landing
- * CSP on every path, admitting no other origin (the site runs no widget and no demo).
+ * CSP on every path but `/s/`, admitting no other origin. `/s/` is the storefront (one shell page
+ * for every store, `storefront.html`, rewritten there): it alone talks to the Askr server and
+ * relay and shows merchant images, under its own CSP, and it is not prerendered.
  * `llms.txt` is built from the page's constants and served as UTF-8 Markdown, readable from any
  * origin. `check-build.ts` runs it after the build; tests run it on a made-up `dist/`.
  */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { ASKR_API_BASE, ASKR_RELAYS } from '@elisym/askr';
 import { LLMS_TXT_PATH, renderLlmsTxt } from '../src/llms-txt';
 import {
   cleanUrlProblems,
@@ -17,6 +20,7 @@ import {
   htmlProblems,
   llmsTxtProblems,
   pageSetProblems,
+  routeProblems,
   stylesheetProblems,
 } from './build-checks';
 
@@ -34,6 +38,30 @@ const LANDING_CSP: Record<string, string[]> = {
   'form-action': ["'none'"],
   'object-src': ["'none'"],
 };
+
+/** The storefront (2.1, m3): the Askr API and relay, merchant images over https. */
+const STOREFRONT_CSP: Record<string, string[]> = {
+  'default-src': ["'none'"],
+  'script-src': ["'self'"],
+  'style-src': ["'self'"],
+  'connect-src': [ASKR_API_BASE, ...ASKR_RELAYS],
+  'img-src': ['https:', 'data:'],
+  'font-src': ["'self'"],
+  'frame-ancestors': ["'none'"],
+  'form-action': ["'none'"],
+  'base-uri': ["'none'"],
+  'object-src': ["'none'"],
+};
+
+const LANDING_PATHS = '/((?!s/).*)';
+const STOREFRONT_PATHS = '/s/(.*)';
+const STOREFRONT_PAGE = 'storefront.html';
+const STOREFRONT_REWRITES = [{ source: '/s/:path*', destination: '/storefront.html' }];
+/** The shell is reached only through `/s/` (N8). */
+const STOREFRONT_REDIRECTS = [
+  { source: '/storefront', destination: '/' },
+  { source: '/storefront.html', destination: '/' },
+];
 
 const LANDING_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
@@ -54,7 +82,11 @@ const LANDING_PAGE = 'index.html';
  */
 export function deployProblems(
   distDir: string,
-  vercel: Parameters<typeof headerProblems>[0] & { cleanUrls?: boolean },
+  vercel: Parameters<typeof headerProblems>[0] & {
+    cleanUrls?: boolean;
+    rewrites?: Parameters<typeof routeProblems>[0];
+    redirects?: Parameters<typeof routeProblems>[0];
+  },
   sourcePages: readonly string[],
 ): string[] {
   const builtPages = readdirSync(distDir).filter((file) => file.endsWith('.html'));
@@ -65,13 +97,19 @@ export function deployProblems(
       const html = readFileSync(join(distDir, file), 'utf8');
       // A prerendered page holds its own heading before its script runs.
       const prerendered =
-        file === LANDING_PAGE || html.includes('<h1') ? [] : ['is not prerendered'];
+        file === LANDING_PAGE || file === STOREFRONT_PAGE || html.includes('<h1')
+          ? []
+          : ['is not prerendered'];
       return [...htmlProblems(html), ...stylesheetProblems(html), ...prerendered].map(
         (problem) => `${file}: ${problem}`,
       );
     }),
     ...cleanUrlProblems(vercel),
-    ...cspProblems(cspOfEveryPath(vercel), LANDING_CSP),
+    ...cspProblems(cspOfEveryPath(vercel, LANDING_PATHS), LANDING_CSP, LANDING_PATHS),
+    ...cspProblems(cspOfEveryPath(vercel, STOREFRONT_PATHS), STOREFRONT_CSP, STOREFRONT_PATHS),
+    ...(cspOfEveryPath(vercel) === undefined ? [] : ['a CSP on /(.*) would apply to /s/ too']),
+    ...routeProblems(vercel.rewrites, STOREFRONT_REWRITES, 'rewrite'),
+    ...routeProblems(vercel.redirects, STOREFRONT_REDIRECTS, 'redirect'),
     ...headerProblems(vercel, LANDING_HEADERS),
     ...llmsTxtProblems(
       existsSync(builtLlmsTxt) ? readFileSync(builtLlmsTxt, 'utf8') : undefined,

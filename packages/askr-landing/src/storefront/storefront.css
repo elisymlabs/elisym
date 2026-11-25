@@ -1,0 +1,57 @@
+/* The storefront's few controls, on the landing theme's colors. */
+.sf-card {
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  padding: 1rem;
+}
+
+.sf-btn {
+  border: 1px solid var(--line-2);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+  padding: 0.375rem 0.75rem;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.sf-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sf-btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.sf-input {
+  border: 1px solid var(--line-2);
+  border-radius: 0.5rem;
+  background: var(--bg);
+  color: var(--text);
+  padding: 0.375rem 0.625rem;
+  font-size: 0.875rem;
+}
+
+.sf-chip {
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  padding: 0.125rem 0.625rem;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+.sf-chip[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+@media print {
+  askr-chat {
+    display: none;
+  }
+}

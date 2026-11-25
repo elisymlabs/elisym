@@ -90,7 +90,7 @@ describe('the legal pages are served', () => {
       readdirSync(PACKAGE)
         .filter((file) => file.endsWith('.html'))
         .sort(),
-    ).toEqual(['index.html', 'privacy.html', 'terms-of-service.html']);
+    ).toEqual(['index.html', 'privacy.html', 'storefront.html', 'terms-of-service.html']);
     for (const { file } of LEGAL_PAGES) {
       const html = readFileSync(join(PACKAGE, `${file}.html`), 'utf8');
       expect(html).toContain(`<script type="module" src="/src/${file}.tsx"></script>`);

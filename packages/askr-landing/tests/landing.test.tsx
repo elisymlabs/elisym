@@ -73,6 +73,9 @@ describe('the links', () => {
     expect(redirects).toEqual([
       { source: '/contact', destination: CONTACT_URL, permanent: false },
       { source: '/terms', destination: '/terms-of-service', permanent: false },
+      // The storefront shell is reached only through /s/ (2.1, N8).
+      { source: '/storefront', destination: '/', permanent: false },
+      { source: '/storefront.html', destination: '/', permanent: false },
     ]);
   });
 

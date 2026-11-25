@@ -86,5 +86,6 @@ export {
   parseStoreKey,
 } from './ui/element';
 export { fieldText, renderFields } from './ui/fields-view';
+export { STRINGS, applyLanguage, resolveLanguage } from './ui/strings';
 export { parseBlocks, parseInline, renderText } from './ui/render-text';
 export { formatAmount, formatPrice } from './ui/price';
