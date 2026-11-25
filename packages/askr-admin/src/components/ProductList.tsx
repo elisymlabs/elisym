@@ -17,6 +17,8 @@ interface Props {
   editLocked?: boolean;
   /** No actions at all (the store cannot publish yet). */
   readOnly?: boolean;
+  /** The quick availability switch (8); absent: none. */
+  onAvailability?: (d: string, visibility: Visibility) => void;
 }
 
 const BADGES: Readonly<Record<Visibility, string>> = {
@@ -35,6 +37,7 @@ export function ProductList({
   locked = false,
   editLocked = false,
   readOnly = false,
+  onAvailability,
 }: Props) {
   if (items.length === 0) {
     return (
@@ -88,6 +91,7 @@ export function ProductList({
                       editLocked={editLocked}
                       onEdit={onEdit}
                       onRemove={onRemove}
+                      {...(onAvailability === undefined ? {} : { onAvailability })}
                     />
                   )}
                 </td>

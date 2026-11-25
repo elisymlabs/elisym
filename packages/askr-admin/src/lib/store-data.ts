@@ -12,6 +12,7 @@ import {
   parseConfig,
   parsePolicy,
   readCatalogAuthority,
+  type CatalogAttr,
 } from '@elisym/askr';
 import {
   KIND_DELETION,
@@ -279,6 +280,27 @@ export async function readPolicies(
     .sort((left, right) => left.slug.localeCompare(right.slug));
 }
 
+/**
+ * The attr tags of a listing past the ones `item.attrs` shows (R2): kept verbatim on a re-send,
+ * so a strict value at tag 31 or later is never cut.
+ */
+export function attrsPastShown(item: Pick<CatalogItem, 'attrs' | 'rawAttrs'>): CatalogAttr[] {
+  const shown = new Map<string, number>();
+  for (const attr of item.attrs) {
+    const key = JSON.stringify([attr.name, attr.value]);
+    shown.set(key, (shown.get(key) ?? 0) + 1);
+  }
+  return item.rawAttrs.filter((attr) => {
+    const key = JSON.stringify([attr.name, attr.value]);
+    const left = shown.get(key) ?? 0;
+    if (left > 0) {
+      shown.set(key, left - 1);
+      return false;
+    }
+    return true;
+  });
+}
+
 /** A listing as the catalog API takes it back, so a re-sent catalog keeps it as it is. */
 export function inputOfListing(item: CatalogItem, hidden = false): CatalogItemInput {
   const input: CatalogItemInput = {
@@ -312,6 +334,11 @@ export function inputOfListing(item: CatalogItem, hidden = false): CatalogItemIn
   }
   if (item.priceFrom) {
     input.priceFrom = true;
+  }
+  const past = attrsPastShown(item);
+  if (past.length > 0) {
+    input.preservedAttrs = past;
+    input.preservedSource = item.rawAttrs;
   }
   return input;
 }

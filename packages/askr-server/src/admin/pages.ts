@@ -65,7 +65,8 @@ export function adminCsp(relayUrl: string): string {
     "default-src 'none'",
     "script-src 'self'",
     "style-src 'self'",
-    "img-src 'self' https: data:",
+    // blob: for the previews of files picked for an import (5.1).
+    "img-src 'self' https: data: blob:",
     "font-src 'self'",
     `connect-src 'self' ${new URL(relayUrl).origin}`,
     "manifest-src 'self'",

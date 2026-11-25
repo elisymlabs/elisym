@@ -3,6 +3,7 @@ import {
   CatalogItemInputSchema,
   RESERVED_ATTRS,
   VISIBILITIES,
+  type FieldDefinition,
 } from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import { useEffect, useRef, useState } from 'react';
@@ -16,9 +17,17 @@ import {
   withMissingCombinations,
 } from '../lib/variants';
 import { type AttrRow, AttrsEditor } from './AttrsEditor';
+import { ImageUpload } from './ImageUpload';
 import { Notice } from './Notice';
 import { type OptionRow, OptionsEditor } from './OptionsEditor';
 import { SelectField } from './SelectField';
+import {
+  type StrictChoice,
+  StrictFieldsEditor,
+  choiceOf,
+  strictListFields,
+  valuesOfChoice,
+} from './StrictFieldsEditor';
 import { TextAreaField } from './TextAreaField';
 import { TextField } from './TextField';
 import { VariantsTable } from './VariantsTable';
@@ -40,6 +49,10 @@ interface Props {
   failure?: { message: string; issues: readonly string[] };
   /** A plain line under the fields, such as a save taken back before it was sent. */
   note?: string;
+  /** The store's fields (4.1): strict list fields get their own controls. */
+  schemaFields?: readonly FieldDefinition[];
+  /** Upload a photo to the store's media (5.6); absent: image URLs only. */
+  uploadImage?: (bytes: Uint8Array) => Promise<string>;
 }
 
 const VISIBILITY_OPTIONS = VISIBILITIES.map((visibility) => ({
@@ -92,6 +105,8 @@ export function ProductEditor({
   status,
   failure,
   note,
+  schemaFields,
+  uploadImage,
 }: Props) {
   const filled = initial ?? draft;
   const root = useRef<HTMLDivElement>(null);
@@ -119,8 +134,24 @@ export function ProductEditor({
   const [topics, setTopics] = useState<string[]>(filled?.topics ?? []);
   const [sku, setSku] = useState(filled?.sku ?? '');
   const [visibility, setVisibility] = useState<string>(filled?.visibility ?? 'on-sale');
+  const strictFields = strictListFields(schemaFields ?? []);
+  const strictNames = new Set(strictFields.map((field) => field.name));
   const [attrs, setAttrs] = useState<AttrRow[]>(
-    (filled?.attrs ?? []).map((attr) => ({ name: attr.name, value: attr.value })),
+    (filled?.attrs ?? [])
+      .filter((attr) => !strictNames.has(attr.name))
+      .map((attr) => ({ name: attr.name, value: attr.value })),
+  );
+  const [strictChoices, setStrictChoices] = useState<Record<string, StrictChoice>>(() =>
+    Object.fromEntries(
+      strictFields.map((field) => [
+        field.name,
+        choiceOf(
+          [...(filled?.attrs ?? []), ...(filled?.preservedAttrs ?? [])]
+            .filter((attr) => attr.name === field.name)
+            .map((attr) => attr.value),
+        ),
+      ]),
+    ),
   );
   const [optionRows, setOptionRows] = useState<OptionRow[]>(optionRowsOf(filled));
   const [rowsMade, setRowsMade] = useState(filled?.options?.length ?? 0);
@@ -298,6 +329,16 @@ export function ProductEditor({
       setErrors(problems);
       return;
     }
+    const editedAttrs = [
+      ...attrs
+        .map((attr) => ({ name: attr.name.trim(), value: attr.value.trim() }))
+        .filter((attr) => attr.name !== '' || attr.value !== ''),
+      ...strictFields.flatMap((field) =>
+        valuesOfChoice(
+          strictChoices[field.name] ?? { values: [], none: false, complete: false },
+        ).map((value) => ({ name: field.name, value })),
+      ),
+    ];
     const candidate: Record<string, unknown> = {
       ...initial,
       d: id,
@@ -315,13 +356,19 @@ export function ProductEditor({
         .map((image) => image.trim())
         .filter((image) => image !== ''),
       topics,
-      attrs: attrs
-        .map((attr) => ({ name: attr.name.trim(), value: attr.value.trim() }))
-        .filter((attr) => attr.name !== '' || attr.value !== ''),
+      attrs: editedAttrs,
+      ...(schemaFields === undefined || schemaFields.length === 0
+        ? {}
+        : { fieldNames: schemaFields.map((field) => field.name) }),
       options: typed,
       variants,
       visibility,
     };
+    // Attrs past what the editor shows stay as they were, unless the merchant set that name here (R2).
+    const editedNames = new Set([...editedAttrs.map((attr) => attr.name), ...strictNames]);
+    const preserved = (initial?.preservedAttrs ?? []).filter((attr) => !editedNames.has(attr.name));
+    candidate.preservedAttrs = preserved.length > 0 ? preserved : undefined;
+    candidate.preservedSource = preserved.length > 0 ? initial?.preservedSource : undefined;
     // A connector's "from" price stood for variants it could not list; edited variants say it themselves.
     if (JSON.stringify(variants) !== JSON.stringify(initial?.variants ?? [])) {
       candidate.priceFrom = undefined;
@@ -450,6 +497,14 @@ export function ProductEditor({
           value={images}
           onChange={setImages}
         />
+        {uploadImage === undefined ? null : (
+          <ImageUpload
+            upload={uploadImage}
+            onUploaded={(url) =>
+              setImages((current) => (current.trim() === '' ? url : `${current.trim()}\n${url}`))
+            }
+          />
+        )}
         <div className="grid gap-12 sm:grid-cols-2">
           <TextField
             id="product-topics"
@@ -471,6 +526,13 @@ export function ProductEditor({
             onChange={setSku}
           />
         </div>
+        <StrictFieldsEditor
+          fields={strictFields}
+          choices={strictChoices}
+          onChange={(name, choice) =>
+            setStrictChoices((current) => ({ ...current, [name]: choice }))
+          }
+        />
         <AttrsEditor rows={attrs} onChange={setAttrs} />
         <OptionsEditor rows={optionRows} onChange={changeOptions} onValuesDone={valuesDone} />
         {optionRows.length === 0 && variants.length === 0 ? null : (

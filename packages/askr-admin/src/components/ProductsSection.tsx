@@ -1,4 +1,4 @@
-import type { CatalogItemInput, StoreConfig } from '@elisym/askr';
+import type { CatalogItemInput, FieldDefinition, StoreConfig, Visibility } from '@elisym/askr';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { DEFAULT_CURRENCY } from '../constants';
 import { ApiError } from '../lib/api';
@@ -432,6 +432,36 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     await queued.done;
   };
 
+  /** The store's fields, for the editor's strict controls (4.3); unread: plain attributes only. */
+  const [schemaFields, setSchemaFields] = useState<FieldDefinition[]>();
+  const storefrontApi = deps.storefront;
+  useEffect(() => {
+    if (storefrontApi === undefined || !active) {
+      return;
+    }
+    let live = true;
+    storefrontApi.schema().then(
+      (read) => {
+        if (live) {
+          setSchemaFields(read.schema.fields);
+        }
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [storefrontApi, active]);
+
+  /** The quick availability switch (8): the product as it is, with only its visibility changed. */
+  const setAvailability = (d: string, visibility: Visibility) => {
+    const item = products?.find((candidate) => candidate.d === d);
+    if (item === undefined) {
+      return;
+    }
+    enqueue({ kind: 'save', item: { ...item, visibility }, isNew: false });
+  };
+
   const remove = (d: string) => {
     const item = products?.find((candidate) => candidate.d === d);
     enqueue({ kind: 'remove', ids: [d], label: item?.title ?? d });
@@ -765,6 +795,13 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
           takenIds={takenIds}
           onSave={save}
           onCancel={cancelEditor}
+          {...(schemaFields === undefined ? {} : { schemaFields })}
+          {...(storefrontApi === undefined
+            ? {}
+            : {
+                uploadImage: async (bytes: Uint8Array) =>
+                  (await storefrontApi.uploadMedia(bytes)).entry.url,
+              })}
           {...(editorStatus === undefined ? {} : { status: editorStatus })}
           {...(editorFailure === undefined ? {} : { failure: editorFailure })}
           {...(editing.notSent === true && editorStatus === undefined
@@ -806,6 +843,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
               items={products}
               onEdit={editProduct}
               onRemove={remove}
+              {...(config?.source.kind === 'admin' ? { onAvailability: setAvailability } : {})}
               rows={rows}
               lockedIds={lockedIds}
               locked={locked}
