@@ -21,9 +21,9 @@ export interface TranslationResult {
   texts: Map<string, string>;
   /**
    * ids whose answer lost, repeated, edited or invented a number placeholder or changed a digit
-   * outside them (or whose source holds a placeholder bracket or is too number-heavy to send):
-   * they stay in the source language, and the caller records that so the
-   * string is not paid for again (7).
+   * outside them (or whose source is never sent: it holds a placeholder bracket, is too
+   * number-heavy, or masks to numbers glued across an invisible character): they stay in the
+   * source language, and the caller records that so the string is not paid for again (7).
    */
   keptSource: Set<string>;
   cost: Decimal;
@@ -84,15 +84,27 @@ const BRACKET_RE = /[\u27e6\u27e7]/u;
 const DIGITS_RE = /\p{Nd}+/gu;
 /**
  * A digit or a placeholder glued to a placeholder (F1): put back, the numbers would merge into
- * another one ("RM12⟦1:90⟧" is "RM1290", "⟦1:5⟧⟦2:0⟧" is "50"). Masking never produces it: a
- * number token starts only where no digit stands before it and runs to its last digit.
+ * another one ("RM12⟦1:90⟧" is "RM1290", "⟦1:5⟧⟦2:0⟧" is "50"). Masking alone never produces it:
+ * a number token starts only where no digit stands before it and runs to its last digit. Only
+ * across an invisible character can it ("Art. 12\u200b34" masks to "⟦1:12⟧\u200b⟦2:34⟧"), and
+ * such a source is never sent: its faithful answer would be refused (round 13 F1).
  */
 const GLUED_RE = /\p{Nd}\u27e6|\u27e7\p{Nd}|\u27e7\u27e6/u;
 /**
- * Invisible format characters (a zero-width space, a soft hyphen, a direction mark): removed
- * before the glue test, so "⟦1:5⟧\u200b⟦2:0⟧", shown as "50", is glued too (I1).
+ * Invisible characters: format characters (a zero-width space, a soft hyphen, a direction mark)
+ * and the other default-ignorable ones (the combining grapheme joiner, variation selectors, the
+ * Hangul filler). Removed before the glue test, so "⟦1:5⟧\u200b⟦2:0⟧" and "⟦1:5⟧\u034f⟦2:0⟧",
+ * shown as "50", are glued too (I1, round 13 F2).
  */
-const FORMAT_RE = /\p{Cf}/gu;
+const INVISIBLE_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/**
+ * Whether a masked text glues a digit or a placeholder to a placeholder, invisible characters
+ * between them or not.
+ */
+function glued(text: string): boolean {
+  return GLUED_RE.test(text.replace(INVISIBLE_RE, ''));
+}
 
 /** A translation call cut at its answer's token cap: the batch may be asked again in halves (F2). */
 export class TranslationCutError extends LlmError {
@@ -139,10 +151,12 @@ export function tooNumberHeavy(text: string): boolean {
 
 /**
  * Whether a source is never sent to the model (F3): it holds a placeholder bracket itself (its
- * numbers could not be told apart) or is too number-heavy. It keeps its source text, at no cost.
+ * numbers could not be told apart), is too number-heavy, or masks to numbers glued across an
+ * invisible character ("Size 38\u00ad40": its faithful answer would be refused, round 13 F1).
+ * It keeps its source text, at no cost.
  */
 export function neverSent(text: string): boolean {
-  return BRACKET_RE.test(text) || tooNumberHeavy(text);
+  return BRACKET_RE.test(text) || tooNumberHeavy(text) || glued(maskNumbers(text).text);
 }
 
 /** The digit runs outside placeholders, sorted: the ones the model was asked to keep as text. */
@@ -155,8 +169,8 @@ function looseDigits(text: string): string[] {
  * the source's placeholders exactly once (in any order: "Bake ⟦1:20⟧ min at ⟦2:180⟧ °C" may say
  * ⟦2:180⟧ first) with its id and token unchanged, holds another bracket, or changes, drops or
  * adds a digit outside the placeholders ("Ø30cm" stays "Ø30cm", no "2 servings" is invented),
- * or glues a digit or another placeholder to a placeholder, invisible format characters between
- * them or not (F1, I1).
+ * or glues a digit or another placeholder to a placeholder, invisible characters between them or
+ * not (F1, I1).
  */
 export function unmaskNumbers(translated: string, source: MaskedText): string | undefined {
   const seen = new Set<number>();
@@ -183,7 +197,7 @@ export function unmaskNumbers(translated: string, source: MaskedText): string | 
     !valid ||
     seen.size !== source.numbers.length ||
     BRACKET_RE.test(restored) ||
-    GLUED_RE.test(translated.replace(FORMAT_RE, ''))
+    glued(translated)
   ) {
     return undefined;
   }
@@ -212,8 +226,8 @@ function answerJson(text: string): unknown {
  * one. Answers for ids not asked for and implausibly long ones are dropped (asked again next
  * run); ones that lose, repeat, edit or invent a placeholder (another string's included) or
  * change a digit outside them are listed in `keptSource`, as is a source holding a placeholder
- * bracket itself (never sent: its numbers could not be told apart) or too number-heavy to send
- * (F3). With nothing left to send, no call is made. An answer cut at its token cap throws a
+ * bracket itself (never sent: its numbers could not be told apart), too number-heavy to send
+ * (F3), or masking to numbers glued across an invisible character (round 13 F1). With nothing left to send, no call is made. An answer cut at its token cap throws a
  * TranslationCutError, other unusable answers an LlmError, both carrying the call's cost.
  */
 export async function translateStrings(input: {

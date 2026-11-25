@@ -3,6 +3,7 @@ import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
 import {
   TranslationCutError,
   maskNumbers,
+  neverSent,
   tooNumberHeavy,
   translateStrings,
   unmaskNumbers,
@@ -609,5 +610,66 @@ describe('translateStrings, round 11', () => {
     const declined = await run('refusal');
     expect(declined).toBeInstanceOf(LlmError);
     expect(declined).not.toBeInstanceOf(TranslationCutError);
+  });
+});
+
+describe('translateStrings, round 13', () => {
+  it('never sends a source whose numbers mask glued across an invisible character (F1)', async () => {
+    const sources = [
+      { id: 'art', text: 'Art. 12\u200b34' },
+      { id: 'size', text: 'Size 38\u00ad40' },
+      { id: 'code', text: 'B12\u200b5kg' },
+      { id: 'rlm', text: '\u200f5\u200f10' },
+      { id: 'cgj', text: 'Box 5\u034f0' },
+    ];
+    expect(maskNumbers('Art. 12\u200b34').text).toBe('Art. ⟦1:12⟧\u200b⟦2:34⟧');
+    for (const source of sources) {
+      expect(neverSent(source.text), source.id).toBe(true);
+      // Its faithful answer, its own masked text, would be refused after a paid call.
+      expect(
+        unmaskNumbers(maskNumbers(source.text).text, maskNumbers(source.text)),
+      ).toBeUndefined();
+    }
+    const provider = stub('unused');
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources,
+      from: 'en',
+      to: 'de',
+    });
+    expect(provider.requests).toHaveLength(0);
+    expect([...result.keptSource]).toEqual(['art', 'size', 'code', 'rlm', 'cgj']);
+    expect(result.texts.size).toBe(0);
+    expect(result.cost.toString()).toBe('0');
+    // Invisible characters away from a glue still go.
+    expect(neverSent('5 g,\u200b 0 sugar')).toBe(false);
+    expect(neverSent('B12 \u200b5kg')).toBe(false);
+  });
+
+  it('refuses a glue hidden behind any default-ignorable character (F2)', () => {
+    const cases: [string, string, boolean][] = [
+      // The combining grapheme joiner (Mn).
+      ['5 g, 0 sugar', '⟦1:5⟧\u034f⟦2:0⟧ g', false],
+      // Variation selectors (Mn).
+      ['5 g, 0 sugar', '⟦1:5⟧\ufe0f⟦2:0⟧ g', false],
+      ['5 g', '⟦1:5⟧\u{e0100}0 g', false],
+      // The Hangul filler (Lo).
+      ['5 g, 0 sugar', '⟦1:5⟧\u3164⟦2:0⟧ g', false],
+      ['RM12.90', 'RM12\u3164⟦1:90⟧', false],
+      ['5 g, 0 sugar', '⟦1:5⟧ g,\u034f ⟦2:0⟧ Zucker', true],
+    ];
+    for (const [source, translated, kept] of cases) {
+      expect(unmaskNumbers(translated, maskNumbers(source)) !== undefined, translated).toBe(kept);
+    }
+    // The same set keeps such a source from being sent.
+    for (const text of ['5\ufe0f0', '5\u31640', 'B12\u{e0100}5']) {
+      expect(neverSent(text), text).toBe(true);
+    }
+  });
+
+  it('keeps the invisible characters of an answer it restores (F6)', () => {
+    const source = maskNumbers('5 g, 0 sugar');
+    expect(unmaskNumbers('⟦1:5⟧ g,\u200b ⟦2:0⟧ Zucker', source)).toBe('5 g,\u200b 0 Zucker');
   });
 });

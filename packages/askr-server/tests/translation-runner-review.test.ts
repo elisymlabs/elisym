@@ -8,10 +8,14 @@ import {
   type TurnRequest,
   type TurnResponse,
 } from '@elisym/askr-agent';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { JobBudget } from '../src/state/job-budget';
 import { TranslationDirectory } from '../src/state/translations';
-import { type TranslationRunnerDeps, TranslationRunner } from '../src/translations/runner';
+import {
+  type TranslationRunnerDeps,
+  TranslationRunner,
+  nextBatch,
+} from '../src/translations/runner';
 import {
   DESCRIPTION_TRANSLATED_CHARS,
   catalogStrings,
@@ -710,5 +714,111 @@ describe('the admin sees which machine row is a kept source text (7, round 4)', 
     expect(
       (await data.translations.listing(data.owner, 'de')).find((entry) => entry.hash === hash),
     ).toEqual({ hash, machine: '5 oz Tee' });
+  });
+});
+
+describe('never-sent strings in a batch (round 13)', () => {
+  it('a cut batch halves only its sendable strings: no prompt is asked twice (F3)', async () => {
+    const heavy = Array.from({ length: 2_048 }, () => '3').join(' ');
+    const data = await setup([
+      itemFor('a', 'Alpha', ''),
+      itemFor('b', 'Beta', ''),
+      itemFor('c', 'Gamma', ''),
+      itemFor('d', 'Box \u27e67\u27e7', heavy),
+      itemFor('e', 'Art. 12\u200b34', 'Size 38\u00ad40'),
+    ]);
+    const provider = translator((asked) =>
+      Object.keys(asked).length > 2 ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    // Halves of the seven strings would ask [Alpha, Beta, Gamma] again.
+    expect(provider.asked).toEqual([['Alpha', 'Beta', 'Gamma'], ['Alpha', 'Beta'], ['Gamma']]);
+    const prompts = provider.asked.map((batch) => batch.join('\n'));
+    expect(new Set(prompts).size).toBe(prompts.length);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(7);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0033');
+    expect((await data.job())?.status).toBe('done');
+    expect(Number((await data.job())?.cost)).toBe(0.0033);
+  });
+
+  it('a batch of only never-sent strings is recorded with no reservation, and the run goes on (F4)', async () => {
+    const heavy = Array.from({ length: 2_048 }, () => '4').join(' ');
+    const sources = ['Box \u27e67\u27e7', heavy, 'Art. 12\u200b34', 'Size 38\u00ad40'];
+    const data = await setup([
+      itemFor('a', 'Box \u27e67\u27e7', heavy),
+      itemFor('b', 'Art. 12\u200b34', 'Size 38\u00ad40'),
+    ]);
+    // A reservation would find no room and stop the run.
+    const reserve = vi.spyOn(data.jobs, 'reserve').mockResolvedValue(false);
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    expect(await data.runner(provider).tick()).toBe(true);
+    expect(provider.asked).toEqual([]);
+    expect(reserve).not.toHaveBeenCalled();
+    const listing = await data.translations.listing(data.owner, 'de');
+    expect(listing).toHaveLength(4);
+    expect(listing.every((entry) => entry.keptSource === true)).toBe(true);
+    expect(
+      await data.translations.lookup(
+        data.owner,
+        'de',
+        sources.map((text) => contentHash(text)),
+      ),
+    ).toEqual(new Map(sources.map((text) => [contentHash(text), text])));
+    expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: '0', reserved: '0' });
+    expect((await data.job())?.status).toBe('done');
+    expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
+  });
+
+  it('a full batch of number-heavy strings does not stop the run: the next string is translated in the same tick (F5)', async () => {
+    const heavy = (index: number) => `${'1 '.repeat(20)}${index}`;
+    const items = Array.from({ length: 41 }, (_unused, index) =>
+      itemFor(`h${index}`, heavy(index), ''),
+    );
+    const data = await setup([...items, itemFor('s', 'Soup', '')]);
+    const reserve = vi.spyOn(data.jobs, 'reserve');
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(nextBatch(items.map((item) => [contentHash(item.title), item.title]))).toHaveLength(40);
+    expect(provider.asked).toEqual([['Soup']]);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [
+        contentHash('Soup'),
+        contentHash(heavy(0)),
+        contentHash(heavy(40)),
+      ]),
+    ).toEqual(
+      new Map([
+        [contentHash('Soup'), 'DE Soup'],
+        [contentHash(heavy(0)), heavy(0)],
+        [contentHash(heavy(40)), heavy(40)],
+      ]),
+    );
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(42);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('nextBatch counts a string holding a bracket or a hidden glue as nothing (F6)', () => {
+    const long = `Soup ${'x'.repeat(11_795)}`;
+    const bracket = `Box \u27e6 ${'y'.repeat(12_000)}`;
+    const glue = `Art. 12\u200b34 ${'z'.repeat(12_000)}`;
+    const missing = [
+      ['short', 'Tea'],
+      ['bracket', bracket],
+      ['glue', glue],
+      ['long', long],
+      ['after', 'Cake'],
+    ] as const;
+    // 73 + 0 + 0 + 11 870 is under 12 000; "Cake" (74 more) is not.
+    expect(nextBatch(missing).map((source) => source.id)).toEqual([
+      'short',
+      'bracket',
+      'glue',
+      'long',
+    ]);
   });
 });

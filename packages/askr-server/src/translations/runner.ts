@@ -210,11 +210,13 @@ export class TranslationRunner {
   /**
    * One call for a batch, each call reserved and charged. An answer cut at its token cap (F2) is
    * asked again in halves within the run; a single string still cut keeps its source text, so it
-   * is not asked (and paid for) again. A string never sent (number-heavy, or holding a placeholder
-   * bracket) keeps its source text up front, so a half never repeats a prompt already cut and paid
-   * for (round 12 F1); with nothing left to send, no call is made. `stopped`: the cap, the budget or the lease ended the run
-   * before every string was asked; what came back so far is still returned, with the error of a
-   * half that failed after others answered.
+   * is not asked (and paid for) again. A string never sent (number-heavy, holding a placeholder
+   * bracket, or masking to numbers glued across an invisible character) keeps its source text up
+   * front, so a half never repeats a prompt already cut and paid for (round 12 F1); with nothing
+   * left to send, no call is made and nothing is reserved. Never-sent strings are recorded (at no
+   * cost) even when the batch then stops at its reservation. `stopped`: the cap, the budget or the
+   * lease ended the run before every string was asked; what came back so far is still returned,
+   * with the error of a half that failed after others answered.
    */
   private async translateBatch(input: {
     job: ClaimedTranslation;
@@ -341,7 +343,8 @@ function keepSource(
 /**
  * The next call's strings: at most STRINGS_PER_CALL and CHARS_PER_CALL as sent (the first one
  * always), placeholders numbered across the batch as translateStrings numbers them. A string
- * never sent (number-heavy, or holding a placeholder bracket) counts nothing.
+ * never sent (number-heavy, holding a placeholder bracket, or masking to numbers glued across an
+ * invisible character) counts nothing.
  */
 export function nextBatch(missing: readonly (readonly [string, string])[]): TranslationSource[] {
   const batch: TranslationSource[] = [];
