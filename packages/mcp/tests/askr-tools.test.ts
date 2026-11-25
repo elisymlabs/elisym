@@ -489,4 +489,112 @@ describe('Askr catalog tools', () => {
     expect(good.isError).toBeUndefined();
     expect(JSON.parse(text(good))).toMatchObject({ created: ['socks'] });
   });
+
+  describe('the store schema from the Askr server (4.2, N11)', () => {
+    const MILK_ONLY = {
+      name: 'allergens',
+      label: 'Allergens',
+      type: 'multi-enum',
+      values: [{ id: 'milk', label: 'Milk', aliases: [] }],
+      retired: [],
+      facet: false,
+      onCard: false,
+      strict: true,
+    };
+
+    function server(run: World, answer: () => Response) {
+      const asked: { url: URL; authorKind: number; signer: string }[] = [];
+      const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const header = new Headers(init?.headers).get('authorization') ?? '';
+        const event = JSON.parse(atob(header.replace('Nostr ', '')));
+        asked.push({ url: new URL(String(input)), authorKind: event.kind, signer: event.pubkey });
+        return answer();
+      }) as typeof fetch;
+      return { fetcher, asked, owner: getPublicKey(run.owner) };
+    }
+
+    it('reads it as K naming the store, and refuses a value for a strict name with no definition', async () => {
+      const run = world();
+      const { fetcher, asked, owner } = server(run, () =>
+        Response.json({
+          schema: { fields: [MILK_ONLY] },
+          hash: 'h',
+          stickyStrictNames: ['allergens', 'halal'],
+          undefinedStrict: ['halal'],
+        }),
+      );
+      const tool = tools(run.relay, fetcher);
+      const refused = await tool('askr_upsert_products').handler(run.ctx, {
+        products: [{ ...SOCKS, attrs: [{ name: 'halal', value: 'yes' }] }],
+        dry_run: false,
+      });
+      expect(refused.isError).toBe(true);
+      expect(text(refused)).toContain(
+        'socks: halal (halal) is strict but has no definition: define it in the field schema or unstrict it',
+      );
+      expect(text(refused)).toContain(
+        "Use the value ids of the store's field schema, or change the schema with askr_set_fields.",
+      );
+      expect(run.relay.published).toHaveLength(0);
+      const [read] = asked;
+      expect(read?.url.origin).toBe('https://api.test');
+      expect(read?.url.pathname).toBe('/v1/admin/schema');
+      expect(read?.url.searchParams.get('store')).toBe(owner);
+      expect(read?.authorKind).toBe(27235);
+      expect(read?.signer).toBe(getPublicKey(run.catalog));
+
+      const preview = await tool('askr_preview_diff').handler(run.ctx, {
+        products: [{ ...SOCKS, attrs: [{ name: 'allergens', value: 'nuts' }] }],
+        replace: false,
+      });
+      expect(preview.isError).toBe(true);
+      expect(text(preview)).toContain('"nuts" is not one of milk');
+    });
+
+    it('falls back to the relay copy when the server answers 404', async () => {
+      const run = world();
+      const tool = tools(run.relay);
+      await tool('askr_set_fields').handler(run.ctx, { fields: [MILK_ONLY], unstrict: [] });
+      const preview = await tool('askr_preview_diff').handler(run.ctx, {
+        products: [{ ...SOCKS, attrs: [{ name: 'allergens', value: 'nuts' }] }],
+        replace: false,
+      });
+      expect(preview.isError).toBe(true);
+    });
+
+    it('askr_set_fields reports its event, a server it could not ask, and the config warning', async () => {
+      const run = world({ config: 'other-key' });
+      const down = (async () => new Response('', { status: 503 })) as typeof fetch;
+      const result = await tools(
+        run.relay,
+        down,
+      )('askr_set_fields').handler(run.ctx, {
+        fields: [MILK_ONLY],
+        unstrict: ['kosher'],
+      });
+      expect(result.isError).toBeUndefined();
+      const body = JSON.parse(text(result));
+      expect(body.event_id).toBe(run.relay.published[0]?.id);
+      expect(body.server_warning).toContain('503');
+      expect(body.warning).toContain('reads its products from another key');
+      expect(body).not.toHaveProperty('strict_without_definition');
+    });
+
+    it('askr_set_fields: no config warning when only the policy key differs; rate limited', async () => {
+      const run = world({ otherPolicyKey: true });
+      const tool = tools(run.relay)('askr_set_fields');
+      const result = await tool.handler(run.ctx, { fields: [MILK_ONLY], unstrict: [] });
+      expect(JSON.parse(text(result))).not.toHaveProperty('warning');
+      for (let index = 0; index < 20; index += 1) {
+        try {
+          run.ctx.toolRateLimiter.check();
+        } catch {
+          break;
+        }
+      }
+      await expect(tool.handler(run.ctx, { fields: [MILK_ONLY], unstrict: [] })).rejects.toThrow(
+        'Rate limit exceeded',
+      );
+    });
+  });
 });

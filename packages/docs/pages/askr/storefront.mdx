@@ -5,19 +5,19 @@ A storefront is a page of your products with the assistant built in, at `https:/
 ## Turn it on
 
 1. In **Settings**, **Storefront**, turn the storefront on and choose the **Product button**:
-   - **Open the product page**: each product links to its page on your site.
-   - **Add to cart (opens the page on the storefront)**: as above; the storefront has no cart of its own.
+   - **Open the product page**: a product on the storefront opens its own page there, which links to the product's page on your site.
+   - **Add to cart (opens the page on the storefront)**: the same on the storefront, which has no cart of its own; in the widget on your site, the add-to-cart button works as usual.
    - **Add to a list the visitor shows to staff**: the visitor builds a list with quantities and a total, then taps **Show to staff** to show it in large type. The list stays in the visitor's browser and is never sent anywhere. Good for a restaurant table.
 2. Sign and save the settings.
-3. In the **Storefront** tab, pick the **Page address**: 3 to 40 lowercase letters, digits and hyphens.
+3. Once the store is active, pick the **Page address** in the **Storefront** tab: 3 to 40 lowercase letters, digits and hyphens, not starting or ending with a hyphen. **Let it go** frees it.
 
-Optional settings in the same group: **Translated languages** (see [Translations](#translations)), **Note under safety fields** (shown under strict fields, such as "Ask staff about allergies"), and whether the list shows its total.
+Optional settings in the same group: **Translated languages** (see [Translations](#translations)), **Note under safety fields** (up to 200 characters, shown under strict fields; without it the page says "Please confirm with staff"), and **Show the total of a visitor list** (shown when every line is in one currency; subscriptions are left out).
 
 A store with no site of its own cannot get its owner key back if it is lost: the recovery proves a site. The admin asks you to keep a copy of your secret key before saving such a store.
 
 ## What the page shows
 
-- Your store name, logo and a language switch.
+- Your store name, logo and, with two or more languages, a language switch.
 - Your products grouped by their first topic, with text search and filters for the [fields](/askr/fields) you marked as filters.
 - Each product's price, photos, description and fields. A strict field the product does not state reads "not specified", never a guess.
 - **Ask the assistant**: the same assistant as the widget, in a panel over the page.
@@ -28,14 +28,14 @@ Merchant text is shown as text: no HTML from a product ever runs on the page.
 
 ## The address
 
-- You can change the address 3 times a day and 3 times a month.
-- An old address that was in use for at least 30 days keeps forwarding to the new one for a year, and nobody else can take it meanwhile. One used for less is freed at once.
-- A store that goes 90 days without a QR code open, a chat answer or an owner action in the admin loses its address (page views alone do not count); it stays held for you, and you can pick it again.
+- You can set or change the address 3 times a day (a first pick counts), and rename or let it go 3 times a month.
+- An old address that was in use for at least 30 days keeps forwarding to the new one for a year, and nobody else can take it meanwhile. One used for less is freed at once. A store keeps at most 3 old addresses: a fourth sends the oldest into quarantine, where it stops forwarding.
+- A store that goes 90 days without a QR code open, an answer in a storefront chat or any action in the admin loses its address (page views alone do not count). If it was in use for at least 30 days, it stays held for you and you can pick it again; otherwise anyone can take it. Printed QR codes then open your proven site, or a "not active" page.
 - Addresses that look like another store's, and reserved or blocked names, are refused.
 
 ## Translations
 
-Pick up to your plan's number of **Translated languages**. Product titles, summaries, descriptions, topics and field labels are machine translated after you publish them, and the visitor picks a language at the top of the page. In the admin's **Storefront** tab, **Translations** lists every text: a machine translation is marked as such, and your own text always wins and is never replaced. Check safety labels, such as allergens, first.
+Pick up to your plan's number of **Translated languages**; languages beyond it are not translated. Product titles, summaries, descriptions, topics and field labels are machine translated after you publish them, and the visitor picks a language at the top of the page. In the admin's **Storefront** tab, **Translations** lists every text: a machine translation is marked as such, and your own text always wins and is never replaced. Check safety labels, such as allergens, first.
 
 ## Limits by plan
 
@@ -46,6 +46,6 @@ Pick up to your plan's number of **Translated languages**. Product titles, summa
 | Growth | 50 | 5 | $10 | 1 GB |
 | Pro | 200 | 8 | $25 | 5 GB |
 | Scale | 1000 | 8 | $75 | 20 GB |
-| Enterprise | set with you | 8 | set with you | set with you |
+| Enterprise | set with you | set with you, up to 8 | set with you | set with you |
 
 See also: [QR codes](/askr/qr-codes), [Fields](/askr/fields), [Import a menu or price list](/askr/import).

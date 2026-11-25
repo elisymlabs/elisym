@@ -16,7 +16,9 @@ In the admin's **Fields** tab, add a field with:
 | On card | Product cards show it. |
 | Strict | Safety data: see below. |
 
-**Publish fields** signs and publishes them. A removed list value is retired: its id is never valid again, so an old product cannot silently change meaning.
+**Publish fields** signs and publishes them. A list value you remove in the admin is retired: its id is never valid again, so an old product cannot silently change meaning. When you publish fields another way (the CLI, `askr_set_fields`, the SDK), list removed ids under the field's `retired` yourself.
+
+Limits: 30 fields, 40 values a field, 5 other words a value, labels up to 64 characters. `none` and `all-listed` are reserved value ids. A field's name cannot change once published: add a new field instead.
 
 ## Strict fields
 
@@ -25,16 +27,21 @@ Mark a field strict when a wrong answer is costly, such as allergens or a buildi
 - A product that does not state a strict field reads **not specified**: on cards, on the storefront and in the assistant's answers. The assistant never reads "not listed" as "no".
 - For a list of several values, the product lists what it contains. Tick **This list is complete** (stored as `all-listed`) when nothing else applies; only then does the assistant say "no" to a value that is not listed. `none` means the product has none of them.
 - A value outside the field's list, two values for a one-value field, or `none` beside values makes the field read as unknown. Writers refuse such values: the admin, the import, the [MCP tools and the SDK](/askr/catalog-from-an-agent#fields) and `elisym askr products` all reject them with the problem named.
-- A field once strict stays strict, even if a later schema drops it or marks it plain, until you remove it on purpose: in the admin by deleting it, or with `unstrict` from an agent or the CLI. Until then a strict name with no definition reads "not specified" everywhere, and the admin lists it.
+- A field once strict stays strict, even if a later schema drops it or marks it plain, until you remove it on purpose: in the admin by deleting the field or clearing its Strict box, or with **Stop treating &lt;name&gt; as strict** on the notice the admin shows for a strict name with no definition; with `unstrict` from an agent or the CLI. Until then a strict name with no definition reads "not specified" everywhere.
 
 You are responsible for what your fields say: see the [terms](https://askr.elisym.network/terms-of-service).
+
+## On the storefront and in a CSV
+
+- Filters appear for list and yes/no fields marked as filters; a product that does not state a field never matches a filter on it. Search covers titles, summaries and topics.
+- In a product CSV, a field is a column `attr:<name>`; a multi-value field takes its value ids separated by `|`, such as `gluten|milk`, plus `|all-listed` when the list is complete, or `none` alone.
 
 ## From the command line
 
 ```bash
-npx @elisym/cli askr fields                       # show the store's fields as JSON
-npx @elisym/cli askr fields --file fields.json    # publish { "fields": [...] }, replacing all
-npx @elisym/cli askr fields --file fields.json --unstrict halal
+npx -y @elisym/cli@latest askr fields
+npx -y @elisym/cli@latest askr fields --file fields.json
+npx -y @elisym/cli@latest askr fields --file fields.json --unstrict halal
 ```
 
-These work for stores whose products come from the admin or a connector. A store that publishes with its own catalog key publishes its fields with that key: see [Catalog from an agent](/askr/catalog-from-an-agent#fields).
+The first prints the store's fields as JSON, the second publishes `{ "fields": [...] }` from the file, replacing every field, and the third also stops holding `halal` strict. Showing works for every store; publishing works for stores whose products come from the admin or a connector. A store that publishes with its own catalog key publishes its fields with that key: see [Catalog from an agent](/askr/catalog-from-an-agent#fields).

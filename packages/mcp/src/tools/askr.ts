@@ -141,7 +141,11 @@ export interface AskrToolDeps {
   fetcher?: typeof fetch;
 }
 
+/** Points the tools at another Askr server (staging, self-hosted), as the CLI's `askr` does. */
+const API_OVERRIDE_ENV = 'ELISYM_ASKR_API';
+
 const DEFAULT_DEPS: AskrToolDeps = {
+  ...(process.env[API_OVERRIDE_ENV] ? { apiBase: process.env[API_OVERRIDE_ENV] } : {}),
   connect: () => {
     const [relay] = ASKR_RELAYS;
     if (relay === undefined) {

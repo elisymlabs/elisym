@@ -728,6 +728,169 @@ describe('askr fields (4.5)', () => {
   });
 });
 
+describe('askr fields: every answer (4.5)', () => {
+  const FIELD = {
+    name: 'allergens',
+    label: 'Allergens',
+    type: 'multi-enum',
+    values: [{ id: 'milk', label: 'Milk' }],
+    strict: true,
+  };
+  const SCHEMA = {
+    schema: { fields: [] },
+    hash: 'h',
+    stickyStrictNames: [],
+    undefinedStrict: [],
+  };
+
+  it('shows exactly the schema fields, and takes a bare array file', async () => {
+    const setup = await activeStore();
+    setup.fake.on('GET /v1/admin/schema', () => json({ ...SCHEMA, extra: 'not ours' }));
+    const shown = await setup.run({ command: 'fields', options: {} }, ['fields']);
+    expect(Object.keys(shown.output).sort()).toEqual(
+      ['hash', 'ok', 'schema', 'stickyStrictNames', 'storeId', 'undefinedStrict'].sort(),
+    );
+    setup.fake.on('PUT /v1/admin/schema', () => json({ id: 'e'.repeat(64) }));
+    const bare = await writeJson([FIELD]);
+    const published = await setup.run({ command: 'fields', options: { file: bare } }, ['fields']);
+    expect(published.output).toEqual({
+      ok: true,
+      storeId: shown.output.storeId,
+      id: 'e'.repeat(64),
+    });
+    expect(setup.fake.routeCalls('PUT /v1/admin/schema')[0]?.body).toEqual({
+      schema: { fields: [FIELD] },
+    });
+  });
+
+  it('a failed read back after publishing is a warning, not silence', async () => {
+    const setup = await activeStore();
+    setup.fake.on('PUT /v1/admin/schema', () => json({ id: 'e'.repeat(64) }));
+    setup.fake.on('GET /v1/admin/schema', () => json({ error: 'not_ready' }, 503));
+    const file = await writeJson({ fields: [FIELD] });
+    const published = await setup.run({ command: 'fields', options: { file } }, ['fields']);
+    expect(published.exitCode).toBe(0);
+    expect(String(published.output.warning)).toContain('could not be read back');
+  });
+
+  it('maps not_ready, bad JSON, too many issues, bad --unstrict, inactive, bad_schema and publish_refused', async () => {
+    const setup = await activeStore();
+    setup.fake.on('GET /v1/admin/schema', () => json({ error: 'not_ready' }, 503));
+    const notReady = await setup.run({ command: 'fields', options: {} }, ['fields']);
+    expect(notReady).toMatchObject({
+      exitCode: 4,
+      output: { error: { code: 'not_ready' }, resume: 'npx -y @elisym/cli@latest askr fields' },
+    });
+
+    const notJson = join(await tempDir(), 'fields.json');
+    await writeFile(notJson, '{ nope');
+    const badJson = await setup.run({ command: 'fields', options: { file: notJson } }, ['fields']);
+    expect(badJson).toMatchObject({ exitCode: 1, output: { error: { code: 'invalid_flag' } } });
+
+    const many = await writeJson({
+      fields: Array.from({ length: 25 }, (_unused, index) => ({
+        name: `f${index}`,
+        label: 'F',
+        type: 'enum',
+      })),
+    });
+    const issues = await setup.run({ command: 'fields', options: { file: many } }, ['fields']);
+    expect(issues.exitCode).toBe(1);
+    expect(issues.output.issues).toHaveLength(20);
+
+    const good = await writeJson({ fields: [FIELD] });
+    const longName = await setup.run(
+      { command: 'fields', options: { file: good, unstrict: ['x'.repeat(33)] } },
+      ['fields'],
+    );
+    expect(longName).toMatchObject({ exitCode: 1, output: { error: { code: 'invalid_flag' } } });
+
+    setup.fake.on('PUT /v1/admin/schema', () =>
+      json({ error: 'bad_schema', issues: [{ message: 'x' }] }, 400),
+    );
+    const badSchema = await setup.run({ command: 'fields', options: { file: good } }, ['fields']);
+    expect(badSchema).toMatchObject({
+      exitCode: 1,
+      output: { error: { code: 'invalid_file' }, issues: [{ message: 'x' }] },
+    });
+  });
+
+  it('publish_refused resumes with the relay message; inactive is exit 5', async () => {
+    const setup = await activeStore();
+    const good = await writeJson({ fields: [FIELD] });
+    setup.fake.on('PUT /v1/admin/schema', () =>
+      json({ error: 'publish_refused', message: 'relay down' }, 409),
+    );
+    const refused = await setup.run({ command: 'fields', options: { file: good } }, ['fields']);
+    expect(refused).toMatchObject({
+      exitCode: 4,
+      output: { error: { code: 'publish_refused', message: 'relay down' } },
+    });
+    const second = await activeStore();
+    second.fake.on('PUT /v1/admin/schema', () => json({ error: 'inactive' }, 409));
+    const inactive = await second.run({ command: 'fields', options: { file: good } }, ['fields']);
+    expect(inactive).toMatchObject({ exitCode: 5, output: { error: { code: 'inactive' } } });
+  });
+
+  it('a pending store is refused before any schema call', async () => {
+    const setup = await harness();
+    await setup.run(initInvocation(), INIT_ARGS);
+    const shown = await setup.run({ command: 'fields', options: {} }, ['fields']);
+    expect(shown).toMatchObject({ exitCode: 5, output: { error: { code: 'inactive' } } });
+    expect(setup.fake.routeCalls('GET /v1/admin/schema')).toHaveLength(0);
+  });
+});
+
+describe('askr products and the store fields (4.2)', () => {
+  const SCHEMA = {
+    schema: {
+      fields: [
+        { name: 'allergens', label: 'Allergens', type: 'multi-enum', values: [], strict: true },
+      ],
+    },
+    hash: 'h',
+    stickyStrictNames: ['allergens'],
+    undefinedStrict: [],
+  };
+
+  it('a JSON product with 30 free attrs plus field values goes to the server', async () => {
+    const setup = await activeStore();
+    const free = Array.from({ length: 30 }, (_unused, index) => ({
+      name: `f${index}`,
+      value: 'x',
+    }));
+    const file = await writeJson([
+      product('a', { attrs: [...free, { name: 'allergens', value: 'milk' }] }),
+    ]);
+    const outcome = await setup.run({ command: 'products', options: { file } }, ['products']);
+    expect(outcome.output).not.toMatchObject({ error: { code: 'invalid_file' } });
+    expect(setup.fake.routeCalls('POST /v1/admin/catalog').length).toBeGreaterThan(0);
+  });
+
+  it('a CSV splits a multi-enum cell into its values', async () => {
+    const setup = await activeStore();
+    setup.fake.on('GET /v1/admin/schema', () => json(SCHEMA));
+    const file = await writeCsv('d,title,price,attr:allergens\na,Soup,5,gluten|milk\n');
+    await setup.run({ command: 'products', options: { file } }, ['products']);
+    const [sent] = setup.fake.routeCalls('POST /v1/admin/catalog');
+    const items = (sent?.body as { items: { attrs: unknown[] }[] }).items;
+    expect(items[0]?.attrs).toEqual([
+      { name: 'allergens', value: 'gluten' },
+      { name: 'allergens', value: 'milk' },
+    ]);
+  });
+
+  it('caps the problems listed in an invalid_values refusal', async () => {
+    const setup = await activeStore();
+    const problems = Array.from({ length: 50 }, (_unused, index) => `p${index}`);
+    setup.fake.on('POST /v1/admin/catalog', () => json({ error: 'invalid_values', problems }, 400));
+    const file = await writeJson([product('a')]);
+    const refused = await setup.run({ command: 'products', options: { file } }, ['products']);
+    expect((refused.output.problems as unknown[]).length).toBeLessThan(50);
+    expect(String((refused.output.error as { hint: string }).hint)).toContain('askr fields');
+  });
+});
+
 describe('askr connector', () => {
   async function connectorStore(): Promise<Harness> {
     return activeStore({ source: 'connector', platform: 'shopify', shopUrl: ORIGIN });

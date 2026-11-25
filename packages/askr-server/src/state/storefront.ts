@@ -854,15 +854,15 @@ export class StorefrontDirectory {
     return rows;
   }
 
-  /** Drop names from the sticky strict set on the merchant's explicit request (4.5); the count removed. */
-  async unstrict(owner: string, names: readonly string[]): Promise<number> {
+  /** Drop names from the sticky strict set on the merchant's explicit request (4.5); the names removed. */
+  async unstrict(owner: string, names: readonly string[]): Promise<string[]> {
     if (names.length === 0) {
-      return 0;
+      return [];
     }
     const removed = await this.db.query<{ name: string }>(
       'delete from schema_strict_names where owner = $1 and name = any($2::text[]) returning name',
       [owner, [...names]],
     );
-    return removed.length;
+    return removed.map((row) => row.name).sort();
   }
 }

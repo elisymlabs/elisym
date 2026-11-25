@@ -134,7 +134,8 @@ export function FieldsSection({ storefront, config }: Props) {
       <Section title="Fields">
         <Notice tone="info">
           Your products are signed with your own catalog key, so your fields are too: publish them
-          with the SDK, the MCP tool askr_set_fields, or elisym askr fields.
+          with the MCP tool askr_set_fields from the agent that holds the key, or the SDK's
+          setFieldSchema.
         </Notice>
       </Section>
     );

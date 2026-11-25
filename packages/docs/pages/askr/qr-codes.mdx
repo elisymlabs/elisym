@@ -1,9 +1,10 @@
 # QR codes
 
-QR codes bring a visitor from paper to your storefront or your site, with the assistant open. Make them in the admin's **Storefront** tab, under **QR codes**.
+QR codes bring a visitor from paper to your storefront, or to your site with the chat open. Make them in the admin's **Storefront** tab, under **QR codes**.
 
-- **New code** with a **Code name**, such as "Table 4" or "Window poster". Each code is a stable link, `https://app.askr.elisym.network/q/<id>`, so a printed code keeps working when your storefront address or site changes.
-- A code opens your [storefront](/askr/storefront) when it is on; otherwise your site from **Your sites for QR codes**, with the chat open (`?askr=open`). Prove a site is yours once with the meta tag the admin shows.
-- Print them as **Table tents (A6, one per page)** or **Stickers (A4 sheet)**, with your store's name.
-- The list shows how many times each code was opened and how many chats it started, per day. An address counts once a day per code; Askr keeps only a keyed hash of it, for two days at most.
+- Type a name in **New code**, such as "Table 4" or "Window poster", and press **Add code**; **Code name** renames it later. Each code is a stable link, `https://app.askr.elisym.network/q/<id>`, so a printed code keeps working when your storefront address or site changes.
+- A code opens your [storefront](/askr/storefront) when it is on; otherwise your site from **Your sites for QR codes**, with the chat open (`?askr=open`). To prove a site is yours, add the meta tag shown there to its home page (or serve `/.well-known/askr` with your Store ID on a line of its own) and press **Check this site**. Keep it there: Askr checks it again every week, and stops sending codes to a site it cannot read three times in a row.
+- With neither a storefront nor a proven site (for example after the storefront is taken down, or its address was released), a code opens a "This code is not active" page.
+- Print them as **Table tents (A6, one per page, with your store's name)** or **Stickers (A4 sheet, the code and its name)**.
+- Each code shows how many times it was opened and how many chats it started in the last 30 days. An address counts once a day per code; Askr keeps only a keyed hash of it, for two days at most.
 - Archive a code you no longer use: it stops counting and opens a "not active" page. Your plan sets how many codes you can have (see [Storefront limits](/askr/storefront#limits-by-plan)).

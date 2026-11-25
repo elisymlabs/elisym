@@ -880,6 +880,16 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
         >
           <CsvImport
             currency={currency}
+            {...(schemaFields === undefined
+              ? {}
+              : {
+                  schema: {
+                    fieldNames: schemaFields.map((field) => field.name),
+                    multiValueFields: schemaFields
+                      .filter((field) => field.type === 'multi-enum')
+                      .map((field) => field.name),
+                  },
+                })}
             current={products}
             onImport={importFile}
             canReplace={canWrite && !queueBusy && !running && editing === undefined}

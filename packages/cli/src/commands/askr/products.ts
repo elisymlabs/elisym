@@ -3,7 +3,7 @@
  * (source `admin` only), dry run first, then the real call and its sync,
  * all within the command deadline. A re-run of the same line is idempotent.
  */
-import type { CatalogItemInput, StoreConfig, SyncDiff } from '@elisym/askr';
+import type { CatalogItemInput, CsvSchemaOptions, StoreConfig, SyncDiff } from '@elisym/askr';
 import {
   ABSENT_WARNING_BPS,
   ABSENT_WARNING_COUNT,
@@ -93,7 +93,9 @@ async function readProductsFile(session: Session, path: string): Promise<FilePro
   const items: CatalogItemInput[] = [];
   const issues: { index: number; path: string; message: string }[] = [];
   values.forEach((value, index) => {
-    const checked = askr.CatalogItemInputSchema.safeParse(value);
+    // Without the store's field names here, the 30-free-attr cap would count field values too:
+    // the server checks it, and every value, against the store's fields.
+    const checked = askr.CatalogItemFieldsSchema.safeParse(value);
     if (checked.success) {
       items.push(checked.data);
       return;
@@ -127,8 +129,34 @@ function repeatedIds(items: readonly CatalogItemInput[]): string[] {
   return [...repeated];
 }
 
-function itemsOfCsv(session: Session, text: string, currency: string): CatalogItemInput[] {
-  const imported = session.askr.productsFromCsv(text, currency);
+/**
+ * The store's field names, and which of them hold several values (a CSV cell `a|b`), so a CSV
+ * reads them as the store does (4.2). None when the server has no schema to give.
+ */
+async function csvSchemaOf(session: Session): Promise<CsvSchemaOptions> {
+  const result = await session.call<{
+    schema: { fields: { name: string; type: string }[] };
+    undefinedStrict: string[];
+  }>('GET', '/v1/admin/schema');
+  if (!result.ok) {
+    return {};
+  }
+  const fields = result.body.schema.fields;
+  return {
+    fieldNames: fields.map((field) => field.name),
+    multiValueFields: fields
+      .filter((field) => field.type === 'multi-enum')
+      .map((field) => field.name),
+  };
+}
+
+function itemsOfCsv(
+  session: Session,
+  text: string,
+  currency: string,
+  schema: CsvSchemaOptions,
+): CatalogItemInput[] {
+  const imported = session.askr.productsFromCsv(text, currency, schema);
   if (imported.fileErrors.length > 0) {
     throw invalidFile('the CSV cannot be read: fix the problems listed and run again', {
       fileErrors: imported.fileErrors,
@@ -197,7 +225,9 @@ export async function runProducts(
   }
   sourceGate(config);
   const items =
-    file.format === 'csv' ? itemsOfCsv(session, file.text, config.currency) : file.items;
+    file.format === 'csv'
+      ? itemsOfCsv(session, file.text, config.currency, await csvSchemaOf(session))
+      : file.items;
   const mode = options.replace === true ? 'replace' : 'upsert';
   const bodyOf = (dryRun: boolean) => ({ mode, items, dryRun });
   if (Buffer.byteLength(JSON.stringify(bodyOf(false)), 'utf8') > MAX_CATALOG_BODY_BYTES) {

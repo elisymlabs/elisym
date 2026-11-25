@@ -8,6 +8,10 @@ import { invalidFlag, readFlagFile } from './files';
 import type { Session } from './session';
 import { inactiveExit, readView, refusalExit, useOwnerKey } from './store';
 
+/** The server's limits on an unstrict list (`UnstrictRequestSchema`). */
+const MAX_UNSTRICT = 200;
+const MAX_FIELD_NAME_CHARS = 32;
+
 export interface FieldsOptions {
   /** A JSON file: `{ "fields": [...] }` or the fields array. Without it the schema is shown. */
   file?: string;
@@ -49,6 +53,15 @@ export async function runFields(session: Session, options: FieldsOptions): Promi
   if (options.file === undefined && unstrict.length > 0) {
     throw invalidFlag('--unstrict', 'goes with --file: the schema it is published with');
   }
+  if (
+    unstrict.length > MAX_UNSTRICT ||
+    unstrict.some((name) => name.length === 0 || name.length > MAX_FIELD_NAME_CHARS)
+  ) {
+    throw invalidFlag(
+      '--unstrict',
+      `at most ${MAX_UNSTRICT} names, each 1 to ${MAX_FIELD_NAME_CHARS} characters`,
+    );
+  }
   let fields: unknown;
   if (options.file !== undefined) {
     const text = await readFlagFile(options.file, '--file', session.deps.home);
@@ -80,7 +93,14 @@ export async function runFields(session: Session, options: FieldsOptions): Promi
     const current = await readSchema(session);
     return {
       exitCode: EXIT.OK,
-      output: { ok: true, storeId: key.storeId, ...current },
+      output: {
+        ok: true,
+        storeId: key.storeId,
+        schema: current.schema,
+        hash: current.hash,
+        stickyStrictNames: current.stickyStrictNames,
+        undefinedStrict: current.undefinedStrict,
+      },
     };
   }
   const result = await session.call<{ id: string }>('PUT', '/v1/admin/schema', {
@@ -100,6 +120,7 @@ export async function runFields(session: Session, options: FieldsOptions): Promi
       case 'publish_refused':
         throw session.notDone('publish_refused', {
           hint: 'the relay did not take the schema: run the resume command in about a minute',
+          ...(typeof result.detail.message === 'string' ? { message: result.detail.message } : {}),
         });
       case 'inactive':
         throw inactiveExit(view, session.adminUrl);
@@ -121,12 +142,19 @@ export async function runFields(session: Session, options: FieldsOptions): Promi
   const undefinedStrict = after.ok
     ? after.body.stickyStrictNames.filter((name) => !published.has(name))
     : [];
+  const unchecked = after.ok
+    ? {}
+    : {
+        warning:
+          'published, but the store could not be read back to check for strict fields left without a definition: run askr fields in a minute',
+      };
   return {
     exitCode: EXIT.OK,
     output: {
       ok: true,
       storeId: key.storeId,
       id: result.body.id,
+      ...unchecked,
       ...(undefinedStrict.length === 0
         ? {}
         : {

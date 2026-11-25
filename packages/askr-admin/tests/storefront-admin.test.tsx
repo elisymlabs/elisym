@@ -117,6 +117,7 @@ describe('the storefront page section (2.4, 3)', () => {
     mounted = await mount(
       <StorefrontSection
         storefront={api}
+        owner={'a'.repeat(64)}
         config={adminConfig({ storefront: { handoff: 'link', languages: [], listTotal: true } })}
       />,
     );
@@ -129,6 +130,8 @@ describe('the storefront page section (2.4, 3)', () => {
     expect(container.querySelector('a')?.getAttribute('href')).toBe(
       'https://askr.elisym.network/s/cafe-roma',
     );
+    // The proof the site needs is on this page: admin-source stores have no connector tab.
+    expect(container.textContent).toContain('<meta name="askr-verification" content="npub1');
     await click(buttonNamed(container, 'Check this site'));
     await settle(() => (container.textContent ?? '').includes('proven'));
     expect(calls).toContainEqual(['verifySite', 'https://tea.example']);
@@ -140,7 +143,9 @@ describe('the storefront page section (2.4, 3)', () => {
         throw new ApiError(409, 'slug_refused', { reason: 'confusable' });
       },
     });
-    mounted = await mount(<StorefrontSection storefront={api} config={adminConfig()} />);
+    mounted = await mount(
+      <StorefrontSection storefront={api} owner={'a'.repeat(64)} config={adminConfig()} />,
+    );
     const { container } = mounted;
     expect(container.textContent).toContain('The storefront is off');
     await typeInto(container.querySelector('#storefront-slug') as HTMLElement, 'cafe');

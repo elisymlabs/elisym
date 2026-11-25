@@ -122,6 +122,43 @@ describe('askr init parsing', () => {
   });
 });
 
+describe('askr fields parsing', () => {
+  it('passes --file, a repeated --unstrict and --profile', async () => {
+    const seen: unknown[] = [];
+    const argv = [
+      'askr',
+      'fields',
+      '--file',
+      'f.json',
+      '--unstrict',
+      'halal',
+      '--unstrict',
+      'kosher',
+      '--profile',
+      'cafe',
+    ];
+    const program = new Command().name('elisym');
+    registerAskr(
+      program,
+      async (invocation, context) => {
+        seen.push({ invocation, profile: context.profile });
+      },
+      argv.slice(1),
+      true,
+    );
+    await program.parseAsync(['node', 'elisym', ...argv]);
+    expect(seen).toEqual([
+      {
+        invocation: {
+          command: 'fields',
+          options: { file: 'f.json', unstrict: ['halal', 'kosher'], profile: 'cafe' },
+        },
+        profile: 'cafe',
+      },
+    ]);
+  });
+});
+
 describe('the askr output contract', () => {
   it('an unknown flag and a missing value are one JSON object, exit 1, nothing on stderr', async () => {
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);

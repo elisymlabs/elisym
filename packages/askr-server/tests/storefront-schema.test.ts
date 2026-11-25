@@ -228,7 +228,7 @@ describe('StorefrontDirectory schema memory', () => {
       newStrictNames: [],
     });
     expect((await directory.storedSchema(store.owner)).lastValid?.event.id).toBe(switched.id);
-    expect(await directory.unstrict(store.owner, ['allergens', 'nope'])).toBe(1);
+    expect(await directory.unstrict(store.owner, ['allergens', 'nope'])).toEqual(['allergens']);
     expect((await directory.storedSchema(store.owner)).stickyStrictNames).toEqual([]);
   });
 });
@@ -503,7 +503,7 @@ describe('schema routes (4.2, N11) and the public schema file (N25)', () => {
         names: ['allergens'],
       },
     );
-    expect(result).toEqual({ status: 200, body: { removed: 1 } });
+    expect(result).toEqual({ status: 200, body: { removed: ['allergens'] } });
     expect(reloads).toEqual([store.owner]);
     expect((await directory.storedSchema(store.owner)).stickyStrictNames).toEqual([]);
     expect(

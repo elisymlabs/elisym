@@ -1,7 +1,9 @@
 import type { StoreConfig } from '@elisym/askr';
 import { useCallback, useEffect, useState } from 'react';
 import { errorMessage } from '../lib/errors';
+import { npubOf } from '../lib/signer';
 import type { StorefrontApi, StorefrontView } from '../lib/storefront';
+import { CopyBlock } from './CopyBlock';
 import { Notice } from './Notice';
 import { Section } from './Section';
 import { TextField } from './TextField';
@@ -9,6 +11,8 @@ import { TextField } from './TextField';
 interface Props {
   storefront: StorefrontApi;
   config: StoreConfig | undefined;
+  /** The store owner's hex key: the site proof names it as the Store ID. */
+  owner: string;
 }
 
 type Status = { tone: 'error' | 'success'; text: string } | undefined;
@@ -36,7 +40,7 @@ function slugError(failure: unknown): string {
  * The storefront's address (2.4) and the sites a QR code may lead to when there is no storefront
  * (3): the page lives at askr.elisym.network/s/<address>.
  */
-export function StorefrontSection({ storefront, config }: Props) {
+export function StorefrontSection({ storefront, config, owner }: Props) {
   const [view, setView] = useState<StorefrontView>();
   const [typed, setTyped] = useState('');
   const [busy, setBusy] = useState(false);
@@ -132,9 +136,16 @@ export function StorefrontSection({ storefront, config }: Props) {
         <div className="flex flex-col gap-8">
           <h3 className="text-14 font-semibold">Your sites for QR codes</h3>
           <p className="text-13 text-text-2">
-            With the storefront off, a QR code opens the chat on a site whose ownership you proved
-            (the same tag or file as the connector).
+            With the storefront off, a QR code opens the chat on a site you proved is yours. Add
+            this tag to the site&apos;s home page, or serve a small text file at /.well-known/askr
+            with your Store ID on a line of its own, then press Check this site. Keep it there: Askr
+            checks it again every week, and stops sending QR codes to a site it cannot read three
+            times in a row.
           </p>
+          <CopyBlock
+            label="Meta tag"
+            text={`<meta name="askr-verification" content="${npubOf(owner)}">`}
+          />
           {config.origins.map((origin) => {
             const proven = view?.verifiedOrigins.includes(origin) === true;
             return (

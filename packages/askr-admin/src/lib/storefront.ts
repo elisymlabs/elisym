@@ -110,7 +110,7 @@ export const storefrontApi = (api: AdminApi) => ({
   publishSchema: (schema: FieldSchemaInput, unstrict: string[]) =>
     api.call<{ id: string }>('PUT', '/v1/admin/schema', { schema, unstrict }),
   unstrict: (names: string[]) =>
-    api.call<{ removed: number }>('POST', '/v1/admin/schema/unstrict', { names }),
+    api.call<{ removed: string[] }>('POST', '/v1/admin/schema/unstrict', { names }),
   qrCodes: () => api.call<QrCodesView>('GET', '/v1/admin/qr-codes'),
   createQrCode: (label: string) => api.call<QrCodesView>('POST', '/v1/admin/qr-codes', { label }),
   renameQrCode: (id: string, label: string) =>

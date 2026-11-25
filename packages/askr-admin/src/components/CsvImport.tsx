@@ -4,6 +4,7 @@ import {
   CSV_VARIANT_COLUMNS,
   type CatalogItemInput,
   type CsvImport as CsvResult,
+  type CsvSchemaOptions,
   csvSizeProblem,
   productsFromCsv,
 } from '@elisym/askr';
@@ -19,6 +20,8 @@ export type ReplacePrepared =
 
 interface Props {
   currency: string;
+  /** The store's fields: their values may go past the 30 free attrs, and `a|b` splits a multi-enum. */
+  schema?: CsvSchemaOptions;
   /** The products now listed: an import warns before replacing a richer one whole. */
   current: readonly CatalogItemInput[];
   /** Publishes the file's products at once, added to the current ones or replacing them all. */
@@ -70,6 +73,7 @@ function removedBy(
 /** A CSV file read in the browser, every row checked before anything is published. */
 export function CsvImport({
   currency,
+  schema,
   current,
   onImport,
   canReplace = true,
@@ -111,7 +115,7 @@ export function CsvImport({
     const tooLarge = csvSizeProblem(file.size);
     const next =
       tooLarge === undefined
-        ? productsFromCsv(await file.text(), currency)
+        ? productsFromCsv(await file.text(), currency, schema)
         : { items: [], errors: [], fileErrors: [tooLarge], ignoredColumns: [] };
     if (mine === choice.current) {
       setResult(next);
