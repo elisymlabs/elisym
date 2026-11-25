@@ -396,11 +396,17 @@ export const POSITIVE_MARKERS: Readonly<Record<string, readonly string[]>> = {
 };
 
 /** Words that join two items of one list ("milk and nuts"); each must have an item after it. */
-const LIST_CONNECTORS: ReadonlySet<string> = new Set(['and', 'и', 'und', 'et', 'y']);
+const LIST_CONNECTORS: ReadonlySet<string> = /* @__PURE__ */ new Set([
+  'and',
+  'и',
+  'und',
+  'et',
+  'y',
+]);
 // cspell:enable
 
 /** Marks that join two items of one list, like a connector word. */
-const LIST_JOINERS: ReadonlySet<string> = new Set(['/', '&', '+']);
+const LIST_JOINERS: ReadonlySet<string> = /* @__PURE__ */ new Set(['/', '&', '+']);
 
 /** How far a one-letter table cell next to a label is looked for on each side (5.5). */
 const NEGATION_WINDOW_WORDS = 3;
@@ -422,10 +428,19 @@ const APOSTROPHE_NEGATION_RE = /n['’ʼ‘`´]t(?![\p{L}\p{N}])|(?<![\p{L}\p{N}
 /** A one-letter or `0` cell next to a label ("Nuts: N", "nuts x", "milk 0") is a grid answer. */
 const GRID_CELL_RE = /^(?:\p{L}|0)$/u;
 
-const ALL_NEGATIONS: readonly string[][] = Object.values(NEGATION_MARKERS)
-  .flat()
-  .map((marker) => words(marker));
-const ALL_POSITIVES: ReadonlySet<string> = new Set(Object.values(POSITIVE_MARKERS).flat());
+/** Every language's negation markers as word lists (pure, so a bundle that never reads them drops them). */
+function negationWords(): readonly string[][] {
+  return Object.values(NEGATION_MARKERS)
+    .flat()
+    .map((marker) => words(marker));
+}
+
+function positiveWords(): ReadonlySet<string> {
+  return new Set(Object.values(POSITIVE_MARKERS).flat());
+}
+
+const ALL_NEGATIONS: readonly string[][] = /* @__PURE__ */ negationWords();
+const ALL_POSITIVES: ReadonlySet<string> = /* @__PURE__ */ positiveWords();
 
 /** Text as the evidence rule compares it: NFKC, case-folded, whitespace collapsed. */
 export function normalizeText(text: string): string {

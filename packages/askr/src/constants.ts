@@ -6,8 +6,12 @@
 export const KIND_POLICY = 30495;
 export const KIND_CONFIG = 30496;
 export const KIND_CATALOG_AUTH = 30497;
+/** The owner's authorization of a delegate key that may sign the store's config (30496) only. */
+export const KIND_CONFIG_DELEGATION = 30498;
+/** Active config delegates a reader takes configs from, newest grants first. */
+export const MAX_CONFIG_DELEGATES = 4;
 /** The store's field schema (typed product fields, `strict` flags): addressable, signed by K. */
-export const KIND_FIELD_SCHEMA = 30498;
+export const KIND_FIELD_SCHEMA = 30499;
 /** The chat rumor inside a gift wrap: not kind 14, so DM clients never show it as a human DM. */
 export const KIND_CHAT_MESSAGE = 4495;
 /** A gateway session ticket: signed, never published. */
@@ -22,7 +26,7 @@ export const ASKR_API_BASE = 'https://app.askr.elisym.network';
 /** `d` of the store's Askr config event (30496). */
 export const CONFIG_D_TAG = 'askr';
 
-/** `d` of the store's field schema event (30498). */
+/** `d` of the store's field schema event (30499). */
 export const FIELD_SCHEMA_D_TAG = 'schema';
 
 /**
@@ -108,7 +112,7 @@ export const LIMITS = {
   LAUNCHER_TEXT_CHARS: 24,
   PLAN_STEP_LABEL_CHARS: 120,
   MAX_COMPONENTS: 4,
-  /** Field schema (30498). */
+  /** Field schema (30499). */
   MAX_SCHEMA_FIELDS: 30,
   SCHEMA_BYTES: 32 * 1024,
   FIELD_LABEL_CHARS: 64,

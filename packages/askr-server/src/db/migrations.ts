@@ -402,7 +402,7 @@ create table schema_strict_names (
   primary key (owner, name)
 );
 
--- The last valid field schema (30498) the worker accepted, so a broken or deleted newest one
+-- The last valid field schema (30499) the worker accepted, so a broken or deleted newest one
 -- falls back to it across restarts and lease handovers (N12). Ignored when catalog_key is not
 -- the store's current one (a source switch).
 create table store_schema_last_valid (

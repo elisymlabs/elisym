@@ -445,7 +445,7 @@ describe('Askr catalog tools', () => {
     });
     expect(asked).toEqual(['POST /v1/admin/schema/unstrict', 'GET /v1/admin/schema']);
     const [schemaEvent] = run.relay.published;
-    expect(schemaEvent?.kind).toBe(30498);
+    expect(schemaEvent?.kind).toBe(30499);
     expect(schemaEvent?.pubkey).toBe(getPublicKey(run.catalog));
     const refused = tools(run.relay)('askr_set_fields').schema.safeParse({
       fields: [{ name: 'size', label: 'Size', type: 'enum', values: [] }],

@@ -490,7 +490,7 @@ function isStringArray(value: unknown): value is string[] {
 /**
  * The schema the store applies, for a writer to check against (4.2): the server's effective one
  * (sticky strict names included), or, when the server cannot be asked or its answer cannot be
- * read, K's newest readable 30498 on the relay, with the reason in `fallback`. `undefined` when
+ * read, K's newest readable 30499 on the relay, with the reason in `fallback`. `undefined` when
  * the store has no schema anywhere.
  */
 export async function readStoreSchema(
@@ -600,7 +600,7 @@ export interface SetFieldSchemaResult {
 }
 
 /**
- * Publish the store's field schema (30498) signed by K, dated after every version and deletion
+ * Publish the store's field schema (30499) signed by K, dated after every version and deletion
  * of it (4.5), then drop `unstrict` names from the store's strict names on the server and report
  * any strict name the schema leaves undefined.
  */

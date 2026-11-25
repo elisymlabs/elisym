@@ -43,7 +43,7 @@ export function schemaHash(schema: EffectiveFieldSchema): string {
 }
 
 /**
- * The effective schema of a store (4.1): the newest valid 30498 its authorized catalog key
+ * The effective schema of a store (4.1): the newest valid 30499 its authorized catalog key
  * signed; when that is missing, unparseable or deleted (NIP-09), the last valid one the
  * database holds for the same key (a row of another key, from before a source switch, is
  * ignored); in every case each sticky strict name stays strict. A broken or deleted schema

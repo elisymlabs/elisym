@@ -186,7 +186,7 @@ function schemaContent(fields: FieldDefinition[]): string {
 }
 
 /**
- * Build the store's field schema (30498). The caller signs it with the catalog key K the
+ * Build the store's field schema (30499). The caller signs it with the catalog key K the
  * store's config names; readers take it from no other key.
  */
 export function buildFieldSchemaEvent(input: FieldSchemaInput): EventTemplate {
@@ -317,7 +317,7 @@ function readField(raw: unknown): FieldDefinition | undefined {
 }
 
 /**
- * Read a 30498 field schema, or `undefined` when the event as a whole is unusable (wrong
+ * Read a 30499 field schema, or `undefined` when the event as a whole is unusable (wrong
  * kind or `d`, not JSON, an unknown version, over the size cap). A single bad field is
  * dropped alone. The caller checked the signature and that the author is the store's
  * `catalogKey`; an unusable newest schema means "keep the last valid one", never "no schema".
