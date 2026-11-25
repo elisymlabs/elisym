@@ -1,3 +1,5 @@
+import { smallestExtractionEstimate, smallestTranslationEstimate } from '@elisym/askr-agent';
+import Decimal from 'decimal.js-light';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_IMPORT_MAX_USD,
@@ -67,6 +69,52 @@ describe('the job model from the environment (5.3, 5.8)', () => {
     expect(() => jobModelFromEnv({ ...ANTHROPIC, ASKR_TRANSLATION_MAX_USD: '0' })).toThrow(
       /ASKR_TRANSLATION_MAX_USD/,
     );
+  });
+
+  it("refuses a cap below the smallest call's estimate at the configured prices (5.8)", () => {
+    const price = { input: '5', cachedInput: '0.5', cacheWrite: '6.25', output: '25' };
+    const env = {
+      ...ANTHROPIC,
+      ASKR_IMPORT_PRICE_INPUT: '5',
+      ASKR_IMPORT_PRICE_CACHED_INPUT: '0.5',
+      ASKR_IMPORT_PRICE_CACHE_WRITE: '6.25',
+      ASKR_IMPORT_PRICE_OUTPUT: '25',
+    };
+    const extraction = smallestExtractionEstimate(price);
+    const translation = smallestTranslationEstimate(price);
+    // At least the answer floors at the output price: 1 000 and 512 tokens at 25 a million.
+    expect(extraction.greaterThan('0.025')).toBe(true);
+    expect(translation.greaterThan('0.0128')).toBe(true);
+    // The defaults hold one call at these prices.
+    expect(jobModelFromEnv(env)).toMatchObject({ importMaxUsd: '0.5', translationMaxUsd: '0.2' });
+    // A cap exactly at the smallest estimate is taken; one a nanodollar below is refused.
+    const atImport = extraction.toString();
+    const atTranslation = translation.toString();
+    expect(
+      jobModelFromEnv({
+        ...env,
+        ASKR_IMPORT_MAX_USD: atImport,
+        ASKR_TRANSLATION_MAX_USD: atTranslation,
+      }),
+    ).toMatchObject({ importMaxUsd: atImport, translationMaxUsd: atTranslation });
+    const below = (value: Decimal) => value.minus('0.000000001').toString();
+    expect(() => jobModelFromEnv({ ...env, ASKR_IMPORT_MAX_USD: below(extraction) })).toThrow(
+      /ASKR_IMPORT_MAX_USD .* is below the smallest import call's estimate/,
+    );
+    expect(() => jobModelFromEnv({ ...env, ASKR_TRANSLATION_MAX_USD: below(translation) })).toThrow(
+      /ASKR_TRANSLATION_MAX_USD .* is below the smallest translation call's estimate/,
+    );
+    // Dearer output prices raise the floor: a 0.03 translation cap holds a call at 25, not at 50.
+    expect(jobModelFromEnv({ ...env, ASKR_TRANSLATION_MAX_USD: '0.03' })?.translationMaxUsd).toBe(
+      '0.03',
+    );
+    expect(() =>
+      jobModelFromEnv({
+        ...env,
+        ASKR_IMPORT_PRICE_OUTPUT: '50',
+        ASKR_TRANSLATION_MAX_USD: '0.03',
+      }),
+    ).toThrow(/ASKR_TRANSLATION_MAX_USD/);
   });
 
   it('an OpenRouter model names its hosts', () => {

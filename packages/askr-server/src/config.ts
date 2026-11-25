@@ -9,6 +9,8 @@ import {
   createAnthropicProvider,
   createCascadeProvider,
   createOpenAiCompatibleProvider,
+  smallestExtractionEstimate,
+  smallestTranslationEstimate,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
 
@@ -606,7 +608,8 @@ export interface JobModelConfig {
  * OPENROUTER_API_KEY and ASKR_IMPORT_OPENROUTER_PROVIDERS, US or EU hosts only), with
  * ASKR_IMPORT_PRICE_INPUT / _CACHED_INPUT / _CACHE_WRITE / _OUTPUT, and the per-job caps
  * ASKR_IMPORT_MAX_USD and ASKR_TRANSLATION_MAX_USD. Neither model set: imports read only Askr
- * CSV files and translations do not run.
+ * CSV files and translations do not run. A cap below the estimate of the smallest call its jobs
+ * can make at these prices is refused: no call of it could ever be reserved (5.8).
  */
 export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
   const env = withoutEmpty(rawEnv);
@@ -633,21 +636,37 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
           model: anthropicModel ?? '',
         };
   const usd = (name: string) => positiveUsd(name, required(env, name));
+  const price: ModelPrice = {
+    input: usd('ASKR_IMPORT_PRICE_INPUT'),
+    cachedInput: usd('ASKR_IMPORT_PRICE_CACHED_INPUT'),
+    cacheWrite: usd('ASKR_IMPORT_PRICE_CACHE_WRITE'),
+    output: usd('ASKR_IMPORT_PRICE_OUTPUT'),
+  };
   return {
     model,
-    price: {
-      input: usd('ASKR_IMPORT_PRICE_INPUT'),
-      cachedInput: usd('ASKR_IMPORT_PRICE_CACHED_INPUT'),
-      cacheWrite: usd('ASKR_IMPORT_PRICE_CACHE_WRITE'),
-      output: usd('ASKR_IMPORT_PRICE_OUTPUT'),
-    },
-    importMaxUsd: positiveUsd(
+    price,
+    importMaxUsd: capHoldingOneCall(
       'ASKR_IMPORT_MAX_USD',
       env.ASKR_IMPORT_MAX_USD ?? DEFAULT_IMPORT_MAX_USD,
+      smallestExtractionEstimate(price),
+      'import',
     ),
-    translationMaxUsd: positiveUsd(
+    translationMaxUsd: capHoldingOneCall(
       'ASKR_TRANSLATION_MAX_USD',
       env.ASKR_TRANSLATION_MAX_USD ?? DEFAULT_TRANSLATION_MAX_USD,
+      smallestTranslationEstimate(price),
+      'translation',
     ),
   };
+}
+
+/** A per-job cap, refused when it cannot hold even the smallest call's estimate (5.8). */
+function capHoldingOneCall(name: string, value: string, smallest: Decimal, kind: string): string {
+  const cap = positiveUsd(name, value);
+  if (new Decimal(cap).lessThan(smallest)) {
+    throw new Error(
+      `${name} (${cap}) is below the smallest ${kind} call's estimate at these prices (${smallest.toString()}): no ${kind} could make a call`,
+    );
+  }
+  return cap;
 }

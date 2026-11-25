@@ -131,6 +131,21 @@ function recordReservations(jobs: JobBudget): string[] {
   return granted;
 }
 
+/**
+ * The answer cap a translation request should carry (5.8), worked out apart from the code under
+ * test: 2 tokens for each masked character sent and 64 for each string, between 512 and 8 000.
+ */
+function expectedMaxTokens(request: TurnRequest): number {
+  const block = request.messages[0]?.content[0];
+  const text = block?.type === 'text' ? block.text : '';
+  const sources = JSON.parse(text.slice(text.indexOf('{'))) as Record<string, string>;
+  const wanted = Object.values(sources).reduce(
+    (total, masked) => total + 2 * masked.length + 64,
+    0,
+  );
+  return Math.min(8_000, Math.max(512, wanted));
+}
+
 const titles = (count: number, prefix = 'Dish') =>
   Array.from({ length: count }, (_unused, index) => itemFor(`d${index}`, `${prefix} ${index}`, ''));
 
@@ -408,8 +423,11 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
       throw new Error('no call');
     }
     // Worked out apart from the code: one token for each UTF-8 byte of the prompt, 16 a message
-    // and 8 a block (system, content and tool spec), plus the 8 000 answer tokens, at 1 USD a
-    // million each (input and cache write cost the same here).
+    // and 8 a block (system, content and tool spec), plus the answer cap (2 tokens a masked
+    // character and 64 a string, at least 512), at 1 USD a million each (input and cache write
+    // cost the same here).
+    expect(request.maxTokens).toBe(expectedMaxTokens(request));
+    expect(request.maxTokens).toBe(512);
     const encoder = new TextEncoder();
     const bytes = [
       ...request.system.map((block) => block.text),
@@ -423,14 +441,33 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
         request.messages.flatMap((message) => message.content).length +
         request.tools.length) *
         8;
-    const estimate = new Decimal(bytes).plus(framing).plus(8_000).div(1_000_000).toString();
+    const estimate = new Decimal(bytes)
+      .plus(framing)
+      .plus(request.maxTokens)
+      .div(1_000_000)
+      .toString();
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe(estimate);
     expect(new Decimal(estimate).lessThan('0.2')).toBe(true);
     expect((await data.job())?.status).toBe('failed');
   });
 
+  it('a call charged exactly its estimate (its price unknown) is not logged as over it', async () => {
+    const data = await setup(titles(2));
+    const provider = translator(() => {
+      throw new Error('socket hang up');
+    });
+    const reserved = recordReservations(data.jobs);
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { log: (message) => logs.push(message) }).tick();
+    expect(reserved).toHaveLength(1);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(reserved[0]);
+    const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
+    expect(logs).toEqual([`translation ${row?.id} failed: socket hang up`]);
+  });
+
   it("a store with less left than the cap still translates: one call's estimate fits", async () => {
-    // 0.05 left, under the 0.5 cap; one call (8 000 answer tokens and the prompt) fits.
+    // 0.05 left, under the 0.5 cap; one call (512 answer tokens and the prompt) fits.
     const data = await setup(titles(2), '0.05');
     const provider = translator();
     await data.runner(provider).enqueueFor(data.owner);
@@ -441,8 +478,8 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
   });
 
   it("refuses a call whose estimate does not fit the store's budget left", async () => {
-    // 0.005 left: 8 000 answer tokens alone are 0.008.
-    const data = await setup(titles(2), '0.005');
+    // 0.001 left: the prompt alone (about 1 500 tokens) is 0.0015.
+    const data = await setup(titles(2), '0.001');
     const provider = translator();
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
@@ -485,8 +522,8 @@ describe('a batch whose estimate does not fit is asked in halves (5.8, F6)', () 
   });
 
   it('a single string that does not fit stops the run, its source not kept, and waits for room', async () => {
-    // 0.005 left: 8 000 answer tokens alone are 0.008.
-    const data = await setup(titles(2), '0.005');
+    // 0.001 left: the prompt alone (about 1 500 tokens) is 0.0015.
+    const data = await setup(titles(2), '0.001');
     const asked: string[] = [];
     const reserve = data.jobs.reserve.bind(data.jobs);
     data.jobs.reserve = async (attempt, amount, until, now) => {
@@ -507,6 +544,72 @@ describe('a batch whose estimate does not fit is asked in halves (5.8, F6)', () 
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
     expect(provider.asked.map((batch) => batch.length)).toEqual([2]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
+  });
+});
+
+describe("a string above the run's whole cap keeps its source text (5.8, G4)", () => {
+  const tiny = { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 };
+
+  it('is recorded as kept, logged, and the strings after it are still translated', async () => {
+    const long = 'Long '.repeat(600).trim();
+    const data = await setup([itemFor('a', 'Soup', long), itemFor('b', 'Tea', '')]);
+    const provider = translator(() => ({ usage: tiny }));
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    // About 0.01 for the long one alone (3 000 characters sent, 6 064 answer tokens): above a
+    // 0.005 cap however much is left; the short ones (about 0.002) fit.
+    await data.runner(provider, { maxUsd: '0.005', log: (message) => logs.push(message) }).tick();
+    expect(provider.asked).toEqual([['Soup'], ['Tea']]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [
+        contentHash('Soup'),
+        contentHash(long),
+        contentHash('Tea'),
+      ]),
+    ).toEqual(
+      new Map([
+        [contentHash('Soup'), 'DE Soup'],
+        [contentHash(long), long],
+        [contentHash('Tea'), 'DE Tea'],
+      ]),
+    );
+    expect(
+      (await data.translations.listing(data.owner, 'de')).find(
+        (entry) => entry.hash === contentHash(long),
+      )?.keptSource,
+    ).toBe(true);
+    const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(
+      new RegExp(
+        `^translation ${row?.id}: a string estimated at [\\d.]+ is above the run's cap 0\\.005, kept in its source language$`,
+      ),
+    );
+    expect((await data.job())?.status).toBe('done');
+    expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
+  });
+
+  it('a string that fits the whole cap but not what is left of it is not kept: it waits', async () => {
+    const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+    // The first call is cut and billed 0.0035 of a 0.005 cap: neither half (about 0.002 each)
+    // fits what is left, though each fits the whole cap.
+    const usage = {
+      inputTokens: 3_500,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+    };
+    const provider = translator(() => ({ stopReason: 'max_tokens', usage }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.005' }).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea']]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    // The next run, its cap whole again, asks them again.
+    const next = translator();
+    await data.runner(next).enqueueFor(data.owner);
+    await data.runner(next, { maxUsd: '0.005' }).tick();
+    expect(next.asked).toEqual([['Soup', 'Tea']]);
     expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
   });
 });

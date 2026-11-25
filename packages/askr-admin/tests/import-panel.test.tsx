@@ -629,6 +629,16 @@ describe('the import panel (5)', () => {
     ['expired', importView({ status: 'expired', draft: null }), 'expired before'],
     ['ready with no draft', importView({ draft: null }), 'draft could not be read'],
     ['failed', importView({ status: 'failed', error: 'budget', draft: null }), 'budget ran out'],
+    [
+      'failed at its own cap',
+      importView({ status: 'failed', error: 'job_cap', draft: null }),
+      'reached its own spending limit before it read anything',
+    ],
+    [
+      'failed on a page too large',
+      importView({ status: 'failed', error: 'too_large', draft: null }),
+      'A page of this file is too large to read at once. Split the file or use smaller photos.',
+    ],
   ])('an import %s says so and starts over (F6)', async (_state, read, text) => {
     const { api } = fake([read]);
     keepImportId(STORE, IMPORT_ID);
@@ -657,6 +667,29 @@ describe('the import panel (5)', () => {
     expect(textOf(container)).toContain('File 2 has more than 10 pages');
     expect(textOf(container)).toContain('File 3 could not be read.');
     expect(textOf(container)).not.toContain('File 1 ');
+  });
+
+  it('says which file an import that stopped part way read only in part, and which it did not read (5.8)', async () => {
+    const draft = {
+      rows: [LATTE_ROW],
+      dropped: 0,
+      files: [
+        { index: 0, units: 3, images: 0, error: 'job_cap' },
+        { index: 1, units: 0, images: 0, error: 'not_read' },
+        { index: 2, units: 2, images: 0, error: 'budget' },
+        { index: 3, units: 2, images: 0, error: 'page_too_large' },
+      ],
+    };
+    const { api } = fake([importView({ draft })]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('1 product read'));
+    expect(textOf(container)).toContain(
+      'File 1 was read only in part: this import reached its own spending limit. Apply what was read, or import the rest separately.',
+    );
+    expect(textOf(container)).toContain('File 2 was not read: the import stopped before it.');
+    expect(textOf(container)).toContain('File 3 was read only in part: this month');
+    expect(textOf(container)).toContain('File 4 has a page too large to read at once');
   });
 
   it('flags the rows Apply refused, by index (F7)', async () => {

@@ -13,9 +13,14 @@ export {
   type ExtractionInput,
   type ExtractionResult,
   type TextUnit,
+  EXTRACT_MAX_TOKENS,
+  EXTRACT_MIN_TOKENS,
+  ExtractionCutError,
   MAX_ITEMS_PER_CALL,
   buildExtractionCall,
   extractItems,
+  extractionMaxTokens,
+  smallestExtractionEstimate,
 } from './extract';
 export { FENCE_RULE, fence, sanitizeText } from './fence';
 export {
@@ -83,12 +88,16 @@ export {
   type TranslationCall,
   type TranslationResult,
   type TranslationSource,
+  TRANSLATE_MAX_TOKENS,
+  TRANSLATE_MIN_TOKENS,
   TranslationCutError,
   buildTranslationCall,
   maskNumbers,
   neverSent,
+  smallestTranslationEstimate,
   tooNumberHeavy,
   translateStrings,
+  translationMaxTokens,
 } from './translate';
 export { sanitizeAnswerText } from './text-sanitize';
 export { MAX_SEARCH_RESULTS, TOOL_SPECS, type TurnState, executeTool, newTurnState } from './tools';

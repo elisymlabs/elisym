@@ -16,14 +16,27 @@ import {
   type TurnRequest,
   ANSWER_STOP_REASONS,
   LlmError,
+  TRUNCATED_STOP_REASONS,
   costOf,
 } from './llm/types';
 
 /** Items one extraction call may return; more are cut (5.3). */
 export const MAX_ITEMS_PER_CALL = 300;
-const DEFAULT_EXTRACT_MAX_TOKENS = 16_000;
 const SCHEMA_PROMPT_CHARS = 8_000;
 const UNIT_CHARS = 4_000;
+/**
+ * The answer's token cap of an extraction call (5.8), from what it reads, so the estimate (which
+ * counts it in full at the output price) shrinks with the call: for text, a base for the JSON
+ * around the items plus, for each unit sent, a margin for an item's keys and confidences and one
+ * token for each character of the unit (an answer copies titles, descriptions and evidence from
+ * it); for an image, which cannot be split, a fixed cap that holds a dense menu page. Clamped to
+ * [EXTRACT_MIN_TOKENS, EXTRACT_MAX_TOKENS].
+ */
+const EXTRACT_BASE_TOKENS = 400;
+const EXTRACT_UNIT_TOKENS = 120;
+const EXTRACT_IMAGE_TOKENS = 8_000;
+export const EXTRACT_MIN_TOKENS = 1_000;
+export const EXTRACT_MAX_TOKENS = 16_000;
 
 /** A text part of an input the extractor reads (5.3): its text and where it is in the file. */
 export interface TextUnit {
@@ -161,7 +174,31 @@ interface ExtractionRequestInput {
   schema: EffectiveFieldSchema;
   language: string;
   currency: string;
-  maxTokens?: number;
+}
+
+/** A unit's text as the call sends it. */
+function unitText(unit: TextUnit): string {
+  return sanitizeText(unit.text, UNIT_CHARS);
+}
+
+/** The answer's token cap for what a call reads (5.8): see EXTRACT_BASE_TOKENS. */
+export function extractionMaxTokens(source: ExtractionInput): number {
+  if (source.kind === 'image') {
+    return EXTRACT_IMAGE_TOKENS;
+  }
+  const wanted = source.units.reduce(
+    (total, unit) => total + EXTRACT_UNIT_TOKENS + unitText(unit).length,
+    EXTRACT_BASE_TOKENS,
+  );
+  return Math.min(EXTRACT_MAX_TOKENS, Math.max(EXTRACT_MIN_TOKENS, wanted));
+}
+
+/** An extraction answer cut at its token cap: the part may be read again in halves (5.8). */
+export class ExtractionCutError extends LlmError {
+  constructor(stopReason: string, cost: Decimal) {
+    super(`extraction stopped: ${stopReason}`, undefined, cost);
+    this.name = 'ExtractionCutError';
+  }
 }
 
 /** The request one extraction call sends (5.3), without its provider. */
@@ -174,7 +211,7 @@ function extractionRequest(input: ExtractionRequestInput): TurnRequest {
           {
             type: 'text' as const,
             text: `${context}\n\nThe source, in numbered units:\n${source.units
-              .map((unit, index) => `[${index}] ${sanitizeText(unit.text, UNIT_CHARS)}`)
+              .map((unit, index) => `[${index}] ${unitText(unit)}`)
               .join('\n')}`,
           },
         ]
@@ -187,7 +224,7 @@ function extractionRequest(input: ExtractionRequestInput): TurnRequest {
     messages: [{ role: 'user', content }],
     tools: [],
     toolChoice: 'none',
-    maxTokens: input.maxTokens ?? DEFAULT_EXTRACT_MAX_TOKENS,
+    maxTokens: extractionMaxTokens(source),
   };
 }
 
@@ -201,9 +238,10 @@ export interface ExtractionCall {
 }
 
 /**
- * One extraction call and what it can cost at most, in USD (5.8): the request is built here once
- * and `extractItems` sends exactly it, so the reservation is the price of the request sent. The
- * import reserves the estimate before the call.
+ * One extraction call and what it can cost at most, in USD (5.8): the request is built here once,
+ * its answer's token cap from what it reads (`extractionMaxTokens`), and `extractItems` sends
+ * exactly it, so the reservation is the price of the request sent. The import reserves the
+ * estimate before the call.
  */
 export function buildExtractionCall(
   input: ExtractionRequestInput & { price: ModelPrice },
@@ -218,9 +256,26 @@ export function buildExtractionCall(
 }
 
 /**
+ * The estimate of the smallest extraction call there can be at these prices (5.8): one empty text
+ * unit, a store with no fields, its answer cap at EXTRACT_MIN_TOKENS. A per-import cap below it
+ * could never pay for a call.
+ */
+export function smallestExtractionEstimate(price: ModelPrice): Decimal {
+  return buildExtractionCall({
+    price,
+    source: { kind: 'text', units: [{ ref: { kind: 'row', file: 0, row: 0 }, text: '' }] },
+    schema: { fields: [], undefinedStrict: [] },
+    language: '',
+    currency: '',
+  }).estimate;
+}
+
+/**
  * One extraction call (5.3): a page of text units or one image to draft items, each with its
  * `sourceRef` (the unit it named, or the image). Items that do not parse are dropped and
  * counted. A draft is data to review: nothing here decides whether a strict value is written.
+ * An answer cut at its token cap throws an ExtractionCutError, other unusable answers an
+ * LlmError, both carrying the call's cost.
  */
 export async function extractItems(input: {
   call: ExtractionCall;
@@ -233,6 +288,9 @@ export async function extractItems(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const cost = costOf(response.usage, modelPrice);
+  if (TRUNCATED_STOP_REASONS.includes(response.stopReason)) {
+    throw new ExtractionCutError(response.stopReason, cost);
+  }
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
     throw new LlmError(`extraction stopped: ${response.stopReason}`, undefined, cost);
   }

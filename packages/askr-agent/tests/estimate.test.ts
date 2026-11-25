@@ -1,7 +1,15 @@
 import { FieldSchemaInputSchema, effectiveFieldSchema } from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import { describe, expect, it } from 'vitest';
-import { buildExtractionCall, extractItems } from '../src/extract';
+import {
+  EXTRACT_MAX_TOKENS,
+  EXTRACT_MIN_TOKENS,
+  ExtractionCutError,
+  buildExtractionCall,
+  extractItems,
+  extractionMaxTokens,
+  smallestExtractionEstimate,
+} from '../src/extract';
 import {
   BLOCK_FRAME_TOKENS,
   IMAGE_INPUT_TOKENS,
@@ -11,7 +19,14 @@ import {
   maxInputTokens,
 } from '../src/llm/estimate';
 import type { LlmProvider, TurnRequest } from '../src/llm/types';
-import { buildTranslationCall, translateStrings } from '../src/translate';
+import {
+  TRANSLATE_MAX_TOKENS,
+  TRANSLATE_MIN_TOKENS,
+  buildTranslationCall,
+  smallestTranslationEstimate,
+  translateStrings,
+  translationMaxTokens,
+} from '../src/translate';
 
 const PRICE = { input: '3', cachedInput: '0.3', cacheWrite: '3.75', output: '15' };
 const SCHEMA = effectiveFieldSchema(FieldSchemaInputSchema.parse({ fields: [] }));
@@ -122,17 +137,40 @@ describe('one call estimate (5.8)', () => {
     expect(estimateTurnCost(request, price).toString()).toBe(expected.toString());
   });
 
-  it('an extraction reserves its 16 000 answer tokens, and an image more than its text', () => {
-    const text = buildExtractionCall({
+  const unit = (text: string, line = 0) => ({
+    ref: { kind: 'lines' as const, file: 0, from: line, to: line },
+    text,
+  });
+  const extraction = (
+    units: { ref: { kind: 'lines'; file: number; from: number; to: number }; text: string }[],
+  ) =>
+    buildExtractionCall({
       price: PRICE,
-      source: {
-        kind: 'text',
-        units: [{ ref: { kind: 'lines', file: 0, from: 0, to: 0 }, text: 'Soup 5' }],
-      },
+      source: { kind: 'text', units },
       schema: SCHEMA,
       language: 'en',
       currency: 'USD',
-    }).estimate;
+    });
+
+  it("an extraction's answer cap follows its units: 400 + 120 and its characters a unit, in [1 000, 16 000]", () => {
+    expect([EXTRACT_MIN_TOKENS, EXTRACT_MAX_TOKENS]).toEqual([1_000, 16_000]);
+    // One short unit: 400 + 120 + 6 is under the floor.
+    expect(extraction([unit('Soup 5')]).request.maxTokens).toBe(1_000);
+    // Ten 100-character units: 400 + 10 * (120 + 100).
+    const ten = Array.from({ length: 10 }, (_unused, index) => unit('x'.repeat(100), index));
+    expect(extraction(ten).request.maxTokens).toBe(400 + 10 * 220);
+    // 150 of them pass the ceiling.
+    const many = Array.from({ length: 150 }, (_unused, index) => unit('x'.repeat(100), index));
+    expect(extraction(many).request.maxTokens).toBe(16_000);
+    expect(extractionMaxTokens({ kind: 'text', units: many })).toBe(16_000);
+    // The estimate counts that cap at the output price: fewer units, a smaller estimate.
+    const part = extraction(many.slice(0, 50));
+    expect(part.request.maxTokens).toBe(400 + 50 * 220);
+    expect(part.estimate.lessThan(extraction(many).estimate)).toBe(true);
+    expect(part.estimate.toString()).toBe(estimateTurnCost(part.request, PRICE).toString());
+  });
+
+  it('an image cannot be split: its answer cap is a fixed 8 000', () => {
     const image = buildExtractionCall({
       price: PRICE,
       source: {
@@ -144,13 +182,16 @@ describe('one call estimate (5.8)', () => {
       schema: SCHEMA,
       language: 'en',
       currency: 'USD',
-    }).estimate;
-    expect(text.greaterThan('0.24')).toBe(true);
-    expect(text.lessThan('0.25')).toBe(true);
-    expect(image.minus(text).greaterThan('0.017')).toBe(true);
+    });
+    expect(image.request.maxTokens).toBe(8_000);
+    const text = extraction([unit('Soup 5')]).estimate;
+    // Its 6 000 image tokens and 7 000 more answer tokens than one short unit.
+    expect(image.estimate.minus(text).greaterThan('0.12')).toBe(true);
+    expect(image.estimate.toString()).toBe(estimateTurnCost(image.request, PRICE).toString());
   });
 
-  it('a translation with nothing to send costs nothing; one to send reserves its 8 000 answer tokens', () => {
+  it("a translation's answer cap follows its masked strings: 2 tokens a character + 64 a string, in [512, 8 000]", () => {
+    expect([TRANSLATE_MIN_TOKENS, TRANSLATE_MAX_TOKENS]).toEqual([512, 8_000]);
     expect(
       buildTranslationCall({
         price: PRICE,
@@ -159,14 +200,60 @@ describe('one call estimate (5.8)', () => {
         to: 'de',
       }).estimate.toString(),
     ).toBe('0');
+    const call = (sources: { id: string; text: string }[]) =>
+      buildTranslationCall({ price: PRICE, sources, from: 'en', to: 'de' });
+    expect(call([{ id: 'a', text: 'Soup' }]).request?.maxTokens).toBe(512);
+    // Masked, "Soup 5" is "Soup ⟦1:5⟧" (10 characters): the placeholder counts as sent.
+    const long = 'x'.repeat(300);
+    expect(
+      call([
+        { id: 'a', text: long },
+        { id: 'b', text: 'Soup 5' },
+      ]).request?.maxTokens,
+    ).toBe(2 * 300 + 64 + 2 * 10 + 64);
+    expect(translationMaxTokens(['x'.repeat(5_000)])).toBe(8_000);
+    // A half of a batch has a smaller cap, so a smaller estimate.
+    const batch = Array.from({ length: 8 }, (_unused, index) => ({ id: `${index}`, text: long }));
+    const whole = call(batch);
+    const half = call(batch.slice(0, 4));
+    expect(whole.request?.maxTokens).toBe(8 * (600 + 64));
+    expect(half.request?.maxTokens).toBe(4 * (600 + 64));
+    expect(half.estimate.lessThan(whole.estimate)).toBe(true);
+  });
+
+  it('the smallest call of each job, below any real one', () => {
+    const extract = smallestExtractionEstimate(PRICE);
+    const translate = smallestTranslationEstimate(PRICE);
+    // At least the floor's answer tokens at the output price (15).
+    expect(extract.greaterThan(new Decimal(1_000).times(15).div(1_000_000))).toBe(true);
+    expect(translate.greaterThan(new Decimal(512).times(15).div(1_000_000))).toBe(true);
+    expect(extract.lessThanOrEqualTo(extraction([unit('Soup 5')]).estimate)).toBe(true);
     const one = buildTranslationCall({
       price: PRICE,
-      sources: [{ id: 'a', text: 'Soup' }],
+      sources: [{ id: 'a'.repeat(64), text: 'Soup' }],
       from: 'en',
       to: 'de',
     }).estimate;
-    expect(one.greaterThan('0.12')).toBe(true);
-    expect(one.lessThan('0.13')).toBe(true);
+    expect(translate.lessThan(one)).toBe(true);
+  });
+
+  it('an extraction answer cut at its token cap throws an ExtractionCutError with its price', async () => {
+    const provider: LlmProvider = {
+      model: 'stub',
+      async turn() {
+        return {
+          text: '{"items": [',
+          toolCalls: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000 },
+          stopReason: 'max_tokens',
+        };
+      },
+    };
+    const error = await extractItems({ call: extraction([unit('Soup 5')]), provider }).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(ExtractionCutError);
+    expect((error as ExtractionCutError).cost?.toString()).toBe('0.015');
   });
 
   it('the request sent is the very request estimated, for an extraction and a translation', async () => {

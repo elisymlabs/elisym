@@ -10,6 +10,7 @@ import {
   type ExtractionCall,
   type ExtractionInput,
   type TextUnit,
+  ExtractionCutError,
   buildExtractionCall,
   extractItems,
 } from '@elisym/askr-agent';
@@ -23,7 +24,10 @@ import { chargeOf, keepLease } from './job-run';
 
 /** How often an idle runner looks for a job. */
 const POLL_MS = 5_000;
-/** Text units per extraction call, at most: halved while a call's estimate does not fit (5.8). */
+/**
+ * Text units per extraction call, at most: halved while a call's estimate does not fit or its
+ * answer is cut, doubled back after each call that answered (5.8).
+ */
 const UNITS_PER_CALL = 150;
 
 /** The model imports use: a vision-capable one, with its price (5.3). */
@@ -78,6 +82,20 @@ export interface ImportRunnerDeps {
 }
 
 class JobStop extends Error {}
+
+/**
+ * Why a call could not be reserved (5.8): even alone, its estimate is above the import's whole
+ * cap (`too_large`, it never fits), above what is left of that cap (`job_cap`), or above what is
+ * left of the store's job budget (`budget`).
+ */
+type ReserveStop = 'too_large' | 'job_cap' | 'budget';
+
+/**
+ * Stops after which what earlier calls read is kept as a ready draft (5.8): those calls were paid
+ * for. The file being read is marked with the reason (`page_too_large` for `too_large`), the files
+ * after it `not_read`. With nothing read, the import fails with the reason.
+ */
+const PARTIAL_STOPS: readonly string[] = ['too_large', 'job_cap', 'budget'];
 
 function fileTypeOf(contentType: string | null): ParserFileType | undefined {
   switch (contentType) {
@@ -189,8 +207,10 @@ export class ImportRunner {
     );
     const lost = lease.lost;
     const tally = { spent: new Decimal(0) };
+    const draft: ImportDraft = { rows: [], dropped: 0, files: [] };
+    /** The file the model is reading: its index, the items read so far and its units' texts. */
+    let reading: { index: number; items: DraftItem[]; texts: Map<string, string> } | undefined;
     try {
-      const draft: ImportDraft = { rows: [], dropped: 0, files: [] };
       for (const [index, uploadId] of job.uploads.entries()) {
         if (lost()) {
           throw new JobStop('lease_lost');
@@ -221,8 +241,13 @@ export class ImportRunner {
         if (model === undefined) {
           throw new JobStop('import_unavailable');
         }
-        const texts = new Map(units.map((unit) => [refKey(unit.ref), unit.text]));
-        const items = await this.extractUnits(model, attempt, tally, store, units, draft, lost);
+        reading = {
+          index,
+          items: [],
+          texts: new Map(units.map((unit) => [refKey(unit.ref), unit.text])),
+        };
+        const { items } = reading;
+        await this.extractUnits(model, attempt, tally, store, units, items, draft, lost);
         for (const image of images) {
           if (lost()) {
             throw new JobStop('lease_lost');
@@ -234,16 +259,15 @@ export class ImportRunner {
             data: image.data,
           };
           const call = this.callFor(model, store, source);
-          if (!(await this.reserveCall(model, attempt, tally, call))) {
-            throw new JobStop('budget');
+          const reservation = await this.reserveCall(model, attempt, tally, call);
+          if (reservation !== 'reserved') {
+            this.stopLog(attempt, reservation, call, model, 'an image');
+            throw new JobStop(reservation);
           }
           items.push(...(await this.extractOne(model, attempt, tally, call, draft)));
         }
-        // What the model read waits for the merchant's tick, every strict value of it (5.5).
-        for (const item of items) {
-          const source = texts.get(refKey(item.sourceRef));
-          draft.rows.push({ item, accepted: {}, ...(source === undefined ? {} : { source }) });
-        }
+        draft.rows.push(...modelRows(reading));
+        reading = undefined;
       }
       if (lost()) {
         throw new JobStop('lease_lost');
@@ -258,23 +282,38 @@ export class ImportRunner {
       if (!(error instanceof JobStop)) {
         this.log(`import ${job.id} failed: ${error instanceof Error ? error.message : 'unknown'}`);
       }
-      if (reason !== 'lease_lost') {
+      const read = draft.rows.length + (reading?.items.length ?? 0);
+      if (reason === 'lease_lost') {
+        return;
+      }
+      if (PARTIAL_STOPS.includes(reason) && reading !== undefined && read > 0) {
+        // Rows from paid calls are not lost: what was read waits for review, the rest is marked.
         await this.deps.imports.finish(job, holder, {
-          status: 'failed',
-          error: reason,
+          status: 'ready',
+          draft: partialDraft(draft, reading, reason, job.uploads.length),
           cost: tally.spent.toString(),
         });
+        return;
       }
+      await this.deps.imports.finish(job, holder, {
+        status: 'failed',
+        error: reason,
+        cost: tally.spent.toString(),
+      });
     } finally {
       lease.stop();
     }
   }
 
   /**
-   * A file part's text units, `UNITS_PER_CALL` a call (5.8): a call whose full estimate does not
-   * fit what is left of the job's cap or the store's job budget is built again for half as many
-   * units, and later calls of the part keep that smaller size; only a single unit that does not
-   * fit stops the job with `budget`. The items of every call.
+   * A file's text units, `UNITS_PER_CALL` a call at most (5.8), each call's items added to `items`
+   * as it answers. A call whose full estimate does not fit is built again for half as many units
+   * (no call is made); an answer cut at its token cap was paid for and its part is read again in
+   * halves, and the size never grows back to what was cut. After each call that answered, the
+   * size doubles back, up to `UNITS_PER_CALL` (or under the last cut size). A single unit that
+   * does not fit stops the job: `too_large` when it is above the import's whole cap (it never
+   * fits), `job_cap` or `budget` when it is above what is left; a single unit still cut fails the
+   * import (`extraction_failed`).
    */
   private async extractUnits(
     model: ImportModel,
@@ -282,11 +321,12 @@ export class ImportRunner {
     tally: { spent: Decimal },
     store: ImportStore,
     units: readonly TextUnit[],
+    items: DraftItem[],
     draft: ImportDraft,
     lost: () => boolean,
-  ): Promise<DraftItem[]> {
-    const items: DraftItem[] = [];
+  ): Promise<void> {
     let size = UNITS_PER_CALL;
+    let ceiling = UNITS_PER_CALL;
     let start = 0;
     while (start < units.length) {
       if (lost()) {
@@ -294,16 +334,61 @@ export class ImportRunner {
       }
       const part = units.slice(start, start + size);
       const call = this.callFor(model, store, { kind: 'text', units: part });
-      if (await this.reserveCall(model, attempt, tally, call)) {
-        items.push(...(await this.extractOne(model, attempt, tally, call, draft)));
-        start += part.length;
+      const reservation = await this.reserveCall(model, attempt, tally, call);
+      if (reservation === 'reserved') {
+        const read = await this.extractCut(model, attempt, tally, call, draft, part.length);
+        if (read === undefined) {
+          ceiling = Math.ceil(part.length / 2);
+          size = ceiling;
+        } else {
+          items.push(...read);
+          start += part.length;
+          size = Math.min(ceiling, size * 2);
+        }
       } else if (part.length > 1) {
         size = Math.ceil(part.length / 2);
       } else {
-        throw new JobStop('budget');
+        this.stopLog(attempt, reservation, call, model, 'a text unit');
+        throw new JobStop(reservation);
       }
     }
-    return items;
+  }
+
+  /**
+   * One reserved call of `units` text units: its items, or undefined when its answer was cut at
+   * its token cap and the part can be read in halves (the call is charged either way).
+   */
+  private async extractCut(
+    model: ImportModel,
+    attempt: ImportAttempt,
+    tally: { spent: Decimal },
+    call: ExtractionCall,
+    draft: ImportDraft,
+    units: number,
+  ): Promise<DraftItem[] | undefined> {
+    try {
+      return await this.extractOne(model, attempt, tally, call, draft);
+    } catch (error) {
+      if (!(error instanceof ExtractionCutError) || units === 1) {
+        throw error;
+      }
+      return undefined;
+    }
+  }
+
+  /** Log why a single unit or an image could not be reserved, when it never fits (`too_large`). */
+  private stopLog(
+    attempt: ImportAttempt,
+    reason: ReserveStop,
+    call: ExtractionCall,
+    model: ImportModel,
+    what: string,
+  ): void {
+    if (reason === 'too_large') {
+      this.log(
+        `import ${attempt.jobId}: ${what} estimated at ${call.estimate} is above the import's cap ${model.maxUsd}`,
+      );
+    }
   }
 
   private callFor(model: ImportModel, store: ImportStore, source: ExtractionInput): ExtractionCall {
@@ -317,25 +402,30 @@ export class ImportRunner {
   }
 
   /**
-   * Reserve a call's full estimate (5.8): false, nothing reserved, when it is above what is left
-   * of the job's cap or does not fit the store's job budget (the caller then makes the call
-   * smaller); a job whose cap is spent stops with `budget`.
+   * Reserve a call's full estimate (5.8), or why nothing was reserved: its estimate is above the
+   * import's whole cap (`too_large`), above what is left of it (`job_cap`), or does not fit the
+   * store's job budget (`budget`). The caller then makes the call smaller, or stops.
    */
   private async reserveCall(
     model: ImportModel,
     attempt: ImportAttempt,
     tally: { spent: Decimal },
     call: ExtractionCall,
-  ): Promise<boolean> {
-    const capLeft = new Decimal(model.maxUsd).minus(tally.spent);
-    if (capLeft.lessThanOrEqualTo(0)) {
-      throw new JobStop('budget');
+  ): Promise<'reserved' | ReserveStop> {
+    if (call.estimate.greaterThan(model.maxUsd)) {
+      return 'too_large';
     }
-    if (call.estimate.greaterThan(capLeft)) {
-      return false;
+    if (call.estimate.greaterThan(new Decimal(model.maxUsd).minus(tally.spent))) {
+      return 'job_cap';
     }
     const now = this.now();
-    return this.deps.jobs.reserve(attempt, call.estimate.toString(), now + IMPORT_LEASE_SECS, now);
+    const reserved = await this.deps.jobs.reserve(
+      attempt,
+      call.estimate.toString(),
+      now + IMPORT_LEASE_SECS,
+      now,
+    );
+    return reserved ? 'reserved' : 'budget';
   }
 
   /**
@@ -420,4 +510,33 @@ export class ImportRunner {
       return { item, accepted };
     });
   }
+}
+
+/** What the model read from a file, for review: every strict value waits for the merchant's tick (5.5). */
+function modelRows(reading: { items: DraftItem[]; texts: Map<string, string> }): DraftRow[] {
+  return reading.items.map((item) => {
+    const source = reading.texts.get(refKey(item.sourceRef));
+    return { item, accepted: {}, ...(source === undefined ? {} : { source }) };
+  });
+}
+
+/**
+ * A draft kept when the import stopped part way (5.8): the rows read so far, the file being read
+ * marked with why it stopped, the files after it `not_read`.
+ */
+function partialDraft(
+  draft: ImportDraft,
+  reading: { index: number; items: DraftItem[]; texts: Map<string, string> },
+  reason: string,
+  uploads: number,
+): ImportDraft {
+  // The parser's `too_large` is a whole file: a page the model cannot take at once is its own.
+  const error = reason === 'too_large' ? 'page_too_large' : reason;
+  const files = draft.files.map((file) =>
+    file.index === reading.index ? { ...file, error } : file,
+  );
+  for (let index = reading.index + 1; index < uploads; index += 1) {
+    files.push({ index, units: 0, images: 0, error: 'not_read' });
+  }
+  return { rows: [...draft.rows, ...modelRows(reading)], dropped: draft.dropped, files };
 }

@@ -40,6 +40,10 @@ const WORST_FILE_SECS = 30;
 
 const FAILURES: Readonly<Record<string, string>> = {
   budget: 'This month’s import budget ran out. It starts again with your next billing month.',
+  job_cap:
+    'This import reached its own spending limit before it read anything. Import fewer or smaller files at a time.',
+  too_large:
+    'A page of this file is too large to read at once. Split the file or use smaller photos.',
   import_unavailable:
     'Reading photos, PDFs and spreadsheets is not available right now. An Askr CSV still imports.',
   extraction_failed: 'The files could not be read. Try clearer photos or another file.',
@@ -52,6 +56,13 @@ const FILE_ERRORS: Readonly<Record<string, string>> = {
   missing: 'was not found on the server any more. Start a new import with it.',
   too_many_pages: 'has more than 10 pages. Split it, or send the pages that list products.',
   too_large: 'is too large to read.',
+  page_too_large:
+    'has a page too large to read at once: the products before it were read. Split the file or use smaller photos.',
+  job_cap:
+    'was read only in part: this import reached its own spending limit. Apply what was read, or import the rest separately.',
+  budget:
+    'was read only in part: this month’s import budget ran out. Apply what was read, or import the rest next billing month.',
+  not_read: 'was not read: the import stopped before it. Import it separately.',
   timeout: 'took too long to read.',
   bad_type: 'is not a photo, PDF, spreadsheet or text file.',
 };

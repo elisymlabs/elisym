@@ -212,8 +212,9 @@ export class TranslationRunner {
    * One call for a batch, reserving its full estimate (what it can cost at most) and charged its
    * price, in full even above that estimate (only a real estimator miss, logged). A batch whose
    * estimate does not fit what is left of the run's cap or the store's job budget is asked in
-   * halves; a single string that does not fit stops the run (`stopped`) and waits for a later
-   * one, it does not keep its source text. An answer cut at its token cap (F2) is asked again in
+   * halves; a single string that does not fit what is left stops the run (`stopped`) and waits
+   * for a later one, it does not keep its source text, but one whose estimate is above the run's
+   * whole cap (it never fits) keeps its source text, logged. An answer cut at its token cap (F2) is asked again in
    * halves within the run; a single string still cut keeps its source text, so it is not asked
    * (and paid for) again. A string never sent (number-heavy, holding a placeholder bracket, or
    * masking to numbers glued across an invisible character) keeps its source text up front, so a
@@ -264,10 +265,19 @@ export class TranslationRunner {
         now,
       ));
     if (!fits) {
-      if (batch.length === 1) {
-        return { texts, kept, stopped: true };
+      const [alone] = batch;
+      if (batch.length > 1 || alone === undefined) {
+        return this.inHalves(input, batch, texts, kept);
       }
-      return this.inHalves(input, batch, texts, kept);
+      if (call.estimate.greaterThan(model.maxUsd)) {
+        // Above the run's whole cap, it never fits: it keeps its source text, as a cut one does.
+        this.log(
+          `translation ${attempt.jobId}: a string estimated at ${call.estimate} is above the run's cap ${model.maxUsd}, kept in its source language`,
+        );
+        keepSource(batch, alone.id, texts, kept);
+        return { texts, kept, stopped: false };
+      }
+      return { texts, kept, stopped: true };
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
