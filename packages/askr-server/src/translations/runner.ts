@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   type LlmProvider,
   type ModelPrice,
@@ -32,6 +33,8 @@ const CHARS_PER_CALL = 12_000;
 const PLACEHOLDER_CHARS = 8;
 const STRING_CHARS = 70;
 const POLL_MS = 5_000;
+/** What a run logs when it fails because nothing it asked came back usable (5.8). */
+const NO_USABLE_LOG = 'no usable answer this run: the provider or model looks unavailable';
 
 export interface TranslationModel {
   provider: LlmProvider;
@@ -52,6 +55,20 @@ export interface TranslationRunnerDeps {
   renewMs?: number;
   now?: () => number;
   log?: (message: string) => void;
+  /**
+   * Which string of an unusable batch is asked alone first (the canary, 5.8): an index from the
+   * run's seed (its job id and start time) and the batch's size, taken modulo the size;
+   * `canaryIndex` by default (tests: deterministic).
+   */
+  canaryIndex?: (seed: string, size: number) => number;
+}
+
+/**
+ * The canary's index (5.8): pseudo-random from the run's seed, so successive runs (another start
+ * time) pick different strings of the same batch and a bad string can never block it forever.
+ */
+export function canaryIndex(seed: string, size: number): number {
+  return createHash('sha256').update(seed).digest().readUInt32BE(0) % size;
 }
 
 /** The storefront languages a config asks for, capped by the plan, never the catalog's own. */
@@ -75,10 +92,12 @@ export class TranslationRunner {
   private busy = false;
   private readonly now: () => number;
   private readonly log: (message: string) => void;
+  private readonly canaryIndex: (seed: string, size: number) => number;
 
   constructor(private readonly deps: TranslationRunnerDeps) {
     this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
     this.log = deps.log ?? (() => undefined);
+    this.canaryIndex = deps.canaryIndex ?? canaryIndex;
   }
 
   start(): void {
@@ -157,6 +176,7 @@ export class TranslationRunner {
     // A run's cap is its own: every run starts at spend 0, so a run with no paid progress spent its
     // whole cap on the call it stopped at and the cascade before it (the progress rule, 5.8).
     let progressed = false;
+    const state: RunState = { usableSeen: false, seed: `${job.id}:${this.now()}` };
     try {
       for (;;) {
         const catalog = this.deps.catalogFor(job.owner);
@@ -177,6 +197,7 @@ export class TranslationRunner {
           from: catalog.config.language,
           spending,
           lease,
+          run: state,
         });
         const wrote =
           !lease.lost() &&
@@ -217,9 +238,8 @@ export class TranslationRunner {
    * its cap (`unfit` 'cap') records the first sendable string of the call it stopped at in its
    * source language, logged. Paid progress is what a paid call brought: a translation, or a
    * string kept in its source language because its answer changed a number, was still cut at
-   * TRANSLATE_MAX_TOKENS, was dropped (F2), or was the model's own unusable answer with output
-   * tokens written (F3), and a
-   * string whose full-answer retry is above the run's whole cap (its cut call was paid). Records
+   * TRANSLATE_MAX_TOKENS, was dropped (F2), or came back unusable alone twice in a run that had a
+   * usable answer (F3), and a string whose full-answer retry is above the run's whole cap (its cut call was paid). Records
    * made for free do not count: a never-sent string, and one whose first call's estimate is above
    * the run's whole cap. Every run so makes progress, and what one string can cost is bounded by
    * one fresh run's cap: without it, the same cut cascade would be paid for on every run. The
@@ -264,12 +284,10 @@ export class TranslationRunner {
    * reservation. An answer that drops a string (its id missing, empty, or implausibly long) is
    * asked again later, but a single string dropped keeps its source text, logged, so it is not
    * paid for on every run, and a batch whose every string was dropped is asked in halves, down to
-   * single strings (F2). The model's own unusable answer (`TranslationUnusableError`: an answer
-   * that is not the JSON asked for, or a refusal, with output tokens written, so paid and the same
-   * on every run) is asked in halves under the breaker (`inHalves`) and a single string keeps its
-   * source text (F3); a provider glitch (no output tokens, an unknown or 'error' stop reason), a
-   * provider status, a network error or an abort fails the run, keeping nothing of that call, and
-   * the strings are asked again by a later run. `stopped`: the cap, the budget or the lease ended the
+   * single strings (F2). An unusable answer (`TranslationUnusableError`: not the JSON asked for, or
+   * a refusal) is handled by `afterUnusable` (F3); a provider glitch (an unknown or 'error' stop
+   * reason), a provider status, a network error or an abort fails the run, keeping nothing of that
+   * call, and the strings are asked again by a later run. `stopped`: the cap, the budget or the lease ended the
    * run before every string was asked; what came back so far is still returned, with the error of
    * a half that failed after others answered.
    */
@@ -362,6 +380,8 @@ export class TranslationRunner {
       spending.spent = spending.spent.plus(charged);
     }
     if (result !== undefined) {
+      // A parsed answer, whatever it held: the model and the provider work in this run.
+      input.run.usableSeen = true;
       const answered = result;
       for (const [hash, text] of answered.texts) {
         texts.set(hash, text);
@@ -380,12 +400,7 @@ export class TranslationRunner {
       }
     }
     if (unusable !== undefined) {
-      if (input.probe === true) {
-        // Half of a batch that came back unusable: its sibling is asked before it is halved, so a
-        // systemic failure stops at the breaker (`inHalves`).
-        return { texts, kept, stopped: false, paid: false, unusable: { batch, error: unusable } };
-      }
-      return this.afterUnusable(input, batch, texts, kept);
+      return this.afterUnusable(input, batch, unusable, texts, kept);
     }
     if (result !== undefined) {
       if (batch.length > 1) {
@@ -401,7 +416,13 @@ export class TranslationRunner {
     if (batch.length === 1) {
       if (input.fullAnswer !== true && (call.request?.maxTokens ?? 0) < TRANSLATE_MAX_TOKENS) {
         // A retry that does not fit stops the run as any call does (its `unfit` carried up).
-        const retried = await this.translateBatch({ ...input, batch, fullAnswer: true });
+        // An unusable retry starts its own count of unusable answers in a row (`afterUnusable`).
+        const retried = await this.translateBatch({
+          ...input,
+          batch,
+          fullAnswer: true,
+          unusableOnce: false,
+        });
         for (const [hash, text] of retried.texts) {
           texts.set(hash, text);
         }
@@ -420,55 +441,105 @@ export class TranslationRunner {
   }
 
   /**
-   * A batch the model answered unusably (F3, `TranslationUnusableError`, paid: it wrote output
-   * tokens): a single string keeps its source text, logged, so it is not paid for on every run;
-   * a larger batch is asked in halves under the breaker (`inHalves`).
+   * A call that came back unusable (F3, `TranslationUnusableError`): the model's own answer to
+   * these strings, or a systemic failure (the model or the provider answers nothing usable). The
+   * run tells them apart by `usableSeen`, whether any call of this run had a parsed answer:
+   * - a batch of more than one string, once a call answered, is asked in halves;
+   * - a batch of more than one string before any call answered asks one of its strings alone
+   *   first (`withCanary`);
+   * - a single string, once a call answered, is asked alone once more right away (one extra call,
+   *   under its own reservation, so the normal unfit rules apply), and kept in its source
+   *   language, logged and paid progress, only when that answer is unusable too: a one-off bad
+   *   answer is so translated, not kept;
+   * - a single string before any call answered fails the run, keeping nothing: the canary, or a
+   *   lone missing string, is no evidence the model works. A lone string the model cannot
+   *   translate is so asked again by each run (about one call a day) until another string gives
+   *   that evidence or the merchant types their own text.
    */
   private async afterUnusable(
     input: BatchInput,
     batch: readonly TranslationSource[],
+    error: TranslationUnusableError,
     texts: Map<string, string>,
     kept: Set<string>,
   ): Promise<BatchOutcome> {
     const [first] = batch;
     if (batch.length > 1 || first === undefined) {
-      return this.inHalves(input, batch, texts, kept, true);
+      if (input.run.usableSeen) {
+        return this.inHalves(input, batch, texts, kept);
+      }
+      return this.withCanary(input, batch, texts, kept);
+    }
+    if (!input.run.usableSeen) {
+      this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
+      throw error;
+    }
+    if (input.unusableOnce !== true) {
+      const again = await this.translateBatch({ ...input, batch, unusableOnce: true });
+      for (const [hash, text] of again.texts) {
+        texts.set(hash, text);
+      }
+      for (const hash of again.kept) {
+        kept.add(hash);
+      }
+      return { ...again, texts, kept };
     }
     this.log(
-      `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for is kept in its source language`,
+      `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for, asked alone twice, is kept in its source language`,
     );
     keepSource(batch, first.id, texts, kept);
     return { texts, kept, stopped: false, paid: true };
   }
 
   /**
+   * An unusable batch before any call of the run answered (`afterUnusable`): one of its strings,
+   * the canary, picked pseudo-randomly from the run's seed (`canaryIndex`), is asked alone. An
+   * unusable canary fails the run (a systemic failure costs at most 2 calls a run), keeping
+   * nothing of this cascade; one that answers is stored and the rest is asked in halves. Since the
+   * canary changes from run to run, bad strings only delay a batch, never block it.
+   */
+  private async withCanary(
+    input: BatchInput,
+    batch: readonly TranslationSource[],
+    texts: Map<string, string>,
+    kept: Set<string>,
+  ): Promise<BatchOutcome> {
+    const canary = batch[this.canaryIndex(input.run.seed, batch.length) % batch.length];
+    if (canary === undefined) {
+      return this.inHalves(input, batch, texts, kept);
+    }
+    const asked = await this.translateBatch({ ...input, batch: [canary] });
+    for (const [hash, text] of asked.texts) {
+      texts.set(hash, text);
+    }
+    for (const hash of asked.kept) {
+      kept.add(hash);
+    }
+    if (asked.stopped) {
+      return { ...asked, texts, kept };
+    }
+    const rest = batch.filter((source) => source.id !== canary.id);
+    const after = await this.inHalves(input, rest, texts, kept);
+    return { ...after, paid: asked.paid || after.paid };
+  }
+
+  /**
    * Ask a batch again in two halves, one after the other, adding what each brings to `texts` and
    * `kept`; stops at the first half that stops (its error, if any, carried after what came back).
    * `paid` when either half brought paid progress.
-   *
-   * After an unusable answer (`afterUnusable`), the breaker: each half is asked once without
-   * halving it on its own unusable answer, and only once the other half answered is an unusable
-   * half halved (or, alone, kept). Both unusable means the failure is systemic (the model or the provider answers nothing usable,
-   * whatever is asked): the run fails with the second half's error after at most 3 calls, keeping
-   * nothing from this cascade, and the strings are asked again by a later run. One deterministic
-   * bad string sits in one half, so the other half still answers and the unusable half is then
-   * halved down to that single string, which keeps its source text. The trade-off: two bad strings
-   * split across the halves fail the run visibly, as every unusable answer did before F3.
    */
   private async inHalves(
     input: BatchInput,
     batch: readonly TranslationSource[],
     texts: Map<string, string>,
     kept: Set<string>,
-    afterUnusable = false,
   ): Promise<BatchOutcome> {
     const middle = Math.ceil(batch.length / 2);
     let paid = false;
-    let pending: readonly TranslationSource[] | undefined;
     for (const half of [batch.slice(0, middle), batch.slice(middle)]) {
       let part: BatchOutcome;
       try {
-        part = await this.translateBatch({ ...input, batch: half, probe: afterUnusable });
+        part = await this.translateBatch({ ...input, batch: half });
       } catch (error) {
         // The halves already answered were paid for: they are still stored before the job fails.
         return { texts, kept, stopped: true, paid, error };
@@ -484,26 +555,6 @@ export class TranslationRunner {
         // The half's `unfit` and `stalled` (the call it stopped at) and its error are carried up.
         return { ...part, texts, kept, stopped: true, paid };
       }
-      if (part.unusable !== undefined) {
-        if (pending !== undefined) {
-          this.log(
-            `translation ${input.attempt.jobId}: both halves of an unusable batch came back unusable, failing the run`,
-          );
-          throw part.unusable.error;
-        }
-        pending = part.unusable.batch;
-      }
-    }
-    if (pending !== undefined) {
-      // The other half answered: this half's unusable answer is its own, halved from here.
-      let part: BatchOutcome;
-      try {
-        part = await this.afterUnusable(input, pending, texts, kept);
-      } catch (error) {
-        // The other half was paid for and answered: it is still stored before the job fails.
-        return { texts, kept, stopped: true, paid, error };
-      }
-      return { ...part, paid: paid || part.paid };
     }
     return { texts, kept, stopped: false, paid };
   }
@@ -518,11 +569,17 @@ interface BatchInput {
   lease: { lost: () => boolean };
   /** A single string cut once, asked again at TRANSLATE_MAX_TOKENS (F2). */
   fullAnswer?: boolean;
-  /**
-   * A half asked under the breaker (`inHalves`): an unusable answer comes back as `unusable`,
-   * neither halved nor kept.
-   */
-  probe?: boolean;
+  /** A single string asked alone again right after an unusable answer (`afterUnusable`). */
+  unusableOnce?: boolean;
+  run: RunState;
+}
+
+/** What a run knows across its calls (5.8). */
+interface RunState {
+  /** A call of this run had a parsed answer: the model and the provider work. */
+  usableSeen: boolean;
+  /** The job id and the run's start time: picks the canary (`canaryIndex`). */
+  seed: string;
 }
 
 /**
@@ -539,8 +596,8 @@ interface BatchOutcome {
   /**
    * A paid call brought progress (the progress rule, 5.8): a translation, or a string kept in its
    * source language because its answer changed a number, was still cut at TRANSLATE_MAX_TOKENS,
-   * was dropped or was the model's own unusable answer (`TranslationUnusableError`, which requires
-   * output tokens, so the call was really paid for), or because its full-answer retry (after a
+   * was dropped, or came back unusable alone twice in a run that had a usable answer
+   * (`afterUnusable`), or because its full-answer retry (after a
    * paid cut call) is above the run's whole cap. Never-sent strings and strings whose first call
    * is above the run's whole cap are recorded for free: they do not count.
    */
@@ -558,11 +615,6 @@ interface BatchOutcome {
   stalled?: TranslationSource;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
   error?: unknown;
-  /**
-   * A half asked under the breaker (`probe`) came back unusable: its sendable strings, neither
-   * halved nor kept yet, and the error to fail the run with when its sibling does too.
-   */
-  unusable?: { batch: readonly TranslationSource[]; error: TranslationUnusableError };
 }
 
 /** Record a batch string as its own translation, kept in the source language (7). */

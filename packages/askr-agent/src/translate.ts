@@ -134,12 +134,13 @@ export class TranslationCutError extends LlmError {
 }
 
 /**
- * The model's own answer that cannot be used (F3): it answered (an answer stop reason) but not
- * with the JSON asked for, or it declined (a refusal or a content filter), and in both cases it
- * wrote output tokens, so the call was really paid for and the same strings would come back the
- * same on every run. A provider glitch (no output tokens, a stop reason not known yet, 'unknown',
- * OpenRouter's 'error') is a plain LlmError instead: the run fails and the strings are asked
- * again.
+ * An answer that cannot be used (F3): an answer stop reason whose text is not the JSON asked for,
+ * or a refusal or a content filter, whatever its output tokens. It may be the model's own answer
+ * to these strings (the same on every run) or a systemic failure (the model or the provider
+ * answers nothing usable, whatever is asked): the runner tells them apart by whether another call
+ * of the same run answered (5.8), not by the token count. Any other stop reason ('unknown',
+ * OpenRouter's 'error', one not known yet) is a plain LlmError instead: the run fails and the
+ * strings are asked again.
  */
 export class TranslationUnusableError extends LlmError {
   constructor(message: string, cost: Decimal) {
@@ -367,12 +368,11 @@ export function smallestTranslationEstimate(price: ModelPrice): Decimal {
  * `keptSource`, as is a source holding a placeholder bracket itself (never sent: its numbers
  * could not be told apart), too number-heavy to send (F3), or masking to numbers glued across an
  * invisible character (round 13 F1). With nothing left to send, no call is made. An answer cut
- * at its token cap throws a TranslationCutError; the model's own unusable answer (an answer stop
- * reason with text that is not the JSON asked for, or a refusal or content filter, with output
- * tokens written) a TranslationUnusableError, which the runner treats as an answer that dropped
- * every string; any other stop reason ('unknown', 'error', one not known yet) or an answer with no
- * output tokens is a provider glitch, a plain LlmError that fails the run. Each carries the call's
- * cost.
+ * at its token cap throws a TranslationCutError; an unusable answer (an answer stop reason with
+ * text that is not the JSON asked for, or a refusal or content filter, whatever its output tokens)
+ * a TranslationUnusableError, which the runner asks again in smaller calls or fails the run on
+ * (5.8); any other stop reason ('unknown', 'error', one not known yet) is a provider glitch, a
+ * plain LlmError that fails the run. Each carries the call's cost.
  */
 export async function translateStrings(input: {
   call: TranslationCall;
@@ -393,8 +393,7 @@ export async function translateStrings(input: {
   if (TRUNCATED_STOP_REASONS.includes(response.stopReason)) {
     throw new TranslationCutError(response.stopReason, cost);
   }
-  const wrote = response.usage.outputTokens > 0;
-  if (DECLINED_STOP_REASONS.includes(response.stopReason) && wrote) {
+  if (DECLINED_STOP_REASONS.includes(response.stopReason)) {
     throw new TranslationUnusableError(`translation declined: ${response.stopReason}`, cost);
   }
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
@@ -402,11 +401,7 @@ export async function translateStrings(input: {
   }
   const answer = AnswerSchema.safeParse(answerJson(response.text));
   if (!answer.success) {
-    const message = 'translation answer is not the JSON asked for';
-    if (wrote) {
-      throw new TranslationUnusableError(message, cost);
-    }
-    throw new LlmError(message, undefined, cost);
+    throw new TranslationUnusableError('translation answer is not the JSON asked for', cost);
   }
   for (const [id, text] of Object.entries(answer.data.translations)) {
     const source = asked.get(id);

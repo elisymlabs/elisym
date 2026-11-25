@@ -702,12 +702,17 @@ describe('translateStrings, unusable answers (F1)', () => {
       (error: unknown) => error,
     );
 
-  it("throws a TranslationUnusableError only for the model's own paid answer", async () => {
+  it('throws a TranslationUnusableError for an answer not in the JSON asked for or a refusal, whatever its output tokens', async () => {
     const cases: [string, string, number][] = [
       ['no json', 'end_turn', 1],
+      ['no json', 'end_turn', 0],
+      ['', 'end_turn', 0],
       ['no json', 'stop', 500],
       ['', 'refusal', 1],
+      ['', 'refusal', 0],
+      ['{"translations": {"a": "Suppe"}}', 'refusal', 500],
       ['I cannot help', 'content_filter', 500],
+      ['', 'content_filter', 0],
     ];
     for (const [text, stop, outputTokens] of cases) {
       const error = await run(text, stop, outputTokens);
@@ -717,12 +722,10 @@ describe('translateStrings, unusable answers (F1)', () => {
     }
   });
 
-  it('throws a plain LlmError for a provider glitch: no output tokens or a stop reason not an answer', async () => {
+  it('throws a plain LlmError for a provider glitch: a stop reason neither an answer, a cut nor a refusal', async () => {
     const cases: [string, string, number][] = [
-      ['no json', 'end_turn', 0],
-      ['', 'refusal', 0],
-      ['', 'content_filter', 0],
       ['', 'unknown', 0],
+      ['{"translations": {"a": "Suppe"}}', 'unknown', 0],
       ['no json', 'unknown', 500],
       ['', 'error', 500],
       ['{"translations": {"a": "Suppe"}}', 'pause_turn', 500],
