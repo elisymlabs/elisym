@@ -784,6 +784,24 @@ describe('translations (7, m7, F12)', () => {
     expect(saved[0]).toEqual(['de', kept.hash, '5 Unzen']);
   });
 
+  it('a kept source text the merchant has translated shows their text and no kept note (round 5 F7)', async () => {
+    const kept = {
+      hash: 'd'.repeat(64),
+      text: '5 oz',
+      machine: '5 oz',
+      keptSource: true as const,
+      override: '5 Unzen',
+    };
+    const { api } = translationsApi([kept]);
+    mounted = await mount(<TranslationsSection storefront={api} config={config} />);
+    const { container } = mounted;
+    await settle(() => text(container).includes('5 oz'));
+    expect((byLabel(container, 'Translation of 5 oz') as HTMLInputElement).value).toBe('5 Unzen');
+    const row = container.querySelectorAll('li')[0];
+    expect(row?.textContent).not.toContain('kept in the source language');
+    expect(row?.textContent).not.toContain('machine translated');
+  });
+
   it('trims what is saved; clearing sends null, not an empty text', async () => {
     const { api, saved } = translationsApi([TEA]);
     mounted = await mount(<TranslationsSection storefront={api} config={config} />);

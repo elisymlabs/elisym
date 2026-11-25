@@ -753,6 +753,14 @@ function keyOf(title: string, topics: readonly string[]): string {
   return `${caseFold(title)}\n${caseFold(topics[0] ?? '')}`;
 }
 
+/** Whether two items share the case-folded (title, first topic) an import pairs by (5.4). */
+export function sameImportKey(
+  left: Pick<DraftItem, 'title' | 'topics'>,
+  right: Pick<DraftItem, 'title' | 'topics'>,
+): boolean {
+  return keyOf(left.title, left.topics) === keyOf(right.title, right.topics);
+}
+
 /**
  * Pair the draft with the catalog (5.4, N17): an item that states its id (an Askr CSV) is that
  * product, or a new one under that id; otherwise an exact case-folded title within the same first
@@ -827,7 +835,8 @@ async function freeImportItemD(
 /**
  * A new `d` for draft row `index` the merchant made new by hand (5.4), picked as `planImport`
  * picks one: from the row's occurrence among the earlier draft items of its title and first topic
- * that state no id, up past every id in `taken` (the plan's, the catalog's, the ones written).
+ * that state no id, up past every id in `taken` (the server passes the plan's and the ones this
+ * Apply wrote, never the catalog's, so a re-Apply of the same draft picks the same id).
  */
 export async function freshImportItemD(
   draft: readonly Pick<DraftItem, 'd' | 'title' | 'topics'>[],

@@ -93,6 +93,7 @@ async function admin(options: { loaded?: boolean; schema?: EffectiveFieldSchema 
     images?: string[];
     hidden?: boolean;
     currency?: string;
+    createdAt?: number;
   }) => {
     const event = finalizeEvent(
       buildCatalogItemEvent({
@@ -102,7 +103,7 @@ async function admin(options: { loaded?: boolean; schema?: EffectiveFieldSchema 
         price: { amount: '4', currency: fields.currency ?? 'USD' },
         images: fields.images ?? [],
         ...(fields.hidden === true ? { visibility: 'hidden' as const } : {}),
-        createdAt: NOW - 40,
+        createdAt: fields.createdAt ?? NOW - 40,
       }),
       store.catalogSecret,
     );
@@ -338,6 +339,124 @@ describe('reviewing and applying an import (5.4)', () => {
           unchanged: [],
         },
       },
+    });
+  });
+
+  it('a re-Apply after a failed or partial publish picks the same id for a row made new by hand: no second product (round 5 F2)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte' });
+    const id = await ready([row('Latte')]);
+    const apply = async () =>
+      call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [{ index: 0, match: null }],
+        dryRun: true,
+      });
+    const fresh = await importItemD('Latte', '', 0);
+    expect(await apply()).toEqual({
+      status: 200,
+      body: { diff: { created: [fresh], updated: [], hidden: [], unchanged: [] } },
+    });
+    // The first Apply published its new product, then the sync failed: the draft stays ready.
+    listing({ d: fresh, title: 'latte ', createdAt: NOW - 10 });
+    expect(await apply()).toEqual({
+      status: 200,
+      body: { diff: { created: [], updated: [fresh], hidden: [], unchanged: [] } },
+    });
+  });
+
+  it('several rows of one title made new by hand never overwrite each other on a retry (round 5 F2)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte-a', title: 'Latte', createdAt: NOW - 40 });
+    listing({ d: 'latte-b', title: 'Latte', createdAt: NOW - 39 });
+    const id = await ready([row('Latte', { price: '5' }), row('Latte', { price: '6' })]);
+    const apply = async () =>
+      (
+        await call('POST', `/v1/admin/imports/${id}/apply`, {
+          rows: [
+            { index: 0, match: null },
+            { index: 1, match: null },
+          ],
+          dryRun: true,
+        })
+      ).body;
+    const first = await importItemD('Latte', '', 0);
+    const second = await importItemD('Latte', '', 1);
+    expect(await apply()).toEqual({
+      diff: { created: [first, second], updated: [], hidden: [], unchanged: [] },
+    });
+    // Only the first row's product was published: the second is still created, under its id.
+    listing({ d: first, title: 'Latte', createdAt: NOW - 10 });
+    expect(await apply()).toEqual({
+      diff: { created: [second], updated: [first], hidden: [], unchanged: [] },
+    });
+    listing({ d: second, title: 'Latte', createdAt: NOW - 9 });
+    expect(await apply()).toEqual({
+      diff: { created: [], updated: [first, second], hidden: [], unchanged: [] },
+    });
+  });
+
+  it('a fresh id K lists for another product is refused, never written over it (round 5 F2, F3)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte' });
+    // The product an earlier import created as Latte, renamed since.
+    listing({ d: await importItemD('Latte', '', 0), title: 'Mocha' });
+    const id = await ready([row('Latte')]);
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [{ index: 0, match: null }],
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: 400,
+      body: { error: 'import_rows', problems: [{ index: 0, error: 'd_taken' }] },
+    });
+  });
+
+  it('a fresh id steps past an id a later row states, and past ids written in this Apply (round 5 F4)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte-a', title: 'Latte', createdAt: NOW - 40 });
+    listing({ d: 'latte-b', title: 'Latte', createdAt: NOW - 39 });
+    const stated = await importItemD('Latte', '', 0);
+    const id = await ready([row('Latte'), row('Latte'), row('Latte', { d: stated })]);
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [
+          { index: 0, match: null },
+          { index: 1, match: null },
+        ],
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: 200,
+      body: {
+        diff: {
+          // Row 0 steps past the stated id onto row 1's first one; row 1 steps past it in turn.
+          created: [await importItemD('Latte', '', 1), await importItemD('Latte', '', 2), stated],
+          updated: [],
+          hidden: [],
+          unchanged: [],
+        },
+      },
+    });
+  });
+
+  it('a row the plan already makes new keeps the plan id when made new by hand (round 5 F5)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte' });
+    const id = await ready([row('Latte'), row('Latte')]);
+    const planned = await importItemD('Latte', '', 1);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
+      { kind: 'update', d: 'latte' },
+      { kind: 'new', d: planned },
+    ]);
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [{ index: 1, match: null }],
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: 200,
+      body: { diff: { created: [planned], updated: ['latte'], hidden: [], unchanged: [] } },
     });
   });
 

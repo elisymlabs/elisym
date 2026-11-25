@@ -26,6 +26,7 @@ import {
   parseConfig,
   planImport,
   removePolicy,
+  sameImportKey,
   setPolicy,
   syncCatalog,
 } from '@elisym/askr';
@@ -1280,15 +1281,18 @@ export function createAdminApi(
       }
       let action: ImportAction | undefined = planned[index];
       if (choice?.match === null) {
-        // An update made new by hand gets a fresh id no planned row, listing or written row
-        // holds; a row the plan already makes new keeps the plan's id.
+        // An update made new by hand gets an id no planned or written row holds, picked from the
+        // draft alone so a re-Apply after a failed or partial publish picks the same one. Listed
+        // already for this row's title and first topic, it is that earlier write: updated in
+        // place, never created twice. A row the plan already makes new keeps the plan's id.
         if (action?.kind !== 'new') {
-          const taken = new Set([
-            ...planned.map((plannedAction) => plannedAction.d),
-            ...listings.items.keys(),
-            ...written,
-          ]);
-          action = { kind: 'new', d: await freshImportItemD(draftItems, index, taken) };
+          const taken = new Set([...planned.map((plannedAction) => plannedAction.d), ...written]);
+          const d = await freshImportItemD(draftItems, index, taken);
+          const earlier = listings.items.get(d);
+          action =
+            earlier !== undefined && sameImportKey(earlier, row.item)
+              ? { kind: 'update', d }
+              : { kind: 'new', d };
         }
       } else if (choice?.match !== undefined) {
         action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;
@@ -1318,9 +1322,9 @@ export function createAdminApi(
         continue;
       }
       if (action.kind === 'new' && listings.items.has(action.d)) {
-        // A new product is never written over one K already lists (it would lose its images).
-        // planImport and freshImportItemD never pick a listed id today: this is the one check
-        // right before the write, kept so a change to either cannot cost a product its data.
+        // A new product is never written over one K already lists (it would lose its images):
+        // a fresh id for a row made new by hand that K lists for another product (renamed since
+        // its import, say) lands here, as would a change to planImport that picked a listed id.
         problems.push({ index, error: 'd_taken' });
         continue;
       }
@@ -1592,8 +1596,7 @@ export function createAdminApi(
     } catch (error) {
       return json({ error: 'publish_refused', message: errorText(error) }, 409);
     }
-    // Only a published schema unstricts, in a short transaction under the store's schema lock;
-    // the store reloads once it committed.
+    // Only a published schema unstricts, in a short transaction under the store's schema lock.
     const written = await storefront.directory.withSchemaLock(store.owner, (tx) =>
       storefront.directory.unstrict(store.owner, request.unstrict ?? [], tx),
     );

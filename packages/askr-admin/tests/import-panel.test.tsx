@@ -533,6 +533,55 @@ describe('the import panel (5)', () => {
     await settle(() => textOf(container).includes('2 products read'));
   });
 
+  it('a read of the last import that lands after a new one began shows nothing of it (round 5 F6)', async () => {
+    const NEXT_ID = 'n'.repeat(24);
+    let staleReads = 0;
+    let settleStale: (view: ImportView) => void = () => undefined;
+    const stale = new Promise<ImportView>((resolve) => {
+      settleStale = resolve;
+    });
+    const appliedTo: { id: string; rows: ApplyRow[] }[] = [];
+    const { api } = fake([importView()], {
+      createImport: async () => ({ id: NEXT_ID }),
+      import: async (id: string) => {
+        if (id === NEXT_ID) {
+          return importView({
+            id: NEXT_ID,
+            draft: { rows: [SCONE_ROW], dropped: 0, files: [] },
+            plan: [{ kind: 'new', d: 'imp-scone' }],
+          });
+        }
+        staleReads += 1;
+        if (staleReads === 1) {
+          throw new Error('offline');
+        }
+        return stale;
+      },
+      applyImport: async (id: string, rows: ApplyRow[]) => {
+        appliedTo.push({ id, rows });
+        return { started: true, syncId: SYNC_ID };
+      },
+    });
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => staleReads === 2);
+    // The retry of the last import is still on its way when the merchant starts over.
+    await click(buttonNamed(container, 'Start over'));
+    await paste(container, 'Scone 3');
+    await click(buttonNamed(container, 'Read these'));
+    await settle(() => textOf(container).includes('1 product read'));
+    await act(async () => {
+      settleStale(importView());
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(textOf(container)).toContain('1 product read');
+    expect(textOf(container)).not.toContain('2 products read');
+    await click(buttonNamed(container, 'Apply'));
+    expect(appliedTo).toHaveLength(1);
+    expect(appliedTo[0]?.id).toBe(NEXT_ID);
+    expect(appliedTo[0]?.rows.map((row) => row.index)).toEqual([0]);
+  });
+
   it('forgets an import the server no longer has', async () => {
     const { api } = fake([new ApiError(404, 'not_found')]);
     keepImportId(STORE, IMPORT_ID);

@@ -44,9 +44,10 @@ const DIGIT_RE = /^\p{Nd}$/u;
 /** A number in any script, and the word or sign right after it ("5 oz", "250g", "250 г", "50 %"). */
 const NUMBER_RE = /(\p{Nd}+)(?:[ \u00a0\u202f]?(%|°?\p{L}+))?/gu;
 /**
- * Unit tokens a number keeps as written (7): only these are checked, every other word after a
- * number ("Serves 2 to 4", "3 pcs", "1 in stock") is free to be translated. "in" (inch) is left
- * out: it reads as the English word far more often than as a unit.
+ * Unit tokens a number keeps as written (7), all in ASCII: only these are checked, and only for a
+ * target language written in Latin; every other word after a number ("Serves 2 to 4", "3 pcs",
+ * "1 in stock", "250 г") is free to be translated. "in" (inch) is left out: it reads as the
+ * English word far more often than as a unit.
  */
 const UNIT_TOKENS: ReadonlySet<string> = new Set([
   '%',
@@ -72,29 +73,6 @@ const UNIT_TOKENS: ReadonlySet<string> = new Set([
   'mm',
   'oz',
   'yd',
-  // NFKC folds the micro sign into the Greek mu.
-  '\u03bcg',
-]);
-const ASCII_RE = /^[\x20-\x7e°]*$/;
-/**
- * Localized unit words a translation may write for a unit token, by the token they stand for:
- * a word here is checked as that unit, so "5 oz" never becomes "5 кг".
- */
-const LOCALIZED_UNITS: ReadonlyMap<string, string> = new Map([
-  ['г', 'g'],
-  ['кг', 'kg'],
-  ['мг', 'mg'],
-  ['мкг', '\u03bcg'],
-  ['л', 'l'],
-  ['мл', 'ml'],
-  ['см', 'cm'],
-  ['мм', 'mm'],
-  ['м', 'm'],
-  ['км', 'km'],
-  // cspell:disable-next-line
-  ['ккал', 'kcal'],
-  ['кал', 'cal'],
-  ['кдж', 'kj'],
 ]);
 
 interface TextNumber {
@@ -131,11 +109,6 @@ function numbersOf(text: string): TextNumber[] {
   return numbers;
 }
 
-/** The unit token a lower-cased word after a number writes, a localized one included. */
-function unitOf(lower: string): string | undefined {
-  return UNIT_TOKENS.has(lower) ? lower : LOCALIZED_UNITS.get(lower);
-}
-
 /**
  * Whether a language is written in a script other than Latin, as its likely script says
  * ("ru" is Cyrillic). An unknown or malformed tag counts as Latin: the stricter reading.
@@ -150,25 +123,19 @@ function nonLatinScript(lang: string): boolean {
 }
 
 /**
- * Whether a number of the translation keeps the source's unit: the same token, or, for a target
- * language written in another script, a word in that script that is not another known unit
- * ("250 g" may become "250 г", never "250 кг"). Words after a number that are not units are free,
- * but a unit is never added where the source had none ("5 apples" never becomes "5 kg").
+ * Whether a number of the translation keeps the source's unit. A unit is checked in one case
+ * only: the source writes a unit token right after the number and the target language is
+ * written in Latin, so the translation must write the same token ("5 oz" never becomes "5 g").
+ * Any other word after a number, and any word for a target in another script, is free: a unit
+ * in another script cannot be told from an ordinary word ("С 1998 г.") without a table per
+ * language.
  */
 function sameUnit(source: TextNumber, translated: TextNumber, nonLatin: boolean): boolean {
   const unit = source.after.toLowerCase();
-  const after = translated.after.toLowerCase();
-  const written = unitOf(after);
-  if (!UNIT_TOKENS.has(unit)) {
-    return written === undefined;
-  }
-  if (after === unit) {
+  if (nonLatin || !UNIT_TOKENS.has(unit)) {
     return true;
   }
-  if (!nonLatin || ASCII_RE.test(after)) {
-    return false;
-  }
-  return written === undefined || written === unit;
+  return translated.after.toLowerCase() === unit;
 }
 
 /**
