@@ -9,6 +9,7 @@ import {
   extractItems,
   extractionMaxTokens,
   smallestExtractionEstimate,
+  smallestImageExtractionEstimate,
 } from '../src/extract';
 import {
   BLOCK_FRAME_TOKENS,
@@ -190,7 +191,7 @@ describe('one call estimate (5.8)', () => {
     expect(image.estimate.toString()).toBe(estimateTurnCost(image.request, PRICE).toString());
   });
 
-  it("a translation's answer cap follows its masked strings: 2 tokens a character + 64 a string, in [512, 8 000]", () => {
+  it("a translation's answer cap follows its masked strings: 4 tokens a character + 64 a string, in [512, 8 000]", () => {
     expect([TRANSLATE_MIN_TOKENS, TRANSLATE_MAX_TOKENS]).toEqual([512, 8_000]);
     expect(
       buildTranslationCall({
@@ -210,15 +211,52 @@ describe('one call estimate (5.8)', () => {
         { id: 'a', text: long },
         { id: 'b', text: 'Soup 5' },
       ]).request?.maxTokens,
-    ).toBe(2 * 300 + 64 + 2 * 10 + 64);
+    ).toBe(4 * 300 + 64 + 4 * 10 + 64);
     expect(translationMaxTokens(['x'.repeat(5_000)])).toBe(8_000);
     // A half of a batch has a smaller cap, so a smaller estimate.
-    const batch = Array.from({ length: 8 }, (_unused, index) => ({ id: `${index}`, text: long }));
+    const batch = Array.from({ length: 4 }, (_unused, index) => ({ id: `${index}`, text: long }));
     const whole = call(batch);
-    const half = call(batch.slice(0, 4));
-    expect(whole.request?.maxTokens).toBe(8 * (600 + 64));
-    expect(half.request?.maxTokens).toBe(4 * (600 + 64));
+    const half = call(batch.slice(0, 2));
+    expect(whole.request?.maxTokens).toBe(4 * (1_200 + 64));
+    expect(half.request?.maxTokens).toBe(2 * (1_200 + 64));
     expect(half.estimate.lessThan(whole.estimate)).toBe(true);
+    // Asked again in full (a cut single string), the cap is the ceiling, and so is the estimate.
+    const full = buildTranslationCall({
+      price: PRICE,
+      sources: [{ id: 'a', text: 'Soup' }],
+      from: 'en',
+      to: 'de',
+      fullAnswer: true,
+    });
+    if (full.request === undefined) {
+      throw new Error('a string to send makes a request');
+    }
+    expect(full.request.maxTokens).toBe(TRANSLATE_MAX_TOKENS);
+    expect(full.estimate.toString()).toBe(estimateTurnCost(full.request, PRICE).toString());
+  });
+
+  it("an extraction's unit counts as sent: cut at 4 000 characters and sanitized first", () => {
+    // 5 000 characters are sent as 4 000 (3 999 and an ellipsis).
+    expect(extraction([unit('x'.repeat(5_000))]).request.maxTokens).toBe(400 + 120 + 4_000);
+    // NFKC folds the ligature "ﬃ" (one character) to "ffi" (three); invisible characters go.
+    const folded = 'ﬃ'.repeat(1_000);
+    expect(extraction([unit(folded)]).request.maxTokens).toBe(400 + 120 + 3_000);
+    const invisible = 'a\u200b'.repeat(1_000);
+    expect(extraction([unit(invisible)]).request.maxTokens).toBe(400 + 120 + 1_000);
+  });
+
+  it('a cut single unit or image is asked again with its answer cap at 16 000', () => {
+    const again = buildExtractionCall({
+      price: PRICE,
+      source: { kind: 'text', units: [unit('Soup 5')] },
+      schema: SCHEMA,
+      language: 'en',
+      currency: 'USD',
+      fullAnswer: true,
+    });
+    expect(again.request.maxTokens).toBe(EXTRACT_MAX_TOKENS);
+    expect(again.estimate.greaterThan(extraction([unit('Soup 5')]).estimate)).toBe(true);
+    expect(again.estimate.toString()).toBe(estimateTurnCost(again.request, PRICE).toString());
   });
 
   it('the smallest call of each job, below any real one', () => {
@@ -235,6 +273,11 @@ describe('one call estimate (5.8)', () => {
       to: 'de',
     }).estimate;
     expect(translate.lessThan(one)).toBe(true);
+    // The smallest image call: its 6 000 image tokens and its 8 000 answer tokens.
+    const image = smallestImageExtractionEstimate(PRICE);
+    const floor = new Decimal(6_000).times('3.75').plus(new Decimal(8_000).times(15));
+    expect(image.greaterThan(floor.div(1_000_000))).toBe(true);
+    expect(image.greaterThan(extract)).toBe(true);
   });
 
   it('an extraction answer cut at its token cap throws an ExtractionCutError with its price', async () => {

@@ -133,14 +133,14 @@ function recordReservations(jobs: JobBudget): string[] {
 
 /**
  * The answer cap a translation request should carry (5.8), worked out apart from the code under
- * test: 2 tokens for each masked character sent and 64 for each string, between 512 and 8 000.
+ * test: 4 tokens for each masked character sent and 64 for each string, between 512 and 8 000.
  */
 function expectedMaxTokens(request: TurnRequest): number {
   const block = request.messages[0]?.content[0];
   const text = block?.type === 'text' ? block.text : '';
   const sources = JSON.parse(text.slice(text.indexOf('{'))) as Record<string, string>;
   const wanted = Object.values(sources).reduce(
-    (total, masked) => total + 2 * masked.length + 64,
+    (total, masked) => total + 4 * masked.length + 64,
     0,
   );
   return Math.min(8_000, Math.max(512, wanted));
@@ -423,7 +423,7 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
       throw new Error('no call');
     }
     // Worked out apart from the code: one token for each UTF-8 byte of the prompt, 16 a message
-    // and 8 a block (system, content and tool spec), plus the answer cap (2 tokens a masked
+    // and 8 a block (system, content and tool spec), plus the answer cap (4 tokens a masked
     // character and 64 a string, at least 512), at 1 USD a million each (input and cache write
     // cost the same here).
     expect(request.maxTokens).toBe(expectedMaxTokens(request));
@@ -634,19 +634,31 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect(Number((await data.job())?.cost)).toBe(0.0055);
   });
 
-  it('a single string still cut keeps its source text and is never asked again', async () => {
+  it('a single string still cut after its retry at 8 000 keeps its source text, logged, and is never asked again', async () => {
     const data = await setup([itemFor('a', 'Soup', 'Endless'), itemFor('b', 'Tea', '')]);
-    const provider = translator((asked) =>
-      Object.values(asked).includes('Endless') ? { stopReason: 'max_tokens' } : {},
-    );
+    const caps: number[] = [];
+    const provider = translator((asked, request) => {
+      caps.push(request.maxTokens);
+      return Object.values(asked).includes('Endless') ? { stopReason: 'max_tokens' } : {};
+    });
+    const logs: string[] = [];
     await data.runner(provider).enqueueFor(data.owner);
-    await data.runner(provider).tick();
+    await data.runner(provider, { log: (message) => logs.push(message) }).tick();
     expect(provider.asked).toEqual([
       ['Soup', 'Endless', 'Tea'],
       ['Soup', 'Endless'],
       ['Soup'],
       ['Endless'],
+      ['Endless'],
       ['Tea'],
+    ]);
+    // "Endless" alone is asked once more with its answer cap at 8 000.
+    expect(caps[4]).toBe(8_000);
+    expect(caps[3]).toBeLessThan(8_000);
+    expect(logs).toEqual([
+      expect.stringMatching(
+        /^translation .*: a string cut at its 8000-token answer cap is kept in its source language$/u,
+      ),
     ]);
     expect(
       await data.translations.lookup(data.owner, 'de', [
@@ -681,8 +693,8 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     );
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
-    // One call: "Endless" alone was cut, so it is not asked (and charged) again as a half.
-    expect(provider.asked).toEqual([['Endless']]);
+    // "Endless" alone was cut, so it is not asked again as a half: only once more at 8 000.
+    expect(provider.asked).toEqual([['Endless'], ['Endless']]);
     const hashes = [contentHash('Endless'), contentHash(heavy), contentHash('Box \u27e67\u27e7')];
     expect(await data.translations.lookup(data.owner, 'de', hashes)).toEqual(
       new Map([
@@ -694,22 +706,95 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     const listing = await data.translations.listing(data.owner, 'de');
     expect(listing).toHaveLength(3);
     expect(listing.every((entry) => entry.keptSource === true)).toBe(true);
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    const twoCalls = new Decimal(CALL_COST).times(2).toString();
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(twoCalls);
     expect((await data.job())?.status).toBe('done');
     expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
   });
 
-  it('a single string cut alone keeps its source text too', async () => {
+  it('a single string cut alone keeps its source text too, after its retry at 8 000', async () => {
     const data = await setup([itemFor('a', 'Soup', '')]);
     const provider = translator(() => ({ stopReason: 'length' }));
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
-    expect(provider.asked).toEqual([['Soup']]);
+    expect(provider.asked).toEqual([['Soup'], ['Soup']]);
     expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
       new Map([[contentHash('Soup'), 'Soup']]),
     );
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(
+      new Decimal(CALL_COST).times(2).toString(),
+    );
     expect((await data.job())?.status).toBe('done');
+  });
+
+  it('a single string cut at a cap already 8 000 is not asked again: it keeps its source text', async () => {
+    const long = 'word '.repeat(500).trim();
+    const data = await setup([itemFor('a', 'Soup', long)]);
+    const caps: number[] = [];
+    const provider = translator((asked, request) => {
+      caps.push(request.maxTokens);
+      return Object.values(asked).includes(long) ? { stopReason: 'max_tokens' } : {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Soup', long], ['Soup'], [long]]);
+    expect(caps).toEqual([8_000, 512, 8_000]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash(long)])).toEqual(
+      new Map([[contentHash(long), long]]),
+    );
+  });
+
+  it('a single string cut, then answering at 8 000 under its own reservation, is translated', async () => {
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const granted = recordReservations(data.jobs);
+    const provider = translator((_asked, request) =>
+      request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Soup'], ['Soup']]);
+    // The retry reserves its own estimate: 8 000 - 512 more answer tokens at 1 USD a million.
+    const [first, second] = granted;
+    if (first === undefined || second === undefined) {
+      throw new Error('two reservations');
+    }
+    expect(new Decimal(second).minus(first).toString()).toBe(
+      new Decimal(8_000 - 512).div(1_000_000).toString(),
+    );
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
+      new Map([[contentHash('Soup'), 'DE Soup']]),
+    );
+    expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).toBeUndefined();
+  });
+
+  it('a single string cut whose retry does not fit what is left waits for the next run, its source not kept', async () => {
+    const cut = (_asked: Record<string, string>, request: TurnRequest) =>
+      request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
+    // The retry's estimate, from a run with room for it.
+    const uncapped = await setup([itemFor('a', 'Soup', '')]);
+    const granted = recordReservations(uncapped.jobs);
+    const all = translator(cut);
+    await uncapped.runner(all).enqueueFor(uncapped.owner);
+    await uncapped.runner(all).tick();
+    const [, retry] = granted;
+    if (retry === undefined) {
+      throw new Error('no retry reserved');
+    }
+    // A cap holding the retry alone, but not after the cut call's 0.0011.
+    const cap = new Decimal(retry).plus('0.0005').toString();
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const provider = translator(cut);
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap }).tick();
+    expect(provider.asked).toEqual([['Soup']]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    // The next run asks it again.
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Soup'], ['Soup'], ['Soup']]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
+      new Map([[contentHash('Soup'), 'DE Soup']]),
+    );
   });
 
   it('stops at its cap between halves, storing what came back', async () => {

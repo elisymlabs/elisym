@@ -346,3 +346,4 @@ EXIF
 exceljs
 yauzl
 qrcode
+Sinhala

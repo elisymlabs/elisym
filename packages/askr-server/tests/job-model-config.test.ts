@@ -1,4 +1,8 @@
-import { smallestExtractionEstimate, smallestTranslationEstimate } from '@elisym/askr-agent';
+import {
+  smallestExtractionEstimate,
+  smallestImageExtractionEstimate,
+  smallestTranslationEstimate,
+} from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
 import { describe, expect, it } from 'vitest';
 import {
@@ -80,10 +84,13 @@ describe('the job model from the environment (5.3, 5.8)', () => {
       ASKR_IMPORT_PRICE_CACHE_WRITE: '6.25',
       ASKR_IMPORT_PRICE_OUTPUT: '25',
     };
-    const extraction = smallestExtractionEstimate(price);
+    // An import's floor is its smallest image call (6 000 image tokens, an 8 000 answer cap),
+    // above its smallest text call: a cap must read a photo, not only a line of text.
+    const extraction = smallestImageExtractionEstimate(price);
     const translation = smallestTranslationEstimate(price);
-    // At least the answer floors at the output price: 1 000 and 512 tokens at 25 a million.
-    expect(extraction.greaterThan('0.025')).toBe(true);
+    expect(extraction.greaterThan(smallestExtractionEstimate(price))).toBe(true);
+    // At least the answer caps at the output price: 8 000 and 512 tokens at 25 a million.
+    expect(extraction.greaterThan('0.2')).toBe(true);
     expect(translation.greaterThan('0.0128')).toBe(true);
     // The defaults hold one call at these prices.
     expect(jobModelFromEnv(env)).toMatchObject({ importMaxUsd: '0.5', translationMaxUsd: '0.2' });

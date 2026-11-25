@@ -637,7 +637,17 @@ describe('the import panel (5)', () => {
     [
       'failed on a page too large',
       importView({ status: 'failed', error: 'too_large', draft: null }),
-      'A page of this file is too large to read at once. Split the file or use smaller photos.',
+      'A page of this file is too large to read at once. Split the file into smaller parts.',
+    ],
+    [
+      'failed on a photo above its cap',
+      importView({ status: 'failed', error: 'image_too_large', draft: null }),
+      'This import’s limit is too low to read a photo. Ask the Askr operator.',
+    ],
+    [
+      'failed on a page still cut',
+      importView({ status: 'failed', error: 'page_cut', draft: null }),
+      'A page or photo holds more products than can be read at once.',
     ],
   ])('an import %s says so and starts over (F6)', async (_state, read, text) => {
     const { api } = fake([read]);
@@ -678,6 +688,7 @@ describe('the import panel (5)', () => {
         { index: 1, units: 0, images: 0, error: 'not_read' },
         { index: 2, units: 2, images: 0, error: 'budget' },
         { index: 3, units: 2, images: 0, error: 'page_too_large' },
+        { index: 4, units: 0, images: 1, error: 'image_too_large' },
       ],
     };
     const { api } = fake([importView({ draft })]);
@@ -689,7 +700,65 @@ describe('the import panel (5)', () => {
     );
     expect(textOf(container)).toContain('File 2 was not read: the import stopped before it.');
     expect(textOf(container)).toContain('File 3 was read only in part: this month');
-    expect(textOf(container)).toContain('File 4 has a page too large to read at once');
+    expect(textOf(container)).toContain(
+      'File 4 has a page too large to read at once, so some of its pages could not be read.',
+    );
+    expect(textOf(container)).toContain(
+      'File 5 was read only in part: this import’s limit is too low to read a photo. Ask the Askr operator.',
+    );
+  });
+
+  it.each(['page_too_large', 'image_too_large', 'job_cap', 'budget', 'not_read'])(
+    'a draft with a file marked %s cannot replace the whole catalog (5.8)',
+    async (error) => {
+      const draft = {
+        rows: [LATTE_ROW],
+        dropped: 0,
+        files: [{ index: 0, units: 3, images: 0, error }],
+      };
+      const { api, applied } = fake([importView({ draft })]);
+      keepImportId(STORE, IMPORT_ID);
+      const container = await panel(api);
+      await settle(() => textOf(container).includes('1 product read'));
+      const replace = box(container, 'Replace the whole catalog');
+      expect(replace.disabled).toBe(true);
+      expect(replace.checked).toBe(false);
+      expect(textOf(container)).toContain(
+        'This draft is partial: replacing the catalog would hide products it did not read.',
+      );
+      await click(buttonNamed(container, 'Apply'));
+      await settle(() => applied.length > 0);
+      expect(applied[0]?.replace).toBe(false);
+    },
+  );
+
+  it('a draft whose files were read whole, or not at all, can replace the catalog', async () => {
+    const draft = {
+      rows: [LATTE_ROW],
+      dropped: 0,
+      files: [
+        { index: 0, units: 3, images: 0 },
+        { index: 1, units: 0, images: 0, error: 'bad_type' },
+      ],
+    };
+    const { api } = fake([importView({ draft })]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('1 product read'));
+    expect(box(container, 'Replace the whole catalog').disabled).toBe(false);
+    expect(textOf(container)).not.toContain('This draft is partial');
+  });
+
+  it('says why the server refused to replace the catalog with a partial draft', async () => {
+    const { api } = fake([importView()], {
+      applyImport: async () => {
+        throw new ApiError(400, 'partial_replace');
+      },
+    });
+    const container = await readyPanel(api);
+    await click(box(container, 'Replace the whole catalog'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('This draft is partial'));
   });
 
   it('flags the rows Apply refused, by index (F7)', async () => {

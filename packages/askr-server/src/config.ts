@@ -10,6 +10,7 @@ import {
   createCascadeProvider,
   createOpenAiCompatibleProvider,
   smallestExtractionEstimate,
+  smallestImageExtractionEstimate,
   smallestTranslationEstimate,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
@@ -648,7 +649,7 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
     importMaxUsd: capHoldingOneCall(
       'ASKR_IMPORT_MAX_USD',
       env.ASKR_IMPORT_MAX_USD ?? DEFAULT_IMPORT_MAX_USD,
-      smallestExtractionEstimate(price),
+      smallestImportEstimate(price),
       'import',
     ),
     translationMaxUsd: capHoldingOneCall(
@@ -660,7 +661,18 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
   };
 }
 
-/** A per-job cap, refused when it cannot hold even the smallest call's estimate (5.8). */
+/** The smallest import call's estimate: the larger of the smallest text and image calls (5.8). */
+function smallestImportEstimate(price: ModelPrice): Decimal {
+  const text = smallestExtractionEstimate(price);
+  const image = smallestImageExtractionEstimate(price);
+  return image.greaterThan(text) ? image : text;
+}
+
+/**
+ * A per-job cap, refused when it cannot hold even the smallest call's estimate (5.8): for an
+ * import, the larger of the smallest text call and the smallest image call, so every photo and
+ * scanned page can be read at least at its first answer cap.
+ */
 function capHoldingOneCall(name: string, value: string, smallest: Decimal, kind: string): string {
   const cap = positiveUsd(name, value);
   if (new Decimal(cap).lessThan(smallest)) {

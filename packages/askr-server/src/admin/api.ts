@@ -46,6 +46,7 @@ import type { GatewayRequest } from '../gateway/gateway';
 import { BINARY_PATHS } from '../gateway/http';
 import { WindowLimiter, ipKey } from '../gateway/limits';
 import { type CatalogListings, catalogListings } from '../imports/listings';
+import { isPartialDraft } from '../imports/runner';
 import type { EncodedMedia, MediaDirectory } from '../media/media';
 import { MAX_PENDING_UPLOAD_BYTES, sniffUpload } from '../media/uploads';
 import { ParserBusyError } from '../parser/pool';
@@ -279,6 +280,8 @@ const DraftSchema = z.object({
   dropped: z.number(),
   files: z.array(z.unknown()),
 });
+/** The part of a draft's files Apply reads: why a file was read only in part, if it was. */
+const DraftFileErrorsSchema = z.array(z.object({ error: z.string().optional() }));
 const ApplyRequestSchema = z.object({
   rows: z
     .array(
@@ -1288,6 +1291,12 @@ export function createAdminApi(
     }
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
+    }
+    const fileErrors = DraftFileErrorsSchema.safeParse(draft.data.files);
+    if (parsed.data.replace === true && (!fileErrors.success || isPartialDraft(fileErrors.data))) {
+      // A draft that read only part of its files never replaces the catalog: that would hide
+      // every product it did not read (5.8).
+      return json({ error: 'partial_replace' }, 400);
     }
     // Every product K lists, hidden and other-currency ones included: a hidden product the draft
     // names is updated in place (and stays hidden), never republished whole as a new one (5.4).

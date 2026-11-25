@@ -162,7 +162,7 @@ async function admin(options: { loaded?: boolean; schema?: EffectiveFieldSchema 
   const upload = async () =>
     (await blobs.put(store.owner, 'upload', new TextEncoder().encode('x'), 'text/plain', NOW)).id;
   /** A ready import with these draft rows, as the runner leaves it. */
-  const ready = async (rows: Record<string, unknown>[]) => {
+  const ready = async (rows: Record<string, unknown>[], files: Record<string, unknown>[] = []) => {
     const created = await call('POST', '/v1/admin/imports', { uploads: [await upload()] });
     const job = await imports.claim(HOLDER, NOW);
     if (job === undefined) {
@@ -170,7 +170,7 @@ async function admin(options: { loaded?: boolean; schema?: EffectiveFieldSchema 
     }
     await imports.finish(job, HOLDER, {
       status: 'ready',
-      draft: { rows, dropped: 0, files: [] } as unknown as ImportDraft,
+      draft: { rows, dropped: 0, files } as unknown as ImportDraft,
       cost: '0',
     });
     return created.body.id as string;
@@ -273,6 +273,47 @@ describe('creating an import (5.1, R11)', () => {
 });
 
 describe('reviewing and applying an import (5.4)', () => {
+  it('a partial draft never replaces the whole catalog: 400 partial_replace; an upsert of it applies (5.8)', async () => {
+    const { listing, ready, call, status } = await admin();
+    listing({ d: 'tea', title: 'Tea' });
+    for (const error of ['page_too_large', 'image_too_large', 'job_cap', 'budget', 'not_read']) {
+      const id = await ready(
+        [row('Muffin')],
+        [
+          { index: 0, units: 1, images: 0 },
+          { index: 1, units: 2, images: 0, error },
+        ],
+      );
+      expect(
+        await call('POST', `/v1/admin/imports/${id}/apply`, {
+          rows: [],
+          replace: true,
+          dryRun: true,
+        }),
+      ).toEqual({ status: 400, body: { error: 'partial_replace' } });
+      expect(await status(id)).toBe('ready');
+      const upsert = await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [],
+        dryRun: true,
+      });
+      expect(upsert.status).toBe(200);
+      expect(upsert.body).toMatchObject({ diff: { hidden: [] } });
+      await call('POST', `/v1/admin/imports/${id}/discard`);
+    }
+    // A file the parser could not read at all is not a partial read: the draft can replace.
+    const whole = await ready(
+      [row('Muffin')],
+      [{ index: 0, units: 0, images: 0, error: 'bad_type' }],
+    );
+    const replaced = await call('POST', `/v1/admin/imports/${whole}/apply`, {
+      rows: [],
+      replace: true,
+      dryRun: true,
+    });
+    expect(replaced.status).toBe(200);
+    expect(replaced.body).toMatchObject({ diff: { hidden: expect.arrayContaining(['tea']) } });
+  });
+
   it('plans against every product K lists, hidden ones too, and updates a hidden one in place', async () => {
     const { listing, ready, call, published, settled, status } = await admin();
     listing({

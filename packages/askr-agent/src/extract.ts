@@ -30,7 +30,8 @@ const UNIT_CHARS = 4_000;
  * around the items plus, for each unit sent, a margin for an item's keys and confidences and one
  * token for each character of the unit (an answer copies titles, descriptions and evidence from
  * it); for an image, which cannot be split, a fixed cap that holds a dense menu page. Clamped to
- * [EXTRACT_MIN_TOKENS, EXTRACT_MAX_TOKENS].
+ * [EXTRACT_MIN_TOKENS, EXTRACT_MAX_TOKENS]. A single unit or an image cut at that cap is read once
+ * more at EXTRACT_MAX_TOKENS (`fullAnswer`): a dense page can hold hundreds of products.
  */
 const EXTRACT_BASE_TOKENS = 400;
 const EXTRACT_UNIT_TOKENS = 120;
@@ -174,6 +175,8 @@ interface ExtractionRequestInput {
   schema: EffectiveFieldSchema;
   language: string;
   currency: string;
+  /** The answer's token cap at EXTRACT_MAX_TOKENS, not from what the call reads (5.8). */
+  fullAnswer?: boolean;
 }
 
 /** A unit's text as the call sends it. */
@@ -224,7 +227,7 @@ function extractionRequest(input: ExtractionRequestInput): TurnRequest {
     messages: [{ role: 'user', content }],
     tools: [],
     toolChoice: 'none',
-    maxTokens: extractionMaxTokens(source),
+    maxTokens: input.fullAnswer === true ? EXTRACT_MAX_TOKENS : extractionMaxTokens(source),
   };
 }
 
@@ -239,9 +242,9 @@ export interface ExtractionCall {
 
 /**
  * One extraction call and what it can cost at most, in USD (5.8): the request is built here once,
- * its answer's token cap from what it reads (`extractionMaxTokens`), and `extractItems` sends
- * exactly it, so the reservation is the price of the request sent. The import reserves the
- * estimate before the call.
+ * its answer's token cap from what it reads (`extractionMaxTokens`, or EXTRACT_MAX_TOKENS with
+ * `fullAnswer`), and `extractItems` sends exactly it, so the reservation is the price of the
+ * request sent. The import reserves the estimate before the call.
  */
 export function buildExtractionCall(
   input: ExtractionRequestInput & { price: ModelPrice },
@@ -264,6 +267,21 @@ export function smallestExtractionEstimate(price: ModelPrice): Decimal {
   return buildExtractionCall({
     price,
     source: { kind: 'text', units: [{ ref: { kind: 'row', file: 0, row: 0 }, text: '' }] },
+    schema: { fields: [], undefinedStrict: [] },
+    language: '',
+    currency: '',
+  }).estimate;
+}
+
+/**
+ * The estimate of the smallest image extraction call there can be at these prices (5.8): one
+ * image (IMAGE_INPUT_TOKENS), a store with no fields, its answer cap at EXTRACT_IMAGE_TOKENS. A
+ * per-import cap below it could never read a photo or a scanned page.
+ */
+export function smallestImageExtractionEstimate(price: ModelPrice): Decimal {
+  return buildExtractionCall({
+    price,
+    source: { kind: 'image', ref: { kind: 'image', file: 0 }, mediaType: 'image/png', data: '' },
     schema: { fields: [], undefinedStrict: [] },
     language: '',
     currency: '',

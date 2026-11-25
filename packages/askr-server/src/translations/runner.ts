@@ -4,6 +4,7 @@ import {
   type StoreCatalog,
   type TranslationResult,
   type TranslationSource,
+  TRANSLATE_MAX_TOKENS,
   TranslationCutError,
   buildTranslationCall,
   maskNumbers,
@@ -214,9 +215,11 @@ export class TranslationRunner {
    * estimate does not fit what is left of the run's cap or the store's job budget is asked in
    * halves; a single string that does not fit what is left stops the run (`stopped`) and waits
    * for a later one, it does not keep its source text, but one whose estimate is above the run's
-   * whole cap (it never fits) keeps its source text, logged. An answer cut at its token cap (F2) is asked again in
-   * halves within the run; a single string still cut keeps its source text, so it is not asked
-   * (and paid for) again. A string never sent (number-heavy, holding a placeholder bracket, or
+   * whole cap (it never fits) keeps its source text, logged. An answer cut at its token cap (F2) is
+   * asked again in halves within the run; a single string cut is asked once more at
+   * TRANSLATE_MAX_TOKENS under its own reservation (a script a tokenizer reads byte by byte can
+   * need more than its per-character room; one that does not fit what is left waits for the next
+   * run), and one still cut keeps its source text, logged, so it is not asked (and paid for) again. A string never sent (number-heavy, holding a placeholder bracket, or
    * masking to numbers glued across an invisible character) keeps its source text up front, so a
    * half never repeats a prompt already cut and paid for (round 12 F1); with nothing left to
    * send, no call is made and nothing is reserved. Never-sent strings are recorded (at no
@@ -247,6 +250,7 @@ export class TranslationRunner {
       sources: batch,
       from: input.from,
       to: job.lang,
+      ...(input.fullAnswer === true ? { fullAnswer: true } : {}),
     });
     const now = this.now();
     if (
@@ -313,6 +317,19 @@ export class TranslationRunner {
     }
     const [only] = batch;
     if (batch.length === 1 && only !== undefined) {
+      if (input.fullAnswer !== true && (call.request?.maxTokens ?? 0) < TRANSLATE_MAX_TOKENS) {
+        const retried = await this.translateBatch({ ...input, batch, fullAnswer: true });
+        for (const [hash, text] of retried.texts) {
+          texts.set(hash, text);
+        }
+        for (const hash of retried.kept) {
+          kept.add(hash);
+        }
+        return { texts, kept, stopped: retried.stopped };
+      }
+      this.log(
+        `translation ${attempt.jobId}: a string cut at its ${TRANSLATE_MAX_TOKENS}-token answer cap is kept in its source language`,
+      );
       keepSource(batch, only.id, texts, kept);
       return { texts, kept, stopped: false };
     }
@@ -364,6 +381,8 @@ interface BatchInput {
   from: string;
   spending: { spent: Decimal };
   lease: { lost: () => boolean };
+  /** A single string cut once, asked again at TRANSLATE_MAX_TOKENS (F2). */
+  fullAnswer?: boolean;
 }
 
 interface BatchOutcome {

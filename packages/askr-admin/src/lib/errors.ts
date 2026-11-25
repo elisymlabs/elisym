@@ -42,6 +42,8 @@ const CODES: Readonly<Record<string, string>> = {
   schema_by_merchant_key:
     'Your products are signed with your own catalog key: publish your fields with the SDK, the MCP tool or the CLI.',
   bad_schema: 'Some fields are not valid. Check the names, labels and values, then publish again.',
+  partial_replace:
+    'This draft is partial: replacing the catalog would hide products it did not read. Apply it without replacing the catalog.',
   import_admin_only:
     'Imports write your products here, so they need the products to be kept here: switch the product source to this admin first.',
   busy: 'Imports are busy right now. Retry in a few minutes.',

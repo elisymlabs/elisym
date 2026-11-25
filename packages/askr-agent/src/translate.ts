@@ -47,13 +47,16 @@ const AnswerSchema = z.object({ translations: z.record(z.string(), z.string()) }
 
 /**
  * The answer's token cap of a translation call (5.8), from what it sends, so the estimate (which
- * counts it in full at the output price) shrinks with the batch: a translation is about as long
- * as its source, so each masked source character is given TRANSLATE_CHAR_TOKENS tokens (room for
- * a longer language and a script that takes more tokens a character), and each string
- * TRANSLATE_STRING_TOKENS more for its id and the JSON around it. Clamped to
- * [TRANSLATE_MIN_TOKENS, TRANSLATE_MAX_TOKENS]; an answer still cut is asked again in halves.
+ * counts it in full at the output price) shrinks with the batch: each masked source character is
+ * given TRANSLATE_CHAR_TOKENS tokens, and each string TRANSLATE_STRING_TOKENS more for its id and
+ * the JSON around it. Four a character, as MAX_GROWTH: room for the longest answer taken at about a
+ * token a character, and for a script a tokenizer reads byte by byte (Burmese, Khmer, Lao,
+ * Sinhala, Tibetan, Amharic: up to three tokens a character, a translation into them a little
+ * longer than its source). Clamped to [TRANSLATE_MIN_TOKENS, TRANSLATE_MAX_TOKENS]; an answer
+ * still cut is asked again in halves, and a single string once more at TRANSLATE_MAX_TOKENS
+ * (`fullAnswer`).
  */
-const TRANSLATE_CHAR_TOKENS = 2;
+const TRANSLATE_CHAR_TOKENS = 4;
 const TRANSLATE_STRING_TOKENS = 64;
 export const TRANSLATE_MIN_TOKENS = 512;
 export const TRANSLATE_MAX_TOKENS = 8_000;
@@ -239,6 +242,8 @@ interface TranslationRequestInput {
   sources: readonly TranslationSource[];
   from: string;
   to: string;
+  /** The answer's token cap at TRANSLATE_MAX_TOKENS, not from what the call sends (5.8). */
+  fullAnswer?: boolean;
 }
 
 /** The answer's token cap for the masked strings a call sends (5.8): see TRANSLATE_CHAR_TOKENS. */
@@ -290,7 +295,10 @@ function translationRequest(input: TranslationRequestInput): {
     ],
     tools: [],
     toolChoice: 'none',
-    maxTokens: translationMaxTokens([...asked.values()].map((masked) => masked.text)),
+    maxTokens:
+      input.fullAnswer === true
+        ? TRANSLATE_MAX_TOKENS
+        : translationMaxTokens([...asked.values()].map((masked) => masked.text)),
   };
   return { asked, keptSource, request };
 }
@@ -309,7 +317,8 @@ export interface TranslationCall {
 /**
  * One translation call for a batch and what it can cost at most, in USD (5.8): the request is
  * built here once, its answer's token cap from the masked strings it sends
- * (`translationMaxTokens`), and `translateStrings` sends exactly it, so the reservation is the
+ * (`translationMaxTokens`, or TRANSLATE_MAX_TOKENS with `fullAnswer`), and `translateStrings`
+ * sends exactly it, so the reservation is the
  * price of the request sent; zero when nothing in it is sent. The run reserves the estimate
  * before the call.
  */

@@ -42,8 +42,10 @@ const FAILURES: Readonly<Record<string, string>> = {
   budget: 'This month’s import budget ran out. It starts again with your next billing month.',
   job_cap:
     'This import reached its own spending limit before it read anything. Import fewer or smaller files at a time.',
-  too_large:
-    'A page of this file is too large to read at once. Split the file or use smaller photos.',
+  too_large: 'A page of this file is too large to read at once. Split the file into smaller parts.',
+  image_too_large: 'This import’s limit is too low to read a photo. Ask the Askr operator.',
+  page_cut:
+    'A page or photo holds more products than can be read at once. Split the file, or photograph half a page at a time.',
   import_unavailable:
     'Reading photos, PDFs and spreadsheets is not available right now. An Askr CSV still imports.',
   extraction_failed: 'The files could not be read. Try clearer photos or another file.',
@@ -57,7 +59,9 @@ const FILE_ERRORS: Readonly<Record<string, string>> = {
   too_many_pages: 'has more than 10 pages. Split it, or send the pages that list products.',
   too_large: 'is too large to read.',
   page_too_large:
-    'has a page too large to read at once: the products before it were read. Split the file or use smaller photos.',
+    'has a page too large to read at once, so some of its pages could not be read. Split the file into smaller parts.',
+  image_too_large:
+    'was read only in part: this import’s limit is too low to read a photo. Ask the Askr operator.',
   job_cap:
     'was read only in part: this import reached its own spending limit. Apply what was read, or import the rest separately.',
   budget:
@@ -66,6 +70,26 @@ const FILE_ERRORS: Readonly<Record<string, string>> = {
   timeout: 'took too long to read.',
   bad_type: 'is not a photo, PDF, spreadsheet or text file.',
 };
+
+/**
+ * The file errors of a draft that read only part of its files: such a draft never replaces the
+ * whole catalog (the server refuses it too, `partial_replace`).
+ */
+const PARTIAL_FILE_ERRORS: ReadonlySet<string> = new Set([
+  'page_too_large',
+  'image_too_large',
+  'job_cap',
+  'budget',
+  'not_read',
+]);
+const PARTIAL_REPLACE =
+  'This draft is partial: replacing the catalog would hide products it did not read.';
+
+/** Whether a ready import's draft read only part of its files (`PARTIAL_FILE_ERRORS`). */
+function isPartial(view: ImportView | undefined): boolean {
+  const files = view?.status === 'ready' ? (view.draft?.files ?? []) : [];
+  return files.some((file) => file.error !== undefined && PARTIAL_FILE_ERRORS.has(file.error));
+}
 
 const SAME_PRODUCT_TWICE = 'Another row updates the same product: skip one, or make one new.';
 
@@ -235,6 +259,7 @@ export function ImportPanel({
   const [choices, setChoices] = useState<RowChoice[]>([]);
   const [problems, setProblems] = useState<Record<number, string>>({});
   const [replace, setReplace] = useState(false);
+  const partial = isPartial(view);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
@@ -451,7 +476,7 @@ export function ImportPanel({
     setBusy(true);
     setError('');
     try {
-      const started = await storefront.applyImport(importId, rows, replace);
+      const started = await storefront.applyImport(importId, rows, replace && !partial);
       setProblems({});
       setPublishing({ syncId: started.syncId ?? null });
     } catch (failure) {
@@ -630,11 +655,13 @@ export function ImportPanel({
           <label className="text-13 flex items-center gap-6">
             <input
               type="checkbox"
-              checked={replace}
+              checked={replace && !partial}
+              disabled={partial}
               onChange={(event) => setReplace(event.target.checked)}
             />
             Replace the whole catalog (hides {plural(hidden, 'product')} not in this import)
           </label>
+          {partial ? <p className="text-13 text-text-2">{PARTIAL_REPLACE}</p> : null}
           <div className="flex flex-wrap gap-8">
             <button
               type="button"

@@ -183,19 +183,15 @@ async function setup(budget = '1') {
 }
 
 describe('the import runner charges what a call cost (5.8, F1)', () => {
-  it('a cut-off answer (max_tokens) is charged its price, the job fails', async () => {
+  it('a cut-off answer (max_tokens) is charged its price, asked once more in full, then the job fails', async () => {
     const data = await setup();
     const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
-    await data.runner(model(() => ({ stopReason: 'max_tokens' }))).tick();
-    expect(await data.view(id)).toMatchObject({
-      status: 'failed',
-      error: 'extraction_failed',
-      cost: CALL_COST,
-    });
-    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({
-      spent: CALL_COST,
-      reserved: '0',
-    });
+    const provider = model(() => ({ stopReason: 'max_tokens' }));
+    await data.runner(provider).tick();
+    expect(provider.requests.map((request) => request.maxTokens)).toEqual([1_000, 16_000]);
+    const spent = new Decimal(CALL_COST).times(2).toString();
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'page_cut', cost: spent });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent, reserved: '0' });
   });
 
   it('an answer that is not the JSON asked for is charged its price', async () => {
@@ -586,7 +582,7 @@ describe('a part made smaller grows back, a cut one is read in halves (5.8, F2, 
     expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent, reserved: '0' });
   });
 
-  it('an image whose answer is cut fails the import (it cannot be split)', async () => {
+  it('an image whose answer is cut is read once more at 16 000, then fails the import with page_cut', async () => {
     const data = await setup();
     const png = new Uint8Array(
       await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
@@ -595,18 +591,68 @@ describe('a part made smaller grows back, a cut one is read in halves (5.8, F2, 
     );
     const { id } = await data.queue({ bytes: png, type: 'image/png' });
     const logs: string[] = [];
-    await data
-      .runner(
-        model(() => ({ stopReason: 'max_tokens' })),
-        { log: (message) => logs.push(message) },
-      )
-      .tick();
+    const provider = model(() => ({ stopReason: 'max_tokens' }));
+    await data.runner(provider, { log: (message) => logs.push(message) }).tick();
+    expect(provider.requests.map((request) => request.maxTokens)).toEqual([8_000, 16_000]);
     expect(await data.view(id)).toMatchObject({
       status: 'failed',
-      error: 'extraction_failed',
-      cost: CALL_COST,
+      error: 'page_cut',
+      cost: new Decimal(CALL_COST).times(2).toString(),
     });
-    expect(logs).toEqual([`import ${id} failed: extraction stopped: max_tokens`]);
+    expect(logs).toEqual([`import ${id}: an image was cut at its 16000-token answer cap`]);
+  });
+
+  it('an image whose answer is cut and answers at 16 000 is read', async () => {
+    const data = await setup();
+    const png = new Uint8Array(
+      await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
+        .png()
+        .toBuffer(),
+    );
+    const { id } = await data.queue({ bytes: png, type: 'image/png' });
+    const provider = model((request) =>
+      request.maxTokens < 16_000
+        ? { stopReason: 'max_tokens' }
+        : { text: JSON.stringify({ items: [{ title: 'Soup', price: '5' }] }) },
+    );
+    await data.runner(provider).tick();
+    expect(provider.requests).toHaveLength(2);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
+    expect(view.draft?.files).toEqual([{ index: 0, units: 0, images: 1 }]);
+  });
+
+  it('a single text unit cut, then answering at 16 000 under its own reservation, is read', async () => {
+    const data = await setup();
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const reserved: string[] = [];
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    data.jobs.reserve = async (attempt, amount, until, now) => {
+      reserved.push(amount);
+      return reserve(attempt, amount, until, now);
+    };
+    const provider = model((request) =>
+      request.maxTokens < 16_000
+        ? { stopReason: 'max_tokens' }
+        : { text: JSON.stringify({ items: [{ title: 'Soup', price: '5', unit: 0 }] }) },
+    );
+    await data.runner(provider).tick();
+    const [first, second] = provider.requests;
+    if (first === undefined || second === undefined) {
+      throw new Error('two calls');
+    }
+    // The second call is the first one with its answer cap at 16 000, its own estimate reserved.
+    expect(second).toEqual({ ...first, maxTokens: 16_000 });
+    // 15 000 more answer tokens at 1 USD a million.
+    const estimate = oneCallEstimate(first);
+    expect(reserved).toEqual([
+      estimate.toString(),
+      estimate.plus(new Decimal(15_000).div(1_000_000)).toString(),
+    ]);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
   });
 });
 
@@ -642,7 +688,11 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     const provider = model(() => ({ usage: tiny }));
     await data.runner(provider, { maxUsd: '0.01' }).tick();
     expect(provider.requests).toHaveLength(0);
-    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'too_large', cost: '0' });
+    expect(await data.view(id)).toMatchObject({
+      status: 'failed',
+      error: 'image_too_large',
+      cost: '0',
+    });
   });
 
   it('after rows were read, a too-large unit keeps them as a ready draft, the file marked page_too_large', async () => {
@@ -659,6 +709,108 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     expect(view.status).toBe('ready');
     expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
     expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error: 'page_too_large' }]);
+  });
+
+  it("after rows were read, the store's budget running out keeps them, the file marked budget", async () => {
+    const data = await setup('0.005');
+    const { id } = await data.queue({ bytes: text(`Soup 5\n${long}`), type: 'text/plain' });
+    const provider = model(() => ({
+      usage: tiny,
+      text: JSON.stringify({ items: [{ title: 'Soup', price: '5', unit: 0 }] }),
+    }));
+    // The import's own cap holds every call; the store's 0.005 budget holds Soup alone.
+    await data.runner(provider).tick();
+    expect(partsSent(provider.requests)).toEqual([['Soup 5', 1]]);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
+    expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error: 'budget' }]);
+  });
+
+  it('an earlier file read (an Askr CSV) is kept when a later file stops at its first unit', async () => {
+    const data = await setup();
+    const { id } = await data.queue(
+      { bytes: text('d,title,price,currency\nwater,Water,1,USD\n'), type: 'text/plain' },
+      { bytes: text(long), type: 'text/plain' },
+      { bytes: text('Soup 5'), type: 'text/plain' },
+    );
+    const provider = model(() => ({ usage: tiny }));
+    await data.runner(provider, { maxUsd: '0.003' }).tick();
+    expect(provider.requests).toHaveLength(0);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Water']);
+    expect(view.draft?.files).toEqual([
+      { index: 0, units: 1, images: 0 },
+      { index: 1, units: 1, images: 0, error: 'page_too_large' },
+      { index: 2, units: 0, images: 0, error: 'not_read' },
+    ]);
+  });
+
+  it('an earlier file read is kept when a later image is above the whole cap: marked image_too_large', async () => {
+    const data = await setup();
+    const png = new Uint8Array(
+      await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
+        .png()
+        .toBuffer(),
+    );
+    const { id } = await data.queue(
+      { bytes: text('d,title,price,currency\nwater,Water,1,USD\n'), type: 'text/plain' },
+      { bytes: png, type: 'image/png' },
+    );
+    await data
+      .runner(
+        model(() => ({ usage: tiny })),
+        { maxUsd: '0.01' },
+      )
+      .tick();
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Water']);
+    expect(view.draft?.files).toEqual([
+      { index: 0, units: 1, images: 0 },
+      { index: 1, units: 0, images: 1, error: 'image_too_large' },
+    ]);
+  });
+
+  it('a single text unit still cut after its retry at 16 000 keeps the rows read before it', async () => {
+    const data = await setup();
+    const { id } = await data.queue({ bytes: text('Soup 5\nDense 1'), type: 'text/plain' });
+    const provider = model((request) => {
+      const [block] = request.messages[0]?.content ?? [];
+      const dense = block?.type === 'text' && block.text.includes('Dense 1');
+      return dense
+        ? { usage: tiny, stopReason: 'max_tokens' }
+        : {
+            usage: tiny,
+            text: JSON.stringify({ items: [{ title: 'Soup', price: '5', unit: 0 }] }),
+          };
+    });
+    await data.runner(provider).tick();
+    expect(partsSent(provider.requests)).toEqual([
+      ['Soup 5', 2],
+      ['Soup 5', 1],
+      ['Dense 1', 1],
+      ['Dense 1', 1],
+    ]);
+    expect(provider.requests.at(-1)?.maxTokens).toBe(16_000);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
+    expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error: 'page_too_large' }]);
+  });
+
+  it('a cut single unit whose full retry is above the whole cap stops with too_large', async () => {
+    const data = await setup();
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const logs: string[] = [];
+    const provider = model(() => ({ usage: tiny, stopReason: 'max_tokens' }));
+    // About 0.0025 at a 1 000 answer cap fits 0.01; about 0.0175 at 16 000 never does.
+    await data.runner(provider, { maxUsd: '0.01', log: (message) => logs.push(message) }).tick();
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'too_large' });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/a text unit estimated at [\d.]+ is above the import's cap 0\.01$/u);
   });
 });
 
