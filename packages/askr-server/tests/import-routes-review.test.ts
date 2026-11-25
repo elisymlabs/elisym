@@ -434,6 +434,45 @@ describe('reviewing and applying an import (5.4)', () => {
     expect(await status(id)).toBe('ready');
   });
 
+  it('an Apply records its sync in the transaction that starts it: never one without the other (round 3 F11)', async () => {
+    const { ready, call, relay, seeded, imports, status, settled } = await admin();
+    const id = await ready([row('Latte')]);
+    relay.failPublish = true;
+    await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    await settled(async () => {
+      const [sync] = await seeded.db.query<{ state: string | null }>(
+        'select state from catalog_syncs',
+      );
+      return sync?.state === 'failed';
+    });
+    const [first] = await seeded.db.query<{ sync_id: string }>('select sync_id from catalog_syncs');
+    // The re-apply's record fails: the sync's start is rolled back with it.
+    const startApply = imports.startApply.bind(imports);
+    imports.startApply = async () => {
+      throw new Error('lost');
+    };
+    await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] }).catch(() => undefined);
+    const [after] = await seeded.db.query<{ sync_id: string; state: string }>(
+      'select sync_id, state from catalog_syncs',
+    );
+    expect(after).toMatchObject({ sync_id: first?.sync_id, state: 'failed' });
+    imports.startApply = startApply;
+    // A re-apply that starts reads running at once, never the last Apply's failure.
+    let open = () => undefined as void;
+    relay.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    relay.failPublish = false;
+    await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'ready',
+      lastApply: 'running',
+    });
+    open();
+    await settled(async () => (await status(id)) === 'applied');
+    expect(await status(id)).toBe('applied');
+  });
+
   it('a sync that published everything closes the draft when it is read, should its own close not have run', async () => {
     const { ready, call, seeded, store, imports } = await admin();
     const id = await ready([row('Latte')]);
@@ -455,6 +494,29 @@ describe('reviewing and applying an import (5.4)', () => {
       status: 'ready',
       lastApply: 'failed',
     });
+  });
+
+  it('an import no longer ready reads no last Apply, whatever its sync did; only a ready one records one (S4, S11)', async () => {
+    const { ready, call, seeded, store, imports } = await admin();
+    const id = await ready([row('Latte')]);
+    expect(await imports.startApply(store.owner, id, 'sync-1')).toBe(true);
+    await seeded.db.query(
+      `insert into catalog_syncs (owner, holder, expires_at, state, diff, sync_id)
+       values ($1, null, 0, 'failed', '{}'::jsonb, 'sync-1')`,
+      [store.owner],
+    );
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'ready',
+      lastApply: 'failed',
+    });
+    expect((await call('POST', `/v1/admin/imports/${id}/discard`)).status).toBe(200);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'discarded',
+      lastApply: null,
+    });
+    // A discarded import takes no Apply record.
+    expect(await imports.startApply(store.owner, id, 'sync-2')).toBe(false);
+    expect((await imports.get(store.owner, id))?.applySyncId).toBe('sync-1');
   });
 
   it('a row that leaves a strict field whose tags the listing lost is refused, never republished', async () => {

@@ -85,4 +85,12 @@ export class WindowLimiter {
     window.count += 1;
     return true;
   }
+
+  /** Give back a hit counted in the key's current window (a request refused for another reason). */
+  refund(key: string): void {
+    const window = this.windows.get(key);
+    if (window !== undefined && window.count > 0) {
+      window.count -= 1;
+    }
+  }
 }

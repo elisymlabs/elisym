@@ -550,23 +550,22 @@ describe('PUT /v1/admin/schema against the current schema (F5, F6)', () => {
     expect(setup.relay.published.map((event) => event.created_at)).toEqual([NOW, NOW + 1]);
   });
 
-  it('two saves at once of one store run one after the other, under its schema lock', async () => {
+  it('two saves at once of one store: the second is refused as busy, never queued (round 3 F3)', async () => {
     const transactions: string[][] = [];
     const setup = await adminSetup({ storefrontDb: (db) => recordingDb(db, transactions) });
     const [first, second] = await Promise.all([
       put(setup, [ALLERGENS]),
       put(setup, [{ ...ALLERGENS, label: 'Allergy' }]),
     ]);
-    expect([first.status, second.status]).toEqual([200, 200]);
-    expect(setup.relay.published.map((event) => event.created_at)).toEqual([NOW, NOW + 1]);
-    // PGlite runs one transaction at a time; on Postgres the lock is what keeps them apart.
+    expect([first.status, second.status]).toEqual([200, 409]);
+    expect(second.body).toEqual({ error: 'schema_busy' });
+    expect(setup.relay.published.map((event) => event.created_at)).toEqual([NOW]);
+    // Only the store write runs in a transaction, under the store's own lock, never waiting.
     const owner = setup.store.owner;
-    expect(transactions).toHaveLength(2);
-    for (const statements of transactions) {
-      expect(statements[0]).toBe(
-        `select pg_advisory_xact_lock($1, $2) ${JSON.stringify([SCHEMA_LOCK_CLASS, schemaLockKey(owner)])}`,
-      );
-    }
+    expect(transactions).toHaveLength(1);
+    expect(transactions[0]?.[0]).toBe(
+      `select pg_try_advisory_xact_lock($1, $2) as locked ${JSON.stringify([SCHEMA_LOCK_CLASS, schemaLockKey(owner)])}`,
+    );
   });
 
   it('retired ids: at most the cap, a duplicate counted and published once', async () => {

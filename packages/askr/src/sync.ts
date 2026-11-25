@@ -33,6 +33,7 @@ import {
   buildFieldSchemaEvent,
   FIELD_SCHEMA_VERSION,
   effectiveFieldSchema,
+  foldName,
   parseFieldSchema,
   readFieldSchemaJson,
 } from './events/field-schema';
@@ -565,6 +566,23 @@ function serverSchema(body: unknown): StoreSchema | undefined {
   };
 }
 
+/** A reason `setFieldSchema` reports as its `serverWarning`, worded for "Published, but ...". */
+class ServerWarning extends Error {}
+
+/** A reason as the middle of a sentence: no stop of its own at the end. */
+function withoutEndStop(text: string): string {
+  let end = text.length;
+  while (end > 0 && /[\s.]/u.test(text.charAt(end - 1))) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function reasonOf(error: unknown, fallback: string): string {
+  const text = withoutEndStop(error instanceof Error ? error.message : String(error));
+  return text === '' ? fallback : text;
+}
+
 export interface SetFieldSchemaResult {
   event: NostrEvent;
   /** Names dropped from the store's strict names, as the server confirmed. */
@@ -601,7 +619,9 @@ export async function setFieldSchema(
     options.signer,
   );
   await publishWithRetry(options.client, ASKR_RELAYS, event, defaultSleep);
-  const published = new Set((parseFieldSchema(event)?.fields ?? []).map((field) => field.name));
+  const published = new Set(
+    (parseFieldSchema(event)?.fields ?? []).map((field) => foldName(field.name)),
+  );
   let unstricted: string[] = [];
   try {
     if (options.unstrict !== undefined && options.unstrict.length > 0) {
@@ -614,14 +634,19 @@ export async function setFieldSchema(
           JSON.stringify({ names: options.unstrict }),
         );
       } catch (error) {
-        throw new Error(
-          `the server could not be asked to unstrict: ${error instanceof Error ? error.message : String(error)}`,
+        throw new ServerWarning(
+          `the server could not be asked to unstrict: ${reasonOf(error, 'no reason given')}`,
         );
       }
       if (!response.ok) {
-        throw new Error(`the server refused the unstrict list (${response.status})`);
+        throw new ServerWarning(`the server refused the unstrict list (${response.status})`);
       }
-      const body: unknown = await response.json();
+      let body: unknown;
+      try {
+        body = await response.json();
+      } catch {
+        throw new ServerWarning('the server answered the unstrict list with something unreadable');
+      }
       const removed: unknown =
         typeof body === 'object' && body !== null ? Reflect.get(body, 'removed') : undefined;
       unstricted = isStringArray(removed) ? removed : [];
@@ -633,20 +658,24 @@ export async function setFieldSchema(
         event,
         unstricted,
         undefinedStrict: [],
-        serverWarning: `strict names without a definition could not be checked: ${read?.fallback ?? 'the server could not be asked'}`,
+        serverWarning: `strict names without a definition could not be checked: ${withoutEndStop(read?.fallback ?? 'the server could not be asked')}`,
       };
     }
     return {
       event,
       unstricted,
-      undefinedStrict: read.stickyStrictNames.filter((name) => !published.has(name)),
+      undefinedStrict: read.stickyStrictNames.filter((name) => !published.has(foldName(name))),
     };
   } catch (error) {
     return {
       event,
       unstricted,
       undefinedStrict: [],
-      serverWarning: error instanceof Error ? error.message : String(error),
+      // Our own reasons as they are; anything else (a parser's text) as a plain one.
+      serverWarning:
+        error instanceof ServerWarning
+          ? error.message
+          : 'the server answer could not be read; run it again to check the strict names',
     };
   }
 }

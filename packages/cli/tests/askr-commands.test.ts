@@ -688,6 +688,22 @@ describe('askr fields (4.5)', () => {
     });
   });
 
+  it('a sticky name in another case is the published field, never left undefined (round 3 F4)', async () => {
+    const setup = await activeStore();
+    serverSchema(setup, ['Allergens', 'halal']);
+    setup.fake.on('PUT /v1/admin/schema', () => json({ id: 'e'.repeat(64) }));
+    const file = await writeJson({ fields: [ALLERGENS] });
+    const published = await setup.run({ command: 'fields', options: { file } }, [
+      'fields',
+      '--file',
+      file,
+    ]);
+    expect(published).toMatchObject({
+      exitCode: 0,
+      output: { ok: true, strictWithoutDefinition: ['halal'] },
+    });
+  });
+
   it('refuses a bad file before any call, and names the catalog-key path', async () => {
     const setup = await activeStore();
     const before = setup.fake.calls.length;
@@ -857,6 +873,17 @@ describe('askr fields: every answer (4.5)', () => {
     second.fake.on('PUT /v1/admin/schema', () => json({ error: 'inactive' }, 409));
     const inactive = await second.run({ command: 'fields', options: { file: good } }, ['fields']);
     expect(inactive).toMatchObject({ exitCode: 5, output: { error: { code: 'inactive' } } });
+  });
+
+  it('schema_busy: another save runs; exit 4 with the resume command (round 3 F3)', async () => {
+    const setup = await activeStore();
+    const good = await writeJson({ fields: [FIELD] });
+    setup.fake.on('PUT /v1/admin/schema', () => json({ error: 'schema_busy' }, 409));
+    const busy = await setup.run({ command: 'fields', options: { file: good } }, ['fields']);
+    expect(busy).toMatchObject({
+      exitCode: 4,
+      output: { error: { code: 'schema_busy' }, resume: expect.stringContaining('askr fields') },
+    });
   });
 
   it('a pending store is refused before any schema call', async () => {

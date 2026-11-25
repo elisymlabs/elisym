@@ -79,6 +79,29 @@ describe('readSchema gaps (4.1)', () => {
     expect(fieldNamesOf(before)).toEqual(['allergens']);
   });
 
+  it('a sticky name in another case holds the strict field: no new name, no second field (round 3 F4)', () => {
+    const nonStrict: FieldSchemaInput = {
+      fields: [{ ...ALLERGENS.fields[0], name: 'allergens', label: 'Allergens', strict: false }],
+    } as FieldSchemaInput;
+    const reading = readSchema(
+      [schemaEvent(secret, nonStrict, NOW - 10)],
+      key,
+      { stickyStrictNames: ['Allergens'] },
+      NOW,
+    );
+    expect(reading.schema.fields.map((field) => [field.name, field.strict])).toEqual([
+      ['allergens', true],
+    ]);
+    expect(reading.schema.undefinedStrict).toEqual([]);
+    const strict = readSchema(
+      [schemaEvent(secret, ALLERGENS, NOW - 10)],
+      key,
+      { stickyStrictNames: ['Allergens'] },
+      NOW,
+    );
+    expect(strict.newStrictNames).toEqual([]);
+  });
+
   it('a stored row of another catalog key is ignored, even holding a genuine event', () => {
     const other = generateSecretKey();
     const reading = readSchema(

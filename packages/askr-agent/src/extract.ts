@@ -113,8 +113,11 @@ function answerJson(text: string): unknown {
 
 /** A comma read as the decimal separator: digits, one comma, one or two digits ("4,50"). */
 const DECIMAL_COMMA_RE = /^\d+,\d{1,2}$/u;
-/** Dots in groups of three ("1.250", "12.500"): read as thousands in much of the world. */
-const DOT_THOUSANDS_RE = /^\d{1,3}(\.\d{3})+$/u;
+/**
+ * Dots in groups of three ("1.250", "12.500", "1.250.000"): read as thousands in much of the
+ * world. Never "0.500" (a leading zero group is a decimal), never a JSON number (its dot is one).
+ */
+const DOT_THOUSANDS_RE = /^[1-9]\d{0,2}(\.\d{3})+$/u;
 
 /**
  * A price as a plain decimal. A comma is read only as the one decimal separator ("4,50"); a
@@ -126,7 +129,7 @@ function plainPrice(value: string | number | undefined): string | undefined {
     return undefined;
   }
   let text = typeof value === 'number' ? String(value) : value.trim();
-  if (DOT_THOUSANDS_RE.test(text)) {
+  if (typeof value === 'string' && DOT_THOUSANDS_RE.test(text)) {
     return undefined;
   }
   if (text.includes(',')) {

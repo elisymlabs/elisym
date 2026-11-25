@@ -211,6 +211,7 @@ describe('editing waits for the store fields (F1, R2)', () => {
         cost: '0',
         expiresAt: 0,
         ahead: 0,
+        lastApply: null,
         draft: null,
         plan: [],
       }),

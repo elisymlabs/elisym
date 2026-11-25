@@ -71,6 +71,11 @@ export interface ImportView {
   expiresAt: number;
   /** Imports ahead of this one in the queue. */
   ahead: number;
+  /**
+   * How the last Apply of a `ready` import stands: its sync still publishing, or ended without
+   * publishing everything (apply again). Null before any Apply and on an import not `ready`.
+   */
+  lastApply: 'running' | 'failed' | null;
   draft: {
     rows: DraftRow[];
     dropped: number;

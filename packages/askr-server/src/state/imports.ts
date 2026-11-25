@@ -292,9 +292,17 @@ export class ImportDirectory {
     return row?.count ?? 0;
   }
 
-  /** Record the catalog sync an Apply of a `ready` draft started; false when it is not `ready`. */
-  async startApply(owner: string, id: string, syncId: string): Promise<boolean> {
-    const rows = await this.db.query(
+  /**
+   * Record the catalog sync an Apply of a `ready` draft started; false when it is not `ready`.
+   * `tx`: the transaction that starts the sync, so no read sees one without the other.
+   */
+  async startApply(
+    owner: string,
+    id: string,
+    syncId: string,
+    tx: Queryable = this.db,
+  ): Promise<boolean> {
+    const rows = await tx.query(
       `update imports set apply_sync_id = $3
        where owner = $1 and id = $2 and status = 'ready'
        returning 1`,

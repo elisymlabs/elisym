@@ -90,10 +90,28 @@ describe('translateStrings (7)', () => {
       ['5 5', '5', false],
       ['5 oz', '5 g', false],
       ['5oz tea', '5oz Tee', true],
-      ['5 OZ', '5 oz', false],
+      ['5 OZ', '5 oz', true],
       ['2 cups', '2 Tassen', true],
       ['१२ items', '12 Artikel', true],
       ['05 x', '5 x', false],
+      // Words after a number that are not units are translated freely (round 3 F1).
+      ['Serves 2 to 4', 'Para 2 a 4', true],
+      ['2 for $5', '2 por $5', true],
+      ['Size 10 or 12', 'Talla 10 o 12', true],
+      ['1 in stock', '1 auf Lager', true],
+      ['3 pcs', '3 Stk', true],
+      ['7 días', '7 days', true],
+      // A unit keeps its token, or a localized one in another script.
+      ['250 g flour', '250 г муки', true],
+      ['250 g flour', '250 Gramm Mehl', false],
+      ['250 g flour', '250 Mehl', false],
+      ['1 kg', '1 kg', true],
+      ['50% off', '50 % Rabatt', true],
+      ['50% off', '50 Rabatt', false],
+      ['5 µg', '5 µg', true],
+      // NFKC: full-width digits are their ASCII values (F9).
+      ['12 items', '１２ Artikel', true],
+      ['12 items', '１３ Artikel', false],
     ];
     const provider = stub(
       JSON.stringify({
@@ -110,6 +128,26 @@ describe('translateStrings (7)', () => {
     for (const [index, [source, translated, kept]] of cases.entries()) {
       expect(result.texts.has(`t${index}`), `${source} -> ${translated}`).toBe(kept);
     }
+  });
+
+  it('lists answers rejected for their numbers as kept in the source language', async () => {
+    const provider = stub(
+      JSON.stringify({ translations: { a: '5 g Tee', b: 'Suppe', c: 'x'.repeat(500) } }),
+    );
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [
+        { id: 'a', text: '5 oz tea' },
+        { id: 'b', text: 'Soup' },
+        { id: 'c', text: 'Tea' },
+        { id: 'd', text: 'Bread' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    expect([...result.texts]).toEqual([['b', 'Suppe']]);
+    expect([...result.keptSource]).toEqual(['a']);
   });
 
   it('fails on a cut or malformed answer', async () => {

@@ -220,6 +220,22 @@ describe('the parser pool (5.7, N15)', () => {
     expect(await capped.parse(new Uint8Array([1]), 'text', 4)).toMatchObject({ ok: true });
   });
 
+  it('with no room to wait, a free slot still takes a file; only a full pool refuses (S17)', async () => {
+    const pool = new ParserPool({
+      entry: fixture('sleepy-child.mjs'),
+      requireOomAdjust: false,
+      concurrency: 1,
+      maxWaiting: 0,
+    });
+    const first = pool.parse(new Uint8Array([1]), 'text', 0);
+    expect([pool.active, pool.queued]).toEqual([1, 0]);
+    await expect(pool.parse(new Uint8Array([1]), 'text', 1)).rejects.toBeInstanceOf(
+      ParserBusyError,
+    );
+    expect(await first).toMatchObject({ ok: true });
+    expect(await pool.parse(new Uint8Array([1]), 'text', 2)).toMatchObject({ ok: true });
+  });
+
   it('runs one child at a time by default: two files wait for each other', async () => {
     const sleepy = new ParserPool({ entry: fixture('sleepy-child.mjs'), requireOomAdjust: false });
     const started = Date.now();

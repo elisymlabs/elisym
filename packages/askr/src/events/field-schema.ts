@@ -37,9 +37,10 @@ function isAttrName(name: string): boolean {
 
 /**
  * A name as a reader compares it with a schema name, so a case, width or edge-space variant
- * cannot shadow a field.
+ * cannot shadow a field. Sticky strict names compare the same way: "Allergens" and "allergens"
+ * are one field.
  */
-function foldName(name: string): string {
+export function foldName(name: string): string {
   return name.normalize('NFKC').trim().toLowerCase();
 }
 
@@ -393,11 +394,20 @@ export function effectiveFieldSchema(
   schema: FieldSchema | undefined,
   stickyStrictNames: readonly string[] = [],
 ): EffectiveFieldSchema {
+  // Compared folded, as readers match names: a sticky "Allergens" makes "allergens" strict.
+  const sticky = new Set(stickyStrictNames.map(foldName));
   const fields = (schema?.fields ?? []).map((field) =>
-    stickyStrictNames.includes(field.name) ? { ...field, strict: true } : field,
+    sticky.has(foldName(field.name)) ? { ...field, strict: true } : field,
   );
-  const known = new Set(fields.map((field) => field.name));
-  const undefinedStrict = stickyStrictNames.filter((name) => !known.has(name));
+  const known = new Set(fields.map((field) => foldName(field.name)));
+  const undefinedStrict: string[] = [];
+  for (const name of stickyStrictNames) {
+    // One undefined field per folded name: case variants of a sticky name are the same field.
+    if (!known.has(foldName(name))) {
+      known.add(foldName(name));
+      undefinedStrict.push(name);
+    }
+  }
   for (const name of undefinedStrict) {
     fields.push({
       name,

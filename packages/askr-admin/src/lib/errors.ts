@@ -45,6 +45,9 @@ const CODES: Readonly<Record<string, string>> = {
   import_admin_only:
     'Imports write your products here, so they need the products to be kept here: switch the product source to this admin first.',
   busy: 'Imports are busy right now. Retry in a few minutes.',
+  media_busy: 'Too many photos are being processed. Try again in a minute.',
+  schema_busy:
+    'Your fields are being published by another request right now. Wait a moment, read them again, then retry.',
   import_rows: 'Some rows cannot be applied. Fix or skip the rows shown and apply again.',
   bad_uploads: 'Some files are missing or already used by another import. Upload them again.',
   too_large: 'These files are too large for one import. Use at most 10 files and 40 MB in all.',

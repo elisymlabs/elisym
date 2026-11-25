@@ -1083,7 +1083,8 @@ export class StoreDirectory {
 
   /**
    * Record that `holder`'s catalog sync started publishing, with its preview's diff, under
-   * `syncId` (not the holder, which is nulled on release).
+   * `syncId` (not the holder, which is nulled on release). `onStarted` runs in the same
+   * transaction, so what it records (an import's Apply) is never read apart from the sync.
    */
   async startCatalogSync(
     owner: string,
@@ -1091,13 +1092,17 @@ export class StoreDirectory {
     syncId: string,
     diff: SyncDiff,
     now: number,
+    onStarted?: (tx: Queryable) => Promise<void>,
   ): Promise<void> {
-    await this.db.query(
-      `update catalog_syncs set state = 'running', diff = ($3::text)::jsonb, error = null,
-         sync_id = $4, started_at = $5, finished_at = null
-       where owner = $1 and holder = $2`,
-      [owner, holder, JSON.stringify(diff), syncId, now],
-    );
+    await this.db.transaction(async (tx) => {
+      await tx.query(
+        `update catalog_syncs set state = 'running', diff = ($3::text)::jsonb, error = null,
+           sync_id = $4, started_at = $5, finished_at = null
+         where owner = $1 and holder = $2`,
+        [owner, holder, JSON.stringify(diff), syncId, now],
+      );
+      await onStarted?.(tx);
+    });
   }
 
   /**

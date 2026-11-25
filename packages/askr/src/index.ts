@@ -48,6 +48,7 @@ export {
   buildFieldSchemaEvent,
   canonicalFieldSchema,
   effectiveFieldSchema,
+  foldName as foldFieldName,
   lostStrictFields,
   matchFieldFilter,
   parseFieldSchema,

@@ -7,6 +7,7 @@ import {
   LIMITS,
   canonicalFieldSchema,
   effectiveFieldSchema,
+  foldFieldName,
   parseFieldSchema,
 } from '@elisym/askr';
 import { KIND_DELETION, newestDeletion, newestSigned } from '@elisym/commerce';
@@ -86,8 +87,9 @@ export function readSchema(
       ? newest
       : undefined;
   const strictNow = (base?.fields ?? []).filter((field) => field.strict).map((field) => field.name);
-  const sticky = new Set(stored.stickyStrictNames);
-  const newStrictNames = strictNow.filter((name) => !sticky.has(name));
+  // Folded, as readers match names: a sticky "Allergens" already holds "allergens".
+  const sticky = new Set(stored.stickyStrictNames.map(foldFieldName));
+  const newStrictNames = strictNow.filter((name) => !sticky.has(foldFieldName(name)));
   const schema = effectiveFieldSchema(base, [...stored.stickyStrictNames, ...newStrictNames]);
   return {
     schema,
@@ -140,10 +142,11 @@ export function keepRetired<Field extends RetiringField>(
   current: FieldSchema,
   fields: readonly Field[],
 ): { fields: Field[] } | { issues: string[] } {
-  const currentByName = new Map(current.fields.map((field) => [field.name, field]));
+  // By folded name: "Allergens" saved as "allergens" is the same field, its retired ids kept.
+  const currentByName = new Map(current.fields.map((field) => [foldFieldName(field.name), field]));
   const issues: string[] = [];
   const kept = fields.map((field) => {
-    const before = currentByName.get(field.name);
+    const before = currentByName.get(foldFieldName(field.name));
     const dropped = (before?.retired ?? []).filter((id) => !field.retired.includes(id));
     if (dropped.length > 0) {
       issues.push(

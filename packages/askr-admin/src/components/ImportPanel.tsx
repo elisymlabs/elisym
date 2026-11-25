@@ -1,4 +1,4 @@
-import type { CatalogItemInput, FieldDefinition } from '@elisym/askr';
+import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../lib/api';
 import { errorMessage } from '../lib/errors';
@@ -114,6 +114,41 @@ function rowProblemsOf(failure: unknown): Record<number, string> {
   return byRow;
 }
 
+/**
+ * The rows Apply will refuse as `same_product_twice`, as the server walks them: in order, each
+ * row not skipped writes the product it targets (the one picked, the plan's, or the plan's new
+ * id when made new), and a later row targeting a product already written is refused.
+ */
+export function rowsTwice(
+  choices: readonly RowChoice[],
+  plan: readonly ImportAction[],
+): Set<number> {
+  const written = new Set<string>();
+  const twice = new Set<number>();
+  for (const [index, choice] of choices.entries()) {
+    if (choice.skip) {
+      continue;
+    }
+    const planned = plan[index];
+    let target: string | undefined = planned?.d;
+    if (choice.match === null) {
+      // Made new: the plan's new id, or a fresh one of the row's own.
+      target = planned?.kind === 'new' ? planned.d : undefined;
+    } else if (choice.match !== undefined) {
+      target = choice.match;
+    }
+    if (target === undefined) {
+      continue;
+    }
+    if (written.has(target)) {
+      twice.add(index);
+    } else {
+      written.add(target);
+    }
+  }
+  return twice;
+}
+
 function isGone(failure: unknown): boolean {
   return failure instanceof ApiError && failure.code === 'not_found';
 }
@@ -194,11 +229,17 @@ export function ImportPanel({
     const tick = async () => {
       try {
         const read = await poll(importId);
-        if (live) {
-          setError('');
+        if (!live) {
+          return;
         }
-        if (live && (read.status === 'queued' || read.status === 'running')) {
+        setError('');
+        if (read.status === 'queued' || read.status === 'running') {
           timer = setTimeout(() => void tick(), pollMs);
+        } else if (read.status === 'ready' && read.lastApply === 'running') {
+          // An Apply still publishing (the page was reloaded meanwhile): wait for it again.
+          setPublishing({ syncId: null });
+        } else if (read.status === 'ready' && read.lastApply === 'failed') {
+          setError(PUBLISH_FAILED);
         }
       } catch (failure) {
         if (!live) {
@@ -254,6 +295,8 @@ export function ImportPanel({
         // The server records the sync's end a moment before it closes the import: one more look.
         if (failed || (ended && endedBefore)) {
           setPublishing(undefined);
+          // The plan and what a replace hides are read again; the merchant's choices stay.
+          setView(read);
           setError(PUBLISH_FAILED);
           onApplied();
           return;
@@ -385,21 +428,17 @@ export function ImportPanel({
     }
   };
 
+  const twice = rowsTwice(choices, view?.plan ?? []);
   /**
-   * Why a row cannot be applied: the last Apply's refusal, or a row the plan already knows
-   * updates a product an earlier row updates, while it follows that plan.
+   * Why a row cannot be applied: the last Apply's refusal, or a row whose product an earlier
+   * row Apply takes writes already.
    */
   const problemOf = (index: number): { problem?: string } => {
     const refused = problems[index];
     if (refused !== undefined) {
       return { problem: refused };
     }
-    const choice = choices[index];
-    const twice =
-      view?.plan[index]?.problem === 'same_product_twice' &&
-      choice?.skip !== true &&
-      choice?.match === undefined;
-    return twice ? { problem: SAME_PRODUCT_TWICE } : {};
+    return twice.has(index) ? { problem: SAME_PRODUCT_TWICE } : {};
   };
   const waiting = view?.status === 'queued' || view?.status === 'running';
   const draft = view?.status === 'ready' ? view.draft : null;

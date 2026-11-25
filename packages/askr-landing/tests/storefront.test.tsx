@@ -848,6 +848,38 @@ describe('the storefront page (2)', () => {
     expect(localStorage.getItem(langKey('cafe'))).toBe('de');
   });
 
+  it('a kept language in capitals is asked lower-cased and kept while the store offers it (L2, L5)', async () => {
+    const twoLanguages = { languages: ['en', 'de'] };
+    const { fetcher, asked } = fakeApi({
+      '/v1/storefront/cafe?lang=de': catalog([card('soup', 'Suppe', 'Suppen', '1', false)], {
+        ...twoLanguages,
+        lang: 'de',
+      }),
+    });
+    localStorage.setItem(langKey('cafe'), 'DE');
+    const box = await render('/s/cafe', fetcher);
+    await settle(() => text(box).includes('Suppe'));
+    expect(asked).toEqual(['/v1/storefront/cafe?lang=de']);
+    expect(localStorage.getItem(langKey('cafe'))).toBe('DE');
+  });
+
+  it('a store listing a language in capitals still offers the kept one (L4)', async () => {
+    const capitals = { languages: ['en', 'DE'] };
+    const { fetcher } = fakeApi({
+      '/v1/storefront/cafe?lang=de': catalog([card('soup', 'Suppe', 'Suppen', '1', false)], {
+        ...capitals,
+        lang: 'de',
+      }),
+    });
+    localStorage.setItem(langKey('cafe'), 'de');
+    const box = await render('/s/cafe', fetcher);
+    await settle(() => text(box).includes('Suppe'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(localStorage.getItem(langKey('cafe'))).toBe('de');
+  });
+
   it('a malformed ?lang= is not sent: the kept language is asked instead', async () => {
     const twoLanguages = { languages: ['en', 'de'] };
     const { fetcher, asked } = fakeApi({

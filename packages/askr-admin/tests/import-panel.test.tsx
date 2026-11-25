@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import type { CatalogItemInput, FieldDefinition } from '@elisym/askr';
+import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ImportPanel } from '../src/components/ImportPanel';
+import { ImportPanel, rowsTwice } from '../src/components/ImportPanel';
+import type { RowChoice } from '../src/components/ImportReviewRow';
 import { ApiError } from '../src/lib/api';
 import {
   MAX_FILE_BYTES,
@@ -105,6 +106,7 @@ function importView(overrides: Partial<ImportView> = {}): ImportView {
     cost: '0.01',
     expiresAt: 0,
     ahead: 0,
+    lastApply: null,
     draft: { rows: [LATTE_ROW, SCONE_ROW], dropped: 0, files: [] },
     plan: [
       { kind: 'update', d: 'latte' },
@@ -693,6 +695,249 @@ describe('the import panel (5)', () => {
     await settle(() => textOf(container).includes('Use at most 40 MB in all.'));
     expect(uploads).toHaveLength(0);
     expect(sessionStorage.getItem(KEPT_KEY)).toBeNull();
+  });
+});
+
+const choice = (overrides: Partial<RowChoice> = {}): RowChoice => ({
+  skip: false,
+  match: undefined,
+  strictValues: {},
+  complete: [],
+  conflicts: {},
+  ...overrides,
+});
+
+describe('the import panel after a reload and around Apply (round 3)', () => {
+  it('a reload mid-publish shows it publishing, Apply and Discard disabled, then applied (F2)', async () => {
+    let closed = false;
+    let syncId: string | null = null;
+    const { api } = fake([importView()], {
+      import: async () =>
+        closed
+          ? importView({ status: 'applied', draft: null })
+          : importView({ lastApply: 'running' }),
+    });
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api, {
+      readSync: async () => (closed ? syncOf('done', syncId) : syncOf('running', syncId)),
+    });
+    await settle(() => textOf(container).includes('Publishing the import'));
+    expect(buttonNamed(container, 'Publishing...').disabled).toBe(true);
+    expect(buttonNamed(container, 'Discard').disabled).toBe(true);
+    syncId = 'any-sync';
+    closed = true;
+    await settle(() => textOf(container).includes('The import is published.'));
+  });
+
+  it('a reload after a failed Apply says so, the draft kept to apply again (F2)', async () => {
+    const { api } = fake([importView({ lastApply: 'failed' })]);
+    const container = await readyPanel(api);
+    await settle(() => textOf(container).includes('Publishing failed: apply again.'));
+    expect(textOf(container)).not.toContain('Publishing the import');
+    expect(buttonNamed(container, 'Apply').disabled).toBe(false);
+  });
+
+  it('a ready read with no Apply shows neither (F2)', async () => {
+    const { api } = fake([importView()]);
+    const container = await readyPanel(api);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(textOf(container)).not.toContain('Publishing');
+  });
+
+  it('a sync that reads failed at the first look fails at once, and the catalog is read again (D1, D4)', async () => {
+    let looks = 0;
+    let reloaded = 0;
+    const { api } = fake([importView()], {
+      import: async () => importView(),
+      applyImport: async () => ({ started: true, syncId: SYNC_ID }),
+    });
+    const container = await readyPanel(
+      api,
+      () => {
+        reloaded += 1;
+      },
+      async () => {
+        looks += 1;
+        return syncOf('failed');
+      },
+    );
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('Publishing failed: apply again.'));
+    expect(looks).toBe(1);
+    expect(reloaded).toBe(1);
+  });
+
+  it('an Apply whose 202 named no sync takes any sync of the store as its own (D3)', async () => {
+    let closed = false;
+    const { api } = fake([importView()], {
+      import: async () => (closed ? importView({ status: 'applied', draft: null }) : importView()),
+      applyImport: async () => ({ started: true }),
+    });
+    const container = await readyPanel(api, undefined, async () => syncOf('running', 'other'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('Publishing the import'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // Running under another id is still this Apply's sync: no failure.
+    expect(textOf(container)).not.toContain('Publishing failed');
+    expect(textOf(container)).toContain('Publishing the import');
+    closed = true;
+    await settle(() => textOf(container).includes('The import is published.'));
+  });
+
+  it('reads the plan again once publishing failed (F7)', async () => {
+    let applied = false;
+    const fresh = importView({
+      plan: [
+        { kind: 'update', d: 'latte' },
+        { kind: 'update', d: 'tea' },
+      ],
+    });
+    const { api } = fake([importView()], {
+      import: async () => (applied ? fresh : importView()),
+      applyImport: async () => {
+        applied = true;
+        return { started: true, syncId: SYNC_ID };
+      },
+    });
+    const container = await readyPanel(api, undefined, async () => syncOf('failed'));
+    expect(textOf(container)).toContain('hides 1 product not in this import');
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('Publishing failed: apply again.'));
+    // Scone now updates Tea: a replace hides nothing.
+    expect(textOf(container)).toContain('hides 0 products not in this import');
+  });
+
+  it('a read that is no longer ready while publishing ends it and shows how the import ended (D7)', async () => {
+    let applied = false;
+    const { api } = fake([importView()], {
+      import: async () =>
+        applied ? importView({ status: 'discarded', draft: null }) : importView(),
+      applyImport: async () => {
+        applied = true;
+        return { started: true, syncId: SYNC_ID };
+      },
+    });
+    const container = await readyPanel(api, undefined, async () => syncOf('running'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('This import was discarded.'));
+    expect(textOf(container)).not.toContain('Publishing the import');
+  });
+
+  it('a good look while publishing clears the error of one that did not get through (D15)', async () => {
+    let failing = false;
+    const { api } = fake([importView()], {
+      import: async () => {
+        if (failing) {
+          throw new ApiError(503, 'not_ready', {});
+        }
+        return importView();
+      },
+      applyImport: async () => {
+        failing = true;
+        return { started: true, syncId: SYNC_ID };
+      },
+    });
+    const container = await readyPanel(api, undefined, async () => syncOf('running'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('still loading on the server'));
+    failing = false;
+    await settle(() => !textOf(container).includes('still loading on the server'));
+    expect(textOf(container)).toContain('Publishing the import');
+  });
+
+  it('Discard is disabled while publishing (D10)', async () => {
+    const { api } = fake([importView()], {
+      import: async () => importView(),
+    });
+    const container = await readyPanel(api, undefined, async () => syncOf('running'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('Publishing the import'));
+    expect(buttonNamed(container, 'Discard').disabled).toBe(true);
+  });
+
+  it('row problems of a refused Apply are cleared by one that goes through (D8)', async () => {
+    let refuse = true;
+    const { api } = fake([importView()], {
+      import: async () => importView(),
+      applyImport: async () => {
+        if (refuse) {
+          throw new ApiError(400, 'import_rows', { problems: [{ index: 1, error: 'no_price' }] });
+        }
+        return { started: true, syncId: SYNC_ID };
+      },
+    });
+    const container = await readyPanel(api, undefined, async () => syncOf('running'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('A new product needs a price'));
+    refuse = false;
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('Publishing the import'));
+    expect(textOf(container)).not.toContain('A new product needs a price');
+  });
+
+  it('a skipped first row lifts the planned warning on the second (D6, F5)', async () => {
+    const twice = importView({
+      draft: { rows: [LATTE_ROW, LATTE_ROW], dropped: 0, files: [] },
+      plan: [
+        { kind: 'update', d: 'latte' },
+        { kind: 'update', d: 'latte', problem: 'same_product_twice' },
+      ],
+    });
+    const { api } = fake([twice]);
+    const container = await readyPanel(api);
+    const rows = () => [...container.querySelectorAll('li.card')];
+    expect(rows()[1]?.querySelector('[role="alert"]')).not.toBeNull();
+    const first = rows()[0];
+    if (!(first instanceof HTMLElement)) {
+      throw new Error('no first row');
+    }
+    await click(box(first, 'Skip'));
+    expect(rows()[1]?.querySelector('[role="alert"]')).toBeNull();
+    const second = rows()[1];
+    if (!(second instanceof HTMLElement)) {
+      throw new Error('no second row');
+    }
+    // The second row skipped too: neither is flagged.
+    await click(box(first, 'Skip'));
+    await click(box(second, 'Skip'));
+    expect(rows()[0]?.querySelector('[role="alert"]')).toBeNull();
+    expect(rows()[1]?.querySelector('[role="alert"]')).toBeNull();
+  });
+});
+
+describe('rows Apply refuses as the same product twice (F5)', () => {
+  const plan: ImportAction[] = [
+    { kind: 'new', d: 'imp-a' },
+    { kind: 'new', d: 'imp-a', problem: 'same_product_twice' },
+  ];
+
+  it('two rows of one stated id stay flagged when the second is made new', () => {
+    expect([...rowsTwice([choice(), choice({ match: null })], plan)]).toEqual([1]);
+  });
+
+  it('a skipped row writes nothing; a later row then takes its product', () => {
+    expect([...rowsTwice([choice({ skip: true }), choice()], plan)]).toEqual([]);
+  });
+
+  it('a row matched by hand to a product an earlier row writes is flagged, in order', () => {
+    const updates: ImportAction[] = [
+      { kind: 'update', d: 'latte' },
+      { kind: 'new', d: 'imp-scone' },
+      { kind: 'update', d: 'tea' },
+    ];
+    expect([...rowsTwice([choice(), choice({ match: 'latte' }), choice()], updates)]).toEqual([1]);
+    expect([...rowsTwice([choice({ match: 'tea' }), choice(), choice()], updates)]).toEqual([2]);
+    // An update made new gets a fresh id of its own: nothing to flag.
+    expect([
+      ...rowsTwice(
+        [choice(), choice({ match: null }), choice({ match: null })],
+        [
+          { kind: 'update', d: 'latte' },
+          { kind: 'update', d: 'latte' },
+          { kind: 'update', d: 'latte' },
+        ],
+      ),
+    ]).toEqual([]);
   });
 });
 

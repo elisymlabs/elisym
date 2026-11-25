@@ -250,15 +250,28 @@ describe('media and upload routes (5.2, 5.6)', () => {
     expect(encodes).toBe(0);
   });
 
-  it('every media child busy and its queue full: 503 busy, nothing stored', async () => {
+  it('every media child busy and its queue full: 503 media_busy, nothing stored, no hourly hit', async () => {
+    let busy = true;
     const { call } = await admin(async () => {
-      throw new ParserBusyError();
+      if (busy) {
+        throw new ParserBusyError();
+      }
+      return undefined;
     });
     expect(await call('POST', '/v1/admin/media', new Uint8Array([9]))).toEqual({
       status: 503,
-      body: { error: 'busy' },
+      body: { error: 'media_busy' },
     });
     expect((await call('GET', '/v1/admin/media')).body.media).toEqual([]);
+    // Busy refusals cost nothing of the hour: 120 photos still go through after them.
+    for (let index = 0; index < 5; index += 1) {
+      expect((await call('POST', '/v1/admin/media', new Uint8Array([index]))).status).toBe(503);
+    }
+    busy = false;
+    for (let index = 0; index < 120; index += 1) {
+      expect((await call('POST', '/v1/admin/media', new Uint8Array([index]))).status).toBe(400);
+    }
+    expect((await call('POST', '/v1/admin/media', new Uint8Array([7]))).status).toBe(429);
   });
 
   it('images and files each have their own hourly limit', async () => {

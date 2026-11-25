@@ -260,6 +260,58 @@ describe('the field schema from a writer (4.5, N11)', () => {
     expect(result.serverWarning).toContain('503');
   });
 
+  it('a sticky name in another case is the published field, never left undefined (round 3 F4)', async () => {
+    const { fetcher } = server(['Allergens', 'halal']);
+    const result = await setFieldSchema({
+      signer: catalog.secretKey,
+      store: owner.pubkey,
+      client: relayWithGrant(),
+      now: NOW,
+      apiBase: API,
+      fetcher,
+      schema: SCHEMA,
+    });
+    expect(result.undefinedStrict).toEqual(['halal']);
+  });
+
+  it('a server answer it cannot read, or a failure ending in a stop, reads as one plain reason (F10, K9)', async () => {
+    const unreadable = (async (input: RequestInfo | URL) =>
+      String(input).includes('/unstrict')
+        ? new Response('<html>oops', { status: 200 })
+        : Response.json({
+            schema: { fields: [] },
+            hash: 'h',
+            stickyStrictNames: [],
+            undefinedStrict: [],
+          })) as typeof fetch;
+    const run = (fetcher: typeof fetch) =>
+      setFieldSchema({
+        signer: catalog.secretKey,
+        store: owner.pubkey,
+        client: relayWithGrant(),
+        now: NOW,
+        apiBase: API,
+        fetcher,
+        schema: SCHEMA,
+        unstrict: ['kosher'],
+      });
+    expect((await run(unreadable)).serverWarning).toBe(
+      'the server answered the unstrict list with something unreadable',
+    );
+    const stopped = (async () => {
+      throw new Error('socket closed.');
+    }) as typeof fetch;
+    expect((await run(stopped)).serverWarning).toBe(
+      'the server could not be asked to unstrict: socket closed',
+    );
+    const silent = (async () => {
+      throw new Error('');
+    }) as typeof fetch;
+    expect((await run(silent)).serverWarning).toBe(
+      'the server could not be asked to unstrict: no reason given',
+    );
+  });
+
   it('reads the server schema with its sticky names, or the relay copy when the server is out', async () => {
     const relay = relayWithGrant();
     const { fetcher } = server(['halal']);

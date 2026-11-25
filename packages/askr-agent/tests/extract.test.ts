@@ -197,6 +197,19 @@ describe('extractItems: what it keeps and drops (5.3)', () => {
     ]);
   });
 
+  it('reads groups of three only in text, never in a JSON number or after a zero (round 3 F8, G2)', async () => {
+    const prices: (string | number)[] = [1.234, '0.500', '0.250.000', '1.250.000', '999.999', 12.5];
+    const result = await extract(prices.map((price) => ({ title: 'Thing', price, unit: 0 })));
+    expect(result.items.map((item) => item.price)).toEqual([
+      '1.234',
+      '0.5',
+      undefined,
+      undefined,
+      undefined,
+      '12.5',
+    ]);
+  });
+
   it('clamps the confidence to 0..1', async () => {
     const result = await extract([
       { title: 'High', unit: 0, confidence: 7 },

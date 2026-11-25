@@ -122,25 +122,31 @@ export async function runFields(session: Session, options: FieldsOptions): Promi
           hint: 'the relay did not take the schema: run the resume command in about a minute',
           ...(typeof result.detail.message === 'string' ? { message: result.detail.message } : {}),
         });
+      case 'schema_busy':
+        throw session.notDone('schema_busy', {
+          hint: 'another request is saving the fields of this store: run the resume command in a moment',
+        });
       case 'inactive':
         throw inactiveExit(view, session.adminUrl);
       default:
         throw refusalExit(session, result);
     }
   }
+  // Folded, as readers match names: a sticky "Allergens" is the published "allergens".
+  const fold = session.askr.foldFieldName;
   const published = new Set(
     (Array.isArray(fields) ? fields : []).flatMap((field: unknown) =>
       typeof field === 'object' &&
       field !== null &&
       'name' in field &&
       typeof field.name === 'string'
-        ? [field.name]
+        ? [fold(field.name)]
         : [],
     ),
   );
   const after = await session.call<SchemaAnswer>('GET', '/v1/admin/schema');
   const undefinedStrict = after.ok
-    ? after.body.stickyStrictNames.filter((name) => !published.has(name))
+    ? after.body.stickyStrictNames.filter((name) => !published.has(fold(name)))
     : [];
   const unchecked = after.ok
     ? {}

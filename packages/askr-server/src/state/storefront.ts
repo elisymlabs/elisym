@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { STOREFRONT_ORIGIN } from '@elisym/askr';
+import { STOREFRONT_ORIGIN, foldFieldName } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
 import type { Db, Queryable } from '../db/db';
 import { UPLOAD_UNUSED_SECS } from '../media/uploads';
@@ -245,19 +245,23 @@ export class StorefrontDirectory {
   }
 
   /**
-   * Run `work` holding the store's schema lock (4.5), in a transaction its reads and writes go
-   * through (`tx`): one schema publish of a store at a time, on every instance.
+   * Run `work` holding the store's schema lock (4.5), in a short transaction its writes go
+   * through (`tx`): the store's strict names change by one request at a time, on every
+   * instance. Never waits: `busy` when another request holds it (409 `schema_busy`).
    */
   async withSchemaLock<Result>(
     owner: string,
     work: (tx: Queryable) => Promise<Result>,
-  ): Promise<Result> {
+  ): Promise<{ busy: true } | { busy: false; result: Result }> {
     return this.db.transaction(async (tx) => {
-      await tx.query('select pg_advisory_xact_lock($1, $2)', [
-        SCHEMA_LOCK_CLASS,
-        schemaLockKey(owner),
-      ]);
-      return work(tx);
+      const [lock] = await tx.query<{ locked: boolean }>(
+        'select pg_try_advisory_xact_lock($1, $2) as locked',
+        [SCHEMA_LOCK_CLASS, schemaLockKey(owner)],
+      );
+      if (lock?.locked !== true) {
+        return { busy: true as const };
+      }
+      return { busy: false as const, result: await work(tx) };
     });
   }
 
@@ -926,9 +930,21 @@ export class StorefrontDirectory {
     if (names.length === 0) {
       return [];
     }
+    // Folded, as readers match names: an unstrict of "allergens" drops a sticky "Allergens" too.
+    const wanted = new Set(names.map(foldFieldName));
+    const stored = await db.query<{ name: string }>(
+      'select name from schema_strict_names where owner = $1',
+      [owner],
+    );
+    const matching = stored
+      .map((row) => row.name)
+      .filter((name) => wanted.has(foldFieldName(name)));
+    if (matching.length === 0) {
+      return [];
+    }
     const removed = await db.query<{ name: string }>(
       'delete from schema_strict_names where owner = $1 and name = any($2::text[]) returning name',
-      [owner, [...names]],
+      [owner, matching],
     );
     return removed.map((row) => row.name).sort();
   }

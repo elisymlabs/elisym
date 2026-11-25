@@ -489,3 +489,38 @@ describe('field filters, each bound (4.4)', () => {
     expect(matchFieldFilter(may, { from: '2026-05-02' })).toBe('fail');
   });
 });
+
+describe('sticky strict names compare folded (round 3 F4)', () => {
+  const schemaOf = (fields: unknown[]) => {
+    const schema = parseFieldSchema(rawSchema({ v: 1, fields }));
+    if (schema === undefined) {
+      throw new Error('schema did not parse');
+    }
+    return schema;
+  };
+
+  it('a sticky name in another case makes the field strict, never a second undefined one', () => {
+    const effective = effectiveFieldSchema(schemaOf([{ ...ALLERGENS, strict: false }]), [
+      'Allergens',
+    ]);
+    expect(effective.fields.map((field) => [field.name, field.strict])).toEqual([
+      ['allergens', true],
+    ]);
+    expect(effective.undefinedStrict).toEqual([]);
+  });
+
+  it('case variants of one sticky name with no definition are one undefined field', () => {
+    const effective = effectiveFieldSchema(undefined, ['Halal', 'halal', 'kosher']);
+    expect(effective.undefinedStrict).toEqual(['Halal', 'kosher']);
+    expect(effective.fields.map((field) => field.name)).toEqual(['Halal', 'kosher']);
+  });
+
+  it('a field made strict by a folded sticky name reads unknown values as not specified', () => {
+    const effective = effectiveFieldSchema(schemaOf([{ ...ALLERGENS, strict: false }]), [
+      'ALLERGENS',
+    ]);
+    const [reading] = applySchema(item([attr('allergens', 'soy')]), effective).fields;
+    expect(reading?.strict).toBe(true);
+    expect(reading?.state).not.toBe('values');
+  });
+});

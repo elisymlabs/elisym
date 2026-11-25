@@ -201,7 +201,8 @@ const PlanRequestSchema = z.object({ plan: z.literal('free') });
 
 /** What a started catalog sync tells its caller: its id once it started, and how it ended. */
 interface SyncHooks {
-  started: (syncId: string) => Promise<void>;
+  /** Runs in the transaction that records the sync as started. */
+  started: (syncId: string, tx: Queryable) => Promise<void>;
   ended: (state: 'done' | 'failed') => Promise<void>;
 }
 
@@ -300,6 +301,8 @@ const ApplyRequestSchema = z.object({
 });
 /** Images and import files one store may send per hour (5.2, 5.6). */
 const FILES_PER_STORE_PER_HOUR = 120;
+/** Schema saves one store may make per hour (4.5): each reads the relay and publishes. */
+const SCHEMA_SAVES_PER_STORE_PER_HOUR = 60;
 const QrLabelSchema = z.object({
   label: z
     .string()
@@ -872,9 +875,15 @@ export function createAdminApi(
     // Publishing is paced (2.4), so a large catalog outlasts a request: it runs on, still holding
     // the guard, its status in GET /store on any instance.
     const syncId = randomId();
-    await deps.directory.startCatalogSync(store.owner, holder, syncId, diff, now());
     // Thrown, the guard is released by `withSyncGuard` and the sync reads as interrupted.
-    await hooks?.started(syncId);
+    await deps.directory.startCatalogSync(
+      store.owner,
+      holder,
+      syncId,
+      diff,
+      now(),
+      hooks === undefined ? undefined : (tx) => hooks.started(syncId, tx),
+    );
     void syncCatalog(options)
       .then(
         async (done) => {
@@ -943,6 +952,9 @@ export function createAdminApi(
   const siteChecksPerStore = new WindowLimiter(SITE_CHECKS_PER_HOUR, HOUR_MS);
   const mediaPerStore = new WindowLimiter(FILES_PER_STORE_PER_HOUR, HOUR_MS);
   const uploadsPerStore = new WindowLimiter(FILES_PER_STORE_PER_HOUR, HOUR_MS);
+  const schemaSavesPerStore = new WindowLimiter(SCHEMA_SAVES_PER_STORE_PER_HOUR, HOUR_MS);
+  /** Stores whose schema save runs here now (read, publish, store): one at a time per store. */
+  const schemaSaving = new Set<string>();
 
   /** The storefront's state for its admin: the slug, its page, a takedown, held slugs (2.4). */
   const storefrontView = async (storefront: StorefrontAccess, owner: string) => {
@@ -1082,7 +1094,9 @@ export function createAdminApi(
         encoded = await storefront.encodeMedia(bytes);
       } catch (error) {
         if (error instanceof ParserBusyError) {
-          return json({ error: 'busy' }, 503);
+          // Every encoder busy: the photo was not taken, so it does not count against the hour.
+          mediaPerStore.refund(owner);
+          return json({ error: 'media_busy' }, 503);
         }
         throw error;
       }
@@ -1352,8 +1366,10 @@ export function createAdminApi(
         ...(dryRun ? { dryRun: true } : {}),
       }),
       {
-        started: async (syncId) => {
-          await storefront.imports.startApply(owner, id, syncId);
+        started: async (syncId, tx) => {
+          // With the sync's start, in one transaction: a read in between never sees the new
+          // sync next to the last Apply's id and calls it failed.
+          await storefront.imports.startApply(owner, id, syncId, tx);
         },
         ended: async (state) => {
           if (state === 'done') {
@@ -1510,23 +1526,33 @@ export function createAdminApi(
         400,
       );
     }
-    // One save of a store at a time (read, publish, store), on every instance: two at once would
-    // read the same current schema and date their events the same second.
-    return storefront.directory.withSchemaLock(store.owner, (tx) =>
-      publishSchemaLocked(storefront, store, parsed.data, input.data, tx),
-    );
+    // One save of a store at a time (read, publish, store): two at once would read the same
+    // current schema and date their events the same second. A store is served (its catalog
+    // loaded) on the instance that holds its lease, so the save runs there; it holds no database
+    // connection while it reads the relay and publishes, and a second one is refused, not queued.
+    if (schemaSaving.has(store.owner)) {
+      return json({ error: 'schema_busy' }, 409);
+    }
+    if (!schemaSavesPerStore.hit(store.owner, now() * 1000)) {
+      return json({ error: 'rate_limited' }, 429);
+    }
+    schemaSaving.add(store.owner);
+    try {
+      return await publishSchemaHeld(storefront, store, parsed.data, input.data);
+    } finally {
+      schemaSaving.delete(store.owner);
+    }
   };
 
-  const publishSchemaLocked = async (
+  const publishSchemaHeld = async (
     storefront: StorefrontAccess,
     store: StoreRecord,
     request: z.infer<typeof PublishSchemaRequestSchema>,
     schemaInput: z.infer<typeof FieldSchemaInputSchema>,
-    tx: Queryable,
   ): Promise<Response> => {
     // The schema a reader takes now (4.1): its value ids stay out of reuse, and the new one is
     // dated after it, so a second save in the same second is never read as the older one.
-    const stored = await storefront.directory.storedSchema(store.owner, tx);
+    const stored = await storefront.directory.storedSchema(store.owner);
     let events: NostrEvent[];
     try {
       const read = await Promise.all(
@@ -1562,7 +1588,14 @@ export function createAdminApi(
     } catch (error) {
       return json({ error: 'publish_refused', message: errorText(error) }, 409);
     }
-    await storefront.directory.unstrict(store.owner, request.unstrict ?? [], tx);
+    // Only a published schema unstricts, in a short transaction under the store's schema lock;
+    // the store reloads once it committed.
+    const written = await storefront.directory.withSchemaLock(store.owner, (tx) =>
+      storefront.directory.unstrict(store.owner, request.unstrict ?? [], tx),
+    );
+    if (written.busy) {
+      return json({ error: 'schema_busy', id: event.id }, 409);
+    }
     storefront.reloadStore(store.owner);
     return json({ id: event.id }, 200);
   };
@@ -1632,9 +1665,14 @@ export function createAdminApi(
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
     }
-    const removed = await storefront.directory.unstrict(owner, parsed.data.names);
+    const written = await storefront.directory.withSchemaLock(owner, (tx) =>
+      storefront.directory.unstrict(owner, parsed.data.names, tx),
+    );
+    if (written.busy) {
+      return json({ error: 'schema_busy' }, 409);
+    }
     storefront.reloadStore(owner);
-    return json({ removed }, 200);
+    return json({ removed: written.result }, 200);
   };
 
   return async ({ request, clientAddress }) => {

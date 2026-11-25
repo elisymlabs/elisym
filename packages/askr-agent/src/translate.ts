@@ -17,6 +17,11 @@ export interface TranslationSource {
 export interface TranslationResult {
   /** id to translated text; ids the model left out or garbled are missing. */
   texts: Map<string, string>;
+  /**
+   * ids whose answer changed a number or a unit: they stay in the source language, and the
+   * caller records that so the string is not paid for again (7).
+   */
+  keptSource: Set<string>;
   cost: Decimal;
 }
 
@@ -36,49 +41,102 @@ const MAX_GROWTH = 4;
 
 /** A decimal digit in any script, as Unicode lists it (its ten digits run 0 to 9). */
 const DIGIT_RE = /^\p{Nd}$/u;
-/** A number in any script, and a short ASCII unit right after it ("5 oz", "250g"). */
-const NUMBER_RE = /(\p{Nd}+)(?:[ \u00a0]?([A-Za-z]{1,3})(?![A-Za-z]))?/gu;
-/** Unicode's longest run of adjacent digit blocks (the mathematical digits) is five tens. */
-const MAX_DIGIT_STEPS = 50;
+/** A number in any script, and the word or sign right after it ("5 oz", "250g", "250 г", "50 %"). */
+const NUMBER_RE = /(\p{Nd}+)(?:[ \u00a0\u202f]?(%|°?\p{L}+))?/gu;
+/**
+ * Unit tokens a number keeps as written (7): only these are checked, every other word after a
+ * number ("Serves 2 to 4", "3 pcs", "1 in stock") is free to be translated. "in" (inch) is left
+ * out: it reads as the English word far more often than as a unit.
+ */
+const UNIT_TOKENS: ReadonlySet<string> = new Set([
+  '%',
+  '°c',
+  '°f',
+  'cal',
+  'cl',
+  'cm',
+  'dl',
+  'fl',
+  'ft',
+  'g',
+  'kcal',
+  'kg',
+  'kj',
+  'km',
+  'l',
+  'lb',
+  'lbs',
+  'm',
+  'mg',
+  'ml',
+  'mm',
+  'oz',
+  'yd',
+  // NFKC folds the micro sign into the Greek mu.
+  '\u03bcg',
+]);
+const ASCII_RE = /^[\x20-\x7e°]*$/;
+
+interface TextNumber {
+  /** Its digits as ASCII, leading zeros kept. */
+  digits: string;
+  /** The word or sign right after it, as written. */
+  after: string;
+}
 
 /**
  * A digit's value: Unicode places each script's digits 0 to 9 in a row, so it is how many
- * digits stand right before it, modulo ten.
+ * digits stand right before it. Runs longer than ten (the mathematical and segmented digits)
+ * are folded to ASCII by NFKC before this is asked.
  */
 function digitValue(digit: string): number {
   const codePoint = digit.codePointAt(0) ?? 0;
   let steps = 0;
-  while (
-    steps < MAX_DIGIT_STEPS &&
-    codePoint - steps - 1 >= 0 &&
-    DIGIT_RE.test(String.fromCodePoint(codePoint - steps - 1))
-  ) {
+  while (codePoint - steps - 1 >= 0 && DIGIT_RE.test(String.fromCodePoint(codePoint - steps - 1))) {
     steps += 1;
   }
-  return steps % 10;
+  return steps;
 }
 
-/**
- * The numbers of a text, in order, each as its ASCII digits and the short unit after it:
- * numbers, prices, sizes and codes, whatever script the digits are in.
- */
-function numbersOf(text: string): string[] {
-  const numbers: string[] = [];
+/** The numbers of a text, in order, whatever script the digits are in, each with what follows it. */
+function numbersOf(text: string): TextNumber[] {
+  const numbers: TextNumber[] = [];
   for (const match of text.normalize('NFKC').matchAll(NUMBER_RE)) {
-    const digits = Array.from(match[1] ?? '', (digit) => String(digitValue(digit))).join('');
-    numbers.push(`${digits} ${match[2] ?? ''}`);
+    numbers.push({
+      digits: Array.from(match[1] ?? '', (digit) => String(digitValue(digit))).join(''),
+      after: match[2] ?? '',
+    });
   }
   return numbers;
 }
 
 /**
- * Whether a translation keeps every number of its source by value, in order, and the short
- * ASCII unit after each (7): "5 oz" never becomes "5 g".
+ * Whether a number of the translation keeps the source's unit: the same token, or a localized
+ * one written in another script ("250 g" may become "250 г"). Words that are not units are free.
+ */
+function sameUnit(source: TextNumber, translated: TextNumber): boolean {
+  const unit = source.after.toLowerCase();
+  if (!UNIT_TOKENS.has(unit)) {
+    return true;
+  }
+  const after = translated.after.toLowerCase();
+  return after === unit || (after.length > 0 && !ASCII_RE.test(after));
+}
+
+/**
+ * Whether a translation keeps every number of its source by value, in order, and the unit after
+ * each (7): "5 oz" never becomes "5 g".
  */
 function sameNumbers(source: string, translated: string): boolean {
   const before = numbersOf(source);
   const after = numbersOf(translated);
-  return before.length === after.length && before.every((number, index) => number === after[index]);
+  return (
+    before.length === after.length &&
+    before.every((number, index) => {
+      const other = after[index];
+      return other !== undefined && number.digits === other.digits && sameUnit(number, other);
+    })
+  );
 }
 
 function answerJson(text: string): unknown {
@@ -96,8 +154,8 @@ function answerJson(text: string): unknown {
 
 /**
  * Translate a batch of storefront strings (7): one call, a JSON map back. Answers for ids not
- * asked for, implausibly long ones, and ones whose numbers differ from the source's are dropped;
- * what is missing is asked again next run.
+ * asked for and implausibly long ones are dropped (asked again next run); ones whose numbers
+ * differ from the source's are listed in `keptSource`.
  */
 export async function translateStrings(input: {
   provider: LlmProvider;
@@ -138,18 +196,23 @@ export async function translateStrings(input: {
     throw new LlmError('translation answer is not the JSON asked for', undefined, cost);
   }
   const texts = new Map<string, string>();
+  const keptSource = new Set<string>();
   for (const [id, text] of Object.entries(answer.data.translations)) {
     const source = asked.get(id);
     const trimmed = text.trim();
     if (
-      source !== undefined &&
-      trimmed.length > 0 &&
-      trimmed.length <= source.length * MAX_GROWTH + 40 &&
-      // Numbers and units are never translated: a changed number keeps the source text (7).
-      sameNumbers(source, trimmed)
+      source === undefined ||
+      trimmed.length === 0 ||
+      trimmed.length > source.length * MAX_GROWTH + 40
     ) {
+      continue;
+    }
+    // Numbers and units are never translated: a changed number keeps the source text (7).
+    if (sameNumbers(source, trimmed)) {
       texts.set(id, trimmed);
+    } else {
+      keptSource.add(id);
     }
   }
-  return { texts, cost };
+  return { texts, keptSource, cost };
 }

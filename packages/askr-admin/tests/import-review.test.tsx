@@ -266,6 +266,28 @@ describe('what a draft row becomes (5.4, F13)', () => {
     expect(container.textContent).not.toContain('has variants');
   });
 
+  it('compares unreadable prices as written: the same text is no change, another one is (D12)', async () => {
+    const withPrice = (amount: string) =>
+      product('latte', 'Latte', {
+        price: { amount, currency: 'USD' },
+        variants: [{ id: '1', price: amount, available: true, values: [] }],
+      });
+    const same = await row({
+      row: draftRow({ price: 'about 4' }),
+      plan: UPDATE_LATTE,
+      products: [withPrice('about 4')],
+    });
+    expect(same.container.textContent).not.toContain('has variants');
+    await mounted?.unmount();
+    mounted = undefined;
+    const other = await row({
+      row: draftRow({ price: 'about 5' }),
+      plan: UPDATE_LATTE,
+      products: [withPrice('about 4')],
+    });
+    expect(other.container.textContent).toContain('has variants');
+  });
+
   it('flags a low-confidence read and shows the evidence (F14)', async () => {
     const { container } = await row({ row: draftRow({ confidence: 0.5 }) });
     expect(container.textContent).toContain('check this one');

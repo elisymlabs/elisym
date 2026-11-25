@@ -6,13 +6,16 @@ import {
   parseFieldSchema,
 } from '@elisym/askr';
 import type { StoreCatalog } from '@elisym/askr-agent';
+import type { Filter, NostrEvent } from 'nostr-tools';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import { describe, expect, it } from 'vitest';
 import { createAdminApi } from '../src/admin/api';
 import { KIND_HTTP_AUTH, sha256Hex } from '../src/admin/nip98';
 import { ShopRateLimiter } from '../src/connectors/http';
 import { ConnectorService } from '../src/connectors/service';
-import { StorefrontDirectory } from '../src/state/storefront';
+import type { Db, Queryable } from '../src/db/db';
+import { SCHEMA_LOCK_CLASS, StorefrontDirectory, schemaLockKey } from '../src/state/storefront';
+import { keepRetired } from '../src/worker/schema';
 import { MemoryRelay } from './connectors/helpers';
 import { HOLDER, NOW, stateWith, storeRecord, syntheticStore } from './fixtures';
 
@@ -33,11 +36,12 @@ async function setup(
   source: 'admin' | 'catalog',
   status: 'active' | 'pending' = 'active',
   schema?: EffectiveFieldSchema,
+  options: { db?: (db: Db) => Db; relay?: MemoryRelay; reloaded?: () => void } = {},
 ) {
   const store = syntheticStore();
   const seeded = await stateWith([storeRecord(store, status)]);
-  const relay = new MemoryRelay();
-  const storefront = new StorefrontDirectory(seeded.db);
+  const relay = options.relay ?? new MemoryRelay();
+  const storefront = new StorefrontDirectory(options.db?.(seeded.db) ?? seeded.db);
   const reloads: string[] = [];
   const api = createAdminApi({
     directory: seeded.directory,
@@ -54,7 +58,10 @@ async function setup(
     storefront: {
       directory: storefront,
       sideFor: () => (schema === undefined ? undefined : { schema: { schema, hash: 'h' } }),
-      reloadStore: (owner) => reloads.push(owner),
+      reloadStore: (owner: string) => {
+        reloads.push(owner);
+        options.reloaded?.();
+      },
       catalogFor: () => ({ config: { source: { kind: source } } }) as unknown as StoreCatalog,
     } as never,
     now: () => NOW,
@@ -180,5 +187,210 @@ describe('POST /v1/admin/catalog against the store schema (4.2)', () => {
       'POST',
     );
     expect(capped.body.error).toBe('invalid_items');
+  });
+});
+
+/** A relay whose reads wait for `gate`, and whose publishes can be made to fail. */
+class GatedRelay extends MemoryRelay {
+  gate: Promise<void> | undefined;
+  failPublish = false;
+  reads = 0;
+
+  override async query(relays: readonly string[], filter: Filter): Promise<NostrEvent[]> {
+    this.reads += 1;
+    await this.gate;
+    return super.query(relays, filter);
+  }
+
+  override async publish(relays: readonly string[], event: NostrEvent): Promise<void> {
+    if (this.failPublish) {
+      throw new Error('relay down');
+    }
+    await super.publish(relays, event);
+  }
+}
+
+/**
+ * A database whose transactions note their statements and their commit in `events`; a try of
+ * a schema lock whose key is in `held` reads as taken (another request holds it).
+ */
+function lockingDb(db: Db, events: string[], held: Set<number>): Db {
+  return {
+    query: (sql, params) => db.query(sql, params),
+    script: (sql) => db.script(sql),
+    transaction: async (work) => {
+      const result = await db.transaction((tx) =>
+        work({
+          query: async <Row extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            events.push(`${sql.split(' ')[0] ?? ''} ${JSON.stringify(params ?? [])}`);
+            if (sql.includes('pg_try_advisory_xact_lock') && held.has(Number(params?.[1]))) {
+              return [{ locked: false }] as unknown as Row[];
+            }
+            return tx.query<Row>(sql, params);
+          },
+          script: (sql) => tx.script(sql),
+        } satisfies Queryable),
+      );
+      events.push('commit');
+      return result;
+    },
+    listen: (channel, onNotify) => db.listen(channel, onNotify),
+    close: () => db.close(),
+  };
+}
+
+describe('PUT /v1/admin/schema holds nothing while it reads and publishes (round 3 F3)', () => {
+  it('a second save of the store while one runs is refused at once, then saves go through again', async () => {
+    const relay = new GatedRelay();
+    let open = () => undefined as void;
+    relay.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const { call } = await setup('admin', 'active', undefined, { relay });
+    const first = call({ schema: SCHEMA });
+    while (relay.reads === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(await call({ schema: SCHEMA })).toEqual({ status: 409, body: { error: 'schema_busy' } });
+    open();
+    expect((await first).status).toBe(200);
+    expect((await call({ schema: SCHEMA })).status).toBe(200);
+    expect(relay.published).toHaveLength(2);
+  });
+
+  it('at most 60 saves of a store an hour; a busy refusal does not count', async () => {
+    const { call } = await setup('admin');
+    for (let index = 0; index < 60; index += 1) {
+      expect((await call({ schema: SCHEMA })).status).toBe(200);
+    }
+    expect(await call({ schema: SCHEMA })).toEqual({
+      status: 429,
+      body: { error: 'rate_limited' },
+    });
+  });
+
+  it('unstricts in a short transaction under its schema lock, after the publish, and reloads once committed (S9)', async () => {
+    const events: string[] = [];
+    const { call, store, seeded, storefront } = await setup('admin', 'active', undefined, {
+      db: (db) => lockingDb(db, events, new Set()),
+      reloaded: () => events.push('reload'),
+    });
+    await seeded.db.query("insert into schema_strict_names (owner, name) values ($1, 'halal')", [
+      store.owner,
+    ]);
+    expect((await call({ schema: SCHEMA, unstrict: ['halal'] })).status).toBe(200);
+    const lock = `select ${JSON.stringify([SCHEMA_LOCK_CLASS, schemaLockKey(store.owner)])}`;
+    expect(events[0]).toBe(lock);
+    expect(events.filter((event) => event.startsWith('delete'))).toHaveLength(1);
+    expect(events.indexOf('commit')).toBeGreaterThan(
+      events.findIndex((event) => event.startsWith('delete')),
+    );
+    expect(events.at(-1)).toBe('reload');
+    expect(events.at(-2)).toBe('commit');
+    expect((await storefront.storedSchema(store.owner)).stickyStrictNames).toEqual([]);
+  });
+
+  it('a publish the relay refused unstricts nothing and reloads nothing', async () => {
+    const relay = new GatedRelay();
+    relay.failPublish = true;
+    const { call, store, seeded, storefront, reloads } = await setup('admin', 'active', undefined, {
+      relay,
+    });
+    await seeded.db.query("insert into schema_strict_names (owner, name) values ($1, 'halal')", [
+      store.owner,
+    ]);
+    expect((await call({ schema: SCHEMA, unstrict: ['halal'] })).body).toMatchObject({
+      error: 'publish_refused',
+    });
+    expect((await storefront.storedSchema(store.owner)).stickyStrictNames).toEqual(['halal']);
+    expect(reloads).toEqual([]);
+  });
+
+  it("the lock is the store's own: taken, a save and an unstrict answer schema_busy (S20)", async () => {
+    const events: string[] = [];
+    const held = new Set<number>();
+    const { call, store, seeded, storefront, reloads } = await setup('admin', 'active', undefined, {
+      db: (db) => lockingDb(db, events, held),
+    });
+    await seeded.db.query("insert into schema_strict_names (owner, name) values ($1, 'halal')", [
+      store.owner,
+    ]);
+    // Another store's lock is another key: it takes nothing from this one.
+    const other = syntheticStore();
+    expect(schemaLockKey(other.owner)).not.toBe(schemaLockKey(store.owner));
+    held.add(schemaLockKey(other.owner));
+    expect((await call({ schema: SCHEMA })).status).toBe(200);
+    held.add(schemaLockKey(store.owner));
+    const busy = await call({ schema: SCHEMA, unstrict: ['halal'] });
+    expect(busy).toMatchObject({ status: 409, body: { error: 'schema_busy' } });
+    expect(await call({ names: ['halal'] }, '/v1/admin/schema/unstrict', 'POST')).toEqual({
+      status: 409,
+      body: { error: 'schema_busy' },
+    });
+    expect((await storefront.storedSchema(store.owner)).stickyStrictNames).toEqual(['halal']);
+    expect(reloads).toEqual([store.owner]);
+  });
+});
+
+describe('sticky strict names compare folded on the server (round 3 F4)', () => {
+  it('unstricting "allergens" drops a sticky "Allergens"; the route answers what it removed', async () => {
+    const { call, store, seeded, storefront, reloads } = await setup('admin');
+    for (const name of ['Allergens', 'halal']) {
+      await seeded.db.query('insert into schema_strict_names (owner, name) values ($1, $2)', [
+        store.owner,
+        name,
+      ]);
+    }
+    expect(await call({ names: ['allergens'] }, '/v1/admin/schema/unstrict', 'POST')).toEqual({
+      status: 200,
+      body: { removed: ['Allergens'] },
+    });
+    expect((await storefront.storedSchema(store.owner)).stickyStrictNames).toEqual(['halal']);
+    expect(reloads).toEqual([store.owner]);
+    expect(await call({ names: ['nothing'] }, '/v1/admin/schema/unstrict', 'POST')).toEqual({
+      status: 200,
+      body: { removed: [] },
+    });
+  });
+
+  it('a field saved under another case of its name keeps its retired ids', () => {
+    const current = effectiveFieldSchema({
+      fields: [
+        {
+          name: 'Allergens',
+          label: 'Allergens',
+          type: 'multi-enum',
+          strict: true,
+          values: [
+            { id: 'milk', label: 'Milk', aliases: [] },
+            { id: 'nuts', label: 'Nuts', aliases: [] },
+          ],
+          retired: ['soy'],
+          facet: false,
+          onCard: false,
+        },
+      ],
+    });
+    const kept = keepRetired(current, [
+      { name: 'allergens', values: [{ id: 'milk' }], retired: ['soy'] },
+    ]);
+    expect(kept).toEqual({
+      fields: [{ name: 'allergens', values: [{ id: 'milk' }], retired: ['soy', 'nuts'] }],
+    });
+    expect(
+      keepRetired(current, [
+        { name: 'ALLERGENS', values: [{ id: 'milk' }, { id: 'nuts' }], retired: [] },
+      ]),
+    ).toMatchObject({ issues: [expect.stringContaining('soy')] });
+  });
+
+  it('a retired id named twice is published once, though nothing else changed (S22)', () => {
+    const field = { name: 'size', values: [{ id: 's' }], retired: ['old', 'old'] };
+    expect(keepRetired(effectiveFieldSchema(undefined), [field])).toEqual({
+      fields: [{ ...field, retired: ['old'] }],
+    });
+    const plain = { name: 'size', values: [{ id: 's' }], retired: ['old'] };
+    const same = keepRetired(effectiveFieldSchema(undefined), [plain]);
+    expect('fields' in same && same.fields[0]).toBe(plain);
   });
 });

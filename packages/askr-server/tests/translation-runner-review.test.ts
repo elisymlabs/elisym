@@ -291,3 +291,29 @@ describe('the strings a storefront translates (7)', () => {
     expect([...catalogStrings(catalog)]).toEqual([[contentHash('Soup'), 'Soup']]);
   });
 });
+
+describe('a string whose answer changed a number keeps its source text (7, round 3 F1)', () => {
+  it('is recorded once, never asked or queued again', async () => {
+    const data = await setup([itemFor('w', '5 oz tea', '')]);
+    const provider = translator((asked) => ({
+      text: JSON.stringify({
+        translations: Object.fromEntries(
+          Object.entries(asked).map(([id, value]) => [id, value === '5 oz tea' ? '5 g Tee' : 'x']),
+        ),
+      }),
+    }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['5 oz tea']]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('5 oz tea')])).toEqual(
+      new Map([[contentHash('5 oz tea'), '5 oz tea']]),
+    );
+    expect((await data.job())?.status).toBe('done');
+    // The next catalog load queues nothing, and a run asks nothing: it is not paid for again.
+    expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
+    await data.seeded.db.query('delete from translation_jobs');
+    await data.translations.enqueue(data.owner, 'de', NOW);
+    await data.runner(provider).tick();
+    expect(provider.asked).toHaveLength(1);
+  });
+});

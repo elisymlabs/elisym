@@ -179,7 +179,7 @@ export class TranslationRunner {
           break;
         }
         let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
-        let texts = new Map<string, string>();
+        const texts = new Map<string, string>();
         try {
           const result = await translateStrings({
             provider: model.provider,
@@ -189,7 +189,17 @@ export class TranslationRunner {
             to: job.lang,
           });
           outcome = { cost: result.cost };
-          texts = result.texts;
+          for (const [hash, text] of result.texts) {
+            texts.set(hash, text);
+          }
+          // A string whose answer changed a number keeps its source text in this language: it is
+          // recorded as its own translation, so it is never asked (and paid for) again (7).
+          for (const hash of result.keptSource) {
+            const source = batch.find((entry) => entry.id === hash);
+            if (source !== undefined) {
+              texts.set(hash, source.text);
+            }
+          }
         } catch (error) {
           outcome = { error };
           throw error;
