@@ -182,10 +182,9 @@ export {
   SourceRefSchema,
   autoAcceptStrict,
   caseFold,
-  freshImportItemD,
   importItemD,
+  manualImportItemD,
   mergeDraftItem,
   normalizeText,
   planImport,
-  sameImportKey,
 } from './import';

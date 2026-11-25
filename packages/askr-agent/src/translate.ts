@@ -18,7 +18,7 @@ export interface TranslationResult {
   /** id to translated text; ids the model left out or garbled are missing. */
   texts: Map<string, string>;
   /**
-   * ids whose answer changed a number or a unit: they stay in the source language, and the
+   * ids whose answer changed a number: they stay in the source language, and the
    * caller records that so the string is not paid for again (7).
    */
   keptSource: Set<string>;
@@ -41,46 +41,14 @@ const MAX_GROWTH = 4;
 
 /** A decimal digit in any script, as Unicode lists it (its ten digits run 0 to 9). */
 const DIGIT_RE = /^\p{Nd}$/u;
-/** A number in any script, and the word or sign right after it ("5 oz", "250g", "250 г", "50 %"). */
-const NUMBER_RE = /(\p{Nd}+)(?:[ \u00a0\u202f]?(%|°?\p{L}+))?/gu;
 /**
- * Unit tokens a number keeps as written (7), all in ASCII: only these are checked, and only for a
- * target language written in Latin; every other word after a number ("Serves 2 to 4", "3 pcs",
- * "1 in stock", "250 г") is free to be translated. "in" (inch) is left out: it reads as the
- * English word far more often than as a unit.
+ * A number in any script, its thousands groups merged: a run of digits, then any number of
+ * groups of exactly three digits each after a comma, a dot, an apostrophe or a space ("1,000",
+ * "1.000", "1'000", "1 000" are all 1000). A decimal number stays two runs ("2.5" and "2,5" are
+ * 2 and 5 either way), and so does a date ("11/25/2026", "25.11.2026").
  */
-const UNIT_TOKENS: ReadonlySet<string> = new Set([
-  '%',
-  '°c',
-  '°f',
-  'cal',
-  'cl',
-  'cm',
-  'dl',
-  'fl',
-  'ft',
-  'g',
-  'kcal',
-  'kg',
-  'kj',
-  'km',
-  'l',
-  'lb',
-  'lbs',
-  'm',
-  'mg',
-  'ml',
-  'mm',
-  'oz',
-  'yd',
-]);
-
-interface TextNumber {
-  /** Its digits as ASCII, leading zeros kept. */
-  digits: string;
-  /** The word or sign right after it, as written. */
-  after: string;
-}
+const NUMBER_RE = /\p{Nd}+(?:[,.' \u00a0\u202f]\p{Nd}{3}(?!\p{Nd}))*/gu;
+const GROUP_SEPARATOR_RE = /[,.' \u00a0\u202f]/gu;
 
 /**
  * A digit's value: Unicode places each script's digits 0 to 9 in a row, so it is how many
@@ -97,63 +65,32 @@ function digitValue(digit: string): number {
   return steps % 10;
 }
 
-/** The numbers of a text, in order, whatever script the digits are in, each with what follows it. */
-function numbersOf(text: string): TextNumber[] {
-  const numbers: TextNumber[] = [];
+/**
+ * The numbers of a text by value, sorted, whatever script their digits are in: each written in
+ * ASCII without leading zeros.
+ */
+function numbersOf(text: string): string[] {
+  const numbers: string[] = [];
   for (const match of text.normalize('NFKC').matchAll(NUMBER_RE)) {
-    numbers.push({
-      digits: Array.from(match[1] ?? '', (digit) => String(digitValue(digit))).join(''),
-      after: match[2] ?? '',
-    });
+    const digits = Array.from(match[0].replace(GROUP_SEPARATOR_RE, ''), (digit) =>
+      String(digitValue(digit)),
+    ).join('');
+    numbers.push(digits.replace(/^0+(?=\d)/u, ''));
   }
-  return numbers;
+  return numbers.sort();
 }
 
 /**
- * Whether a language is written in a script other than Latin, as its likely script says
- * ("ru" is Cyrillic). An unknown or malformed tag counts as Latin: the stricter reading.
+ * Whether a translation keeps the source's numbers (7): the same values, each as many times, in
+ * any order ("Bake 20 min at 180 °C" may say 180 °C first). Units are not
+ * checked: a unit is free to be written as the target language writes it ("2 lbs", "2 lb";
+ * "%50"). A number written another way ("½ l" as "0,5 l") is refused: a known limit, the
+ * string then stays in the source language.
  */
-function nonLatinScript(lang: string): boolean {
-  try {
-    const { script } = new Intl.Locale(lang).maximize();
-    return script !== undefined && script !== 'Latn';
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether a number of the translation keeps the source's unit. A unit is checked in one case
- * only: the source writes a unit token right after the number and the target language is
- * written in Latin, so the translation must write the same token ("5 oz" never becomes "5 g").
- * Any other word after a number, and any word for a target in another script, is free: a unit
- * in another script cannot be told from an ordinary word ("С 1998 г.") without a table per
- * language.
- */
-function sameUnit(source: TextNumber, translated: TextNumber, nonLatin: boolean): boolean {
-  const unit = source.after.toLowerCase();
-  if (nonLatin || !UNIT_TOKENS.has(unit)) {
-    return true;
-  }
-  return translated.after.toLowerCase() === unit;
-}
-
-/**
- * Whether a translation keeps every number of its source by value, in order, and the unit after
- * each (7): "5 oz" never becomes "5 g".
- */
-function sameNumbers(source: string, translated: string, nonLatin: boolean): boolean {
+function sameNumbers(source: string, translated: string): boolean {
   const before = numbersOf(source);
   const after = numbersOf(translated);
-  return (
-    before.length === after.length &&
-    before.every((number, index) => {
-      const other = after[index];
-      return (
-        other !== undefined && number.digits === other.digits && sameUnit(number, other, nonLatin)
-      );
-    })
-  );
+  return before.length === after.length && before.every((number, index) => number === after[index]);
 }
 
 function answerJson(text: string): unknown {
@@ -214,7 +151,6 @@ export async function translateStrings(input: {
   }
   const texts = new Map<string, string>();
   const keptSource = new Set<string>();
-  const nonLatin = nonLatinScript(input.to);
   for (const [id, text] of Object.entries(answer.data.translations)) {
     const source = asked.get(id);
     const trimmed = text.trim();
@@ -225,8 +161,8 @@ export async function translateStrings(input: {
     ) {
       continue;
     }
-    // Numbers and units are never translated: a changed number keeps the source text (7).
-    if (sameNumbers(source, trimmed, nonLatin)) {
+    // Numbers are never changed: a translation that changes one keeps the source text (7).
+    if (sameNumbers(source, trimmed)) {
       texts.set(id, trimmed);
     } else {
       keptSource.add(id);

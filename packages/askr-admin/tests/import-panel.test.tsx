@@ -1028,6 +1028,16 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
       ...rowsTwice([choice(), choice({ match: null }), choice({ match: null })], planned),
     ]).toEqual([]);
   });
+
+  it('a row made new by hand never clashes with a row matched to the product it was paired with', () => {
+    const planned: ImportAction[] = [
+      { kind: 'update', d: 'latte' },
+      { kind: 'update', d: 'tea' },
+    ];
+    expect([...rowsTwice([choice({ match: null }), choice({ match: 'latte' })], planned)]).toEqual(
+      [],
+    );
+  });
 });
 
 describe('import files (5.1)', () => {

@@ -298,7 +298,7 @@ describe('a string whose answer changed a number keeps its source text (7, round
     const provider = translator((asked) => ({
       text: JSON.stringify({
         translations: Object.fromEntries(
-          Object.entries(asked).map(([id, value]) => [id, value === '5 oz tea' ? '5 g Tee' : 'x']),
+          Object.entries(asked).map(([id, value]) => [id, value === '5 oz tea' ? '6 oz Tee' : 'x']),
         ),
       }),
     }));
@@ -326,7 +326,7 @@ describe('the admin sees which machine row is a kept source text (7, round 4)', 
         translations: Object.fromEntries(
           Object.entries(asked).map(([id, value]) => [
             id,
-            value === '5 oz tea' ? '5 g Tee' : `DE ${value}`,
+            value === '5 oz tea' ? '6 oz Tee' : `DE ${value}`,
           ]),
         ),
       }),

@@ -73,80 +73,62 @@ describe('translateStrings (7)', () => {
       from: 'en',
       to: 'de',
     });
+    // Order is free: "2 x 3" may become "3 x 2".
     expect([...result.texts]).toEqual([
       ['tea', '2 Tees, 0,5 l'],
+      ['swap', '3 x 2'],
       ['kept', '5 g Zucker'],
       ['none', 'Suppe'],
     ]);
   });
 
-  it('compares numbers by value in any script, by count, and keeps a short unit', async () => {
+  it('compares numbers as a multiset of values in any script, units unchecked', async () => {
     /** Source, translation, whether it is kept, and the target language (de unless named). */
     const cases: [string, string, boolean, string?][] = [
       ['5 g sugar', '５ g Zucker', true],
       ['5 g sugar', '٥ g سكر', true],
       ['250 ml', '۲۵۰ ml', true],
       ['250 ml', '٢٥١ ml', false],
+      ['5', '6', false],
       ['5', '5 5', false],
       ['5 5', '5', false],
-      ['5 oz', '5 g', false],
-      ['5oz tea', '5oz Tee', true],
-      ['5 OZ', '5 oz', true],
-      ['2 cups', '2 Tassen', true],
+      ['20 g', '20 g, 20 g', false],
+      // Whole numbers are compared, never their digits.
+      ['12', '21', false],
+      ['12 items', '1 2 Artikel', false],
       ['१२ items', '12 Artikel', true],
-      ['05 x', '5 x', false],
-      // Words after a number that are not units are translated freely (round 3 F1).
+      ['05 x', '5 x', true],
       ['Serves 2 to 4', 'Para 2 a 4', true],
       ['2 for $5', '2 por $5', true],
-      ['Size 10 or 12', 'Talla 10 o 12', true],
-      ['1 in stock', '1 auf Lager', true],
-      ['3 pcs', '3 Stk', true],
       ['7 días', '7 days', true],
-      // A Latin target keeps an ASCII unit token as written; a target in another script is not
-      // checked for units at all (round 5 F1).
+      // Units are written as the target language writes them (round 6 B).
+      ['50% off', '%50 indirim', true, 'tr'],
+      ['50% off', '%50 deskontua', true, 'eu'],
+      ['250 ml bottle', '250-ml-Flasche', true],
+      ['2 lbs', '2 lb', true],
+      ['20°C', '20° C', true],
+      ['20 cm x 30 cm', '20 x 30 cm', true],
       ['250 g flour', '250 г муки', true, 'ru'],
-      ['250 g flour', '250 г муки', false],
-      ['250 g', '250 кг', true, 'ru'],
-      ['5 oz', '5 кг', true, 'ru'],
-      ['5 oz', '5 унц', true, 'ru'],
-      ['5 oz', '5 унций', true, 'ru'],
-      ['5 oz', '5 унций', false, 'not a tag!'],
-      // A language with no known script reads as Latin too.
-      ['5 oz', '5 унций', false, 'qaa'],
-      ['5 oz', '5 gé', false, 'fr'],
       ['5 oz', '5 オンス', true, 'ja'],
-      // A source word that is not an ASCII unit token is never checked, nor is a unit the
-      // translation adds.
-      ['Сахар 250 г', 'Sugar 250 g', true, 'en'],
-      ['Сок 500 мл', 'Juice 500 ml', true, 'en'],
-      ['Сахар 250 г', 'Sugar 250 kg', true, 'en'],
-      ['Цукор 250 г', 'Цукор 250 г', true, 'uk'],
-      ['Since 1998', 'С 1998 г.', true, 'ru'],
-      ['Since 1998', 'Seit 1998 g', true],
-      ['250 Gramm', '250 g', true, 'en'],
-      ['50 percent', '50 %', true, 'en'],
-      ['5 apples', '5 kg', true],
-      ['5 apples', '5 яблок', true, 'ru'],
-      ['250 Gramm', '251 g', false, 'en'],
-      ['Сахар 250 г', 'Sugar 205 g', false, 'en'],
-      ['250 g flour', '250 Gramm Mehl', false],
-      ['250 g flour', '250 Mehl', false],
-      ['1 kg', '1 kg', true],
-      ['50% off', '50 % Rabatt', true],
-      ['50% off', '50 Rabatt', false],
-      ['5 µg', '5 µg', true],
-      // µ is not ASCII: the micro unit is not checked.
-      ['5 µg', '5 mg', true],
-      ['5 OZ', '5 g', false],
-      ['5 oz', '5 OZ', true],
-      ['50\u202f%', '50 %', true],
-      ['50%', '50\u202f%', true],
-      ['20°C', '20°F', false],
-      ['20 °C', '20 °C', true],
-      // NFKC: a mathematical digit is its ASCII value, ℃ is °C.
+      // Numbers may move (round 6 B).
+      ['Bake 20 min at 180 °C', 'Bei 180 °C 20 Min. backen', true],
+      ['Bake 20 min at 180 °C', '180 °Cで20分焼きます', true, 'ja'],
+      ['Bake 20 min at 180 °C', 'Bei 180 °C 25 Min. backen', false],
+      // Thousands groups are one number; a decimal number is two either way.
+      ['1,000 pieces', '1000 Stück', true],
+      ['1,000 pieces', '1.000 Stück', true],
+      ['1,000 pieces', '1 000 Stück', true],
+      ['1,000,000', '1.000.000', true],
+      ["1'000", '1000', true],
+      ['1,000 pieces', '1,001 Stück', false],
+      ['2.5 kg', '2,5 kg', true],
+      ['2.5 kg', '2,6 kg', false],
+      ['11/25/2026', '25.11.2026', true],
+      ['11/25/2026', '25.11.2027', false],
+      // A known limit: a number written another way is refused, and the string stays as written.
+      ['½ l', '0,5 l', false],
+      // NFKC: a mathematical digit is its ASCII value.
       ['\u{1D7D3} oz', '5 oz', true],
-      ['20℃', '20 °C', true],
-      ['20℃', '20 °F', false],
       // Pao and Eastern Pwo Karen digits run on with no gap: each still counts 0 to 9.
       ['\u{116D1} kg', '1 kg', true],
       ['\u{116DB} kg', '1 kg', true],
@@ -169,7 +151,7 @@ describe('translateStrings (7)', () => {
 
   it('lists answers rejected for their numbers as kept in the source language', async () => {
     const provider = stub(
-      JSON.stringify({ translations: { a: '5 g Tee', b: 'Suppe', c: 'x'.repeat(500) } }),
+      JSON.stringify({ translations: { a: '6 oz Tee', b: 'Suppe', c: 'x'.repeat(500) } }),
     );
     const result = await translateStrings({
       provider,

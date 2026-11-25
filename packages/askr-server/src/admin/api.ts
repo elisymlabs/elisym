@@ -20,13 +20,12 @@ import {
   type SyncRelayClient,
   decryptPrivateConfig,
   type ImportAction,
-  freshImportItemD,
   LostStrictFieldError,
+  manualImportItemD,
   mergeDraftItem,
   parseConfig,
   planImport,
   removePolicy,
-  sameImportKey,
   setPolicy,
   syncCatalog,
 } from '@elisym/askr';
@@ -1269,8 +1268,21 @@ export function createAdminApi(
       return json({ error: 'not_ready' }, 503);
     }
     const draftItems = draft.data.rows.map((row) => row.item);
-    const planned = await planImport(draftItems, [...listings.items.values()]);
     const chosen = new Map(parsed.data.rows.map((row) => [row.index, row]));
+    // The id each row made new by hand takes unless the plan already makes it new.
+    const manual = new Map<number, string>();
+    for (const [index, choice] of chosen) {
+      if (choice.match === null && choice.skip !== true && index < draftItems.length) {
+        manual.set(index, await manualImportItemD(id, index));
+      }
+    }
+    // A product an earlier Apply of this import wrote for a row made new by hand is that row's
+    // alone: never paired by title with another row on a retry.
+    const manualIds = new Set(manual.values());
+    const planned = await planImport(
+      draftItems,
+      [...listings.items.values()].filter((item) => !manualIds.has(item.d)),
+    );
     const items: CatalogItemInput[] = [];
     const problems: { index: number; error: string; names?: string[] }[] = [];
     const written = new Set<string>();
@@ -1280,19 +1292,15 @@ export function createAdminApi(
         continue;
       }
       let action: ImportAction | undefined = planned[index];
+      const manualD = manual.get(index);
       if (choice?.match === null) {
-        // An update made new by hand gets an id no planned or written row holds, picked from the
-        // draft alone so a re-Apply after a failed or partial publish picks the same one. Listed
-        // already for this row's title and first topic, it is that earlier write: updated in
-        // place, never created twice. A row the plan already makes new keeps the plan's id.
-        if (action?.kind !== 'new') {
-          const taken = new Set([...planned.map((plannedAction) => plannedAction.d), ...written]);
-          const d = await freshImportItemD(draftItems, index, taken);
-          const earlier = listings.items.get(d);
-          action =
-            earlier !== undefined && sameImportKey(earlier, row.item)
-              ? { kind: 'update', d }
-              : { kind: 'new', d };
+        // An update made new by hand takes this import row's own id: listed already, it is this
+        // row's earlier write (a retried Apply) and is updated in place, never created twice. A
+        // row the plan already makes new keeps the plan's id.
+        if (action?.kind !== 'new' && manualD !== undefined) {
+          action = listings.items.has(manualD)
+            ? { kind: 'update', d: manualD }
+            : { kind: 'new', d: manualD };
         }
       } else if (choice?.match !== undefined) {
         action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;
@@ -1322,9 +1330,9 @@ export function createAdminApi(
         continue;
       }
       if (action.kind === 'new' && listings.items.has(action.d)) {
-        // A new product is never written over one K already lists (it would lose its images):
-        // a fresh id for a row made new by hand that K lists for another product (renamed since
-        // its import, say) lands here, as would a change to planImport that picked a listed id.
+        // A new product is never written over one K already lists (it would lose its images).
+        // Should never happen: planImport steps past listed ids, and a listed id of a row made
+        // new by hand is updated above.
         problems.push({ index, error: 'd_taken' });
         continue;
       }
@@ -1417,7 +1425,7 @@ export function createAdminApi(
               hash,
               text,
               ...(entry?.machine === undefined ? {} : { machine: entry.machine }),
-              // The machine's answer changed a number or unit: the source text was kept (7).
+              // The machine's answer changed a number: the source text was kept (7).
               ...(entry?.keptSource === true ? { keptSource: true } : {}),
               ...(entry?.override === undefined ? {} : { override: entry.override }),
             };

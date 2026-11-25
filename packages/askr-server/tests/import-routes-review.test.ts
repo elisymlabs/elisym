@@ -4,6 +4,7 @@ import {
   buildCatalogItemEvent,
   effectiveFieldSchema,
   importItemD,
+  manualImportItemD,
   parseCatalogItem,
 } from '@elisym/askr';
 import type { StoreCatalog } from '@elisym/askr-agent';
@@ -312,10 +313,9 @@ describe('reviewing and applying an import (5.4)', () => {
     expect(await status(id)).toBe('applied');
   });
 
-  it('an Askr CSV d naming a hidden product updates it; a new id steps past an existing one', async () => {
+  it('an Askr CSV d naming a hidden product updates it; a row made new by hand gets its own id', async () => {
     const { listing, ready, call } = await admin();
     listing({ d: 'latte', title: 'Latte', hidden: true });
-    // The id "always a new one" starts from for Mocha (its first occurrence).
     const taken = await importItemD('Mocha', '', 0);
     listing({ d: taken, title: 'Mocha', hidden: true });
     const id = await ready([row('Latte again', { d: 'latte' }), row('Mocha')]);
@@ -323,7 +323,6 @@ describe('reviewing and applying an import (5.4)', () => {
       { kind: 'update', d: 'latte' },
       { kind: 'update', d: taken },
     ]);
-    // "Always a new one" for Mocha steps past the id the hidden Mocha already has.
     expect(
       await call('POST', `/v1/admin/imports/${id}/apply`, {
         rows: [{ index: 1, match: null }],
@@ -333,7 +332,7 @@ describe('reviewing and applying an import (5.4)', () => {
       status: 200,
       body: {
         diff: {
-          created: [await importItemD('Mocha', '', 1)],
+          created: [await manualImportItemD(id, 1)],
           updated: ['latte'],
           hidden: [],
           unchanged: [],
@@ -342,29 +341,54 @@ describe('reviewing and applying an import (5.4)', () => {
     });
   });
 
-  it('a re-Apply after a failed or partial publish picks the same id for a row made new by hand: no second product (round 5 F2)', async () => {
+  it('a row made new by hand creates a new product and touches neither product of its title (round 6 A)', async () => {
     const { listing, ready, call } = await admin();
-    listing({ d: 'latte', title: 'Latte' });
+    // Two products earlier imports created as Latte.
+    const older = await importItemD('Latte', '', 0);
+    const newer = await importItemD('Latte', '', 1);
+    listing({ d: older, title: 'Latte', createdAt: NOW - 40 });
+    listing({ d: newer, title: 'Latte', createdAt: NOW - 39 });
+    const id = await ready([row('Latte', { price: '5' })]);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
+      { kind: 'update', d: older },
+    ]);
+    const fresh = await manualImportItemD(id, 0);
+    expect([older, newer]).not.toContain(fresh);
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [{ index: 0, match: null }],
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: 200,
+      body: { diff: { created: [fresh], updated: [], hidden: [], unchanged: [] } },
+    });
+  });
+
+  it('a re-Apply after a failed or partial publish updates the product a row made new by hand created, however the plan pairs it now (round 6 A)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte', createdAt: NOW - 20 });
     const id = await ready([row('Latte')]);
     const apply = async () =>
       call('POST', `/v1/admin/imports/${id}/apply`, {
         rows: [{ index: 0, match: null }],
         dryRun: true,
       });
-    const fresh = await importItemD('Latte', '', 0);
+    const fresh = await manualImportItemD(id, 0);
     expect(await apply()).toEqual({
       status: 200,
       body: { diff: { created: [fresh], updated: [], hidden: [], unchanged: [] } },
     });
     // The first Apply published its new product, then the sync failed: the draft stays ready.
-    listing({ d: fresh, title: 'latte ', createdAt: NOW - 10 });
+    // Listed as older than `latte`, the plan alone would now pair the row with it.
+    listing({ d: fresh, title: 'Latte', createdAt: NOW - 30 });
     expect(await apply()).toEqual({
       status: 200,
       body: { diff: { created: [], updated: [fresh], hidden: [], unchanged: [] } },
     });
   });
 
-  it('several rows of one title made new by hand never overwrite each other on a retry (round 5 F2)', async () => {
+  it('several rows of one title made new by hand get ids of their own, also on a retry (round 6 A)', async () => {
     const { listing, ready, call } = await admin();
     listing({ d: 'latte-a', title: 'Latte', createdAt: NOW - 40 });
     listing({ d: 'latte-b', title: 'Latte', createdAt: NOW - 39 });
@@ -379,8 +403,9 @@ describe('reviewing and applying an import (5.4)', () => {
           dryRun: true,
         })
       ).body;
-    const first = await importItemD('Latte', '', 0);
-    const second = await importItemD('Latte', '', 1);
+    const first = await manualImportItemD(id, 0);
+    const second = await manualImportItemD(id, 1);
+    expect(first).not.toBe(second);
     expect(await apply()).toEqual({
       diff: { created: [first, second], updated: [], hidden: [], unchanged: [] },
     });
@@ -395,10 +420,9 @@ describe('reviewing and applying an import (5.4)', () => {
     });
   });
 
-  it('a fresh id K lists for another product is refused, never written over it (round 5 F2, F3)', async () => {
+  it('a renamed product an earlier import created never blocks a row made new by hand (round 6 A)', async () => {
     const { listing, ready, call } = await admin();
     listing({ d: 'latte', title: 'Latte' });
-    // The product an earlier import created as Latte, renamed since.
     listing({ d: await importItemD('Latte', '', 0), title: 'Mocha' });
     const id = await ready([row('Latte')]);
     expect(
@@ -407,22 +431,23 @@ describe('reviewing and applying an import (5.4)', () => {
         dryRun: true,
       }),
     ).toEqual({
-      status: 400,
-      body: { error: 'import_rows', problems: [{ index: 0, error: 'd_taken' }] },
+      status: 200,
+      body: {
+        diff: { created: [await manualImportItemD(id, 0)], updated: [], hidden: [], unchanged: [] },
+      },
     });
   });
 
-  it('a fresh id steps past an id a later row states, and past ids written in this Apply (round 5 F4)', async () => {
+  it('another row matched by hand to the product a row made new was paired with is not refused (round 6 A)', async () => {
     const { listing, ready, call } = await admin();
-    listing({ d: 'latte-a', title: 'Latte', createdAt: NOW - 40 });
-    listing({ d: 'latte-b', title: 'Latte', createdAt: NOW - 39 });
-    const stated = await importItemD('Latte', '', 0);
-    const id = await ready([row('Latte'), row('Latte'), row('Latte', { d: stated })]);
+    listing({ d: 'latte', title: 'Latte', createdAt: NOW - 40 });
+    listing({ d: 'tea', title: 'Tea', createdAt: NOW - 39 });
+    const id = await ready([row('Latte'), row('Tea'), row('Latte', { d: 'stated' })]);
     expect(
       await call('POST', `/v1/admin/imports/${id}/apply`, {
         rows: [
           { index: 0, match: null },
-          { index: 1, match: null },
+          { index: 1, match: 'latte' },
         ],
         dryRun: true,
       }),
@@ -430,13 +455,27 @@ describe('reviewing and applying an import (5.4)', () => {
       status: 200,
       body: {
         diff: {
-          // Row 0 steps past the stated id onto row 1's first one; row 1 steps past it in turn.
-          created: [await importItemD('Latte', '', 1), await importItemD('Latte', '', 2), stated],
-          updated: [],
+          created: [await manualImportItemD(id, 0), 'stated'],
+          updated: ['latte'],
           hidden: [],
           unchanged: [],
         },
       },
+    });
+  });
+
+  it('two rows matched to one existing product are still refused', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte' });
+    const id = await ready([row('Latte'), row('Tea')]);
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [{ index: 1, match: 'latte' }],
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: 400,
+      body: { error: 'import_rows', problems: [{ index: 1, error: 'same_product_twice' }] },
     });
   });
 

@@ -118,8 +118,8 @@ function rowProblemsOf(failure: unknown): Record<number, string> {
  * The rows Apply will refuse as `same_product_twice`, as the server walks them: in order, each
  * row not skipped writes the product it targets (the one picked, or the plan's), and a later row
  * targeting a product already written is refused. A row the plan updates but the merchant made
- * new gets a fresh id no other row plans, no listing holds and no earlier row wrote: it never
- * clashes. A row the plan already makes new keeps the plan's id.
+ * new gets an id of its own, made from the import and the row's place in it: it never clashes. A
+ * row the plan already makes new keeps the plan's id.
  */
 export function rowsTwice(
   choices: readonly RowChoice[],
@@ -447,6 +447,7 @@ export function ImportPanel({
   };
   const waiting = view?.status === 'queued' || view?.status === 'running';
   const draft = view?.status === 'ready' ? view.draft : null;
+  // The products Apply updates: a row made new by hand updates none.
   const updates = new Set(
     choices.flatMap((choice, index) => {
       const planned = view?.plan[index];

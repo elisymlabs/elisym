@@ -16,8 +16,8 @@ import {
   type DraftItem,
   DraftItemSchema,
   SourceRefSchema,
-  freshImportItemD,
   importItemD,
+  manualImportItemD,
   mergeDraftItem,
   planImport,
 } from '../src/import';
@@ -261,21 +261,13 @@ describe('planImport never gives two rows one product (5.4)', () => {
     ]);
   });
 
-  it('a row made new by hand starts at its occurrence and steps past every taken id', async () => {
-    const draft = [
-      { title: 'Scone', topics: [] },
-      { d: 'stated', title: 'Latte', topics: [] },
-      { title: 'Latte', topics: [] },
-      { title: 'latte', topics: [] },
-    ];
-    // Rows stating an id do not count toward the occurrence.
-    expect(await freshImportItemD(draft, 3, new Set())).toBe(await importItemD('latte', '', 1));
-    const first = await importItemD('Latte', '', 1);
-    const second = await importItemD('Latte', '', 2);
-    expect(await freshImportItemD(draft, 3, new Set([first, second]))).toBe(
-      await importItemD('Latte', '', 3),
-    );
-    await expect(freshImportItemD(draft, 4, new Set())).rejects.toThrow(RangeError);
+  it('a row made new by hand gets an id of its import and row alone', async () => {
+    const first = await manualImportItemD('import-1', 0);
+    expect(first).toMatch(/^imp-[0-9a-f]{12}$/);
+    expect(await manualImportItemD('import-1', 0)).toBe(first);
+    // Two rows of one title, or one row of another import, get other ids.
+    expect(await manualImportItemD('import-1', 1)).not.toBe(first);
+    expect(await manualImportItemD('import-2', 0)).not.toBe(first);
   });
 });
 

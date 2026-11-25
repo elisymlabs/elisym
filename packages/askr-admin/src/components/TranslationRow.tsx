@@ -17,7 +17,7 @@ function shortText(text: string): string {
 /**
  * One string of the storefront and its translation (7, m7). Unchanged machine text can be
  * approved: saved as the merchant's own, it is reviewed and never replaced. Source text kept
- * because the machine's answer changed a number or unit is not a translation to approve: the
+ * because the machine's answer changed a number is not a translation to approve: the
  * merchant can still type one of their own.
  */
 export function TranslationRow({ entry, typed, onType, onSave }: Props) {
@@ -27,7 +27,7 @@ export function TranslationRow({ entry, typed, onType, onSave }: Props) {
   const approve = machineOnly && !keptSource && typed === shown;
   let note: string | undefined;
   if (keptSource) {
-    note = 'kept in the source language (a number or unit differed)';
+    note = 'kept in the source language (a number differed)';
   } else if (machineOnly) {
     note = 'machine translated';
   }

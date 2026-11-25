@@ -740,6 +740,17 @@ export async function importItemD(
 }
 
 /**
+ * The `d` of draft row `index` of import `importId` that the plan pairs with a product but the
+ * merchant made new by hand (5.4): `imp-` and 12 hex of sha256 over the import id and the row
+ * index. It belongs to that row of that import alone, so a product listed under it is this row's
+ * earlier write (an Apply retried after a failed or partial publish), never another product.
+ */
+export async function manualImportItemD(importId: string, index: number): Promise<string> {
+  const hash = await sha256Hex(`${importId}:${index}`);
+  return `${IMPORT_D_PREFIX}${hash.slice(0, 12)}`;
+}
+
+/**
  * What Apply does with one draft item (5.4). `problem` marks a row Apply refuses as planned, with
  * the code the server's Apply answers for it: `same_product_twice` for a row stating the `d` an
  * earlier row states (skip one of them).
@@ -751,14 +762,6 @@ export type ImportAction = ({ kind: 'new'; d: string } | { kind: 'update'; d: st
 /** The (title, first topic) a draft item pairs by, case-folded (5.4). */
 function keyOf(title: string, topics: readonly string[]): string {
   return `${caseFold(title)}\n${caseFold(topics[0] ?? '')}`;
-}
-
-/** Whether two items share the case-folded (title, first topic) an import pairs by (5.4). */
-export function sameImportKey(
-  left: Pick<DraftItem, 'title' | 'topics'>,
-  right: Pick<DraftItem, 'title' | 'topics'>,
-): boolean {
-  return keyOf(left.title, left.topics) === keyOf(right.title, right.topics);
 }
 
 /**
@@ -830,30 +833,6 @@ async function freeImportItemD(
     d = await importItemD(title, topic, free);
   }
   return d;
-}
-
-/**
- * A new `d` for draft row `index` the merchant made new by hand (5.4), picked as `planImport`
- * picks one: from the row's occurrence among the earlier draft items of its title and first topic
- * that state no id, up past every id in `taken` (the server passes the plan's and the ones this
- * Apply wrote, never the catalog's, so a re-Apply of the same draft picks the same id).
- */
-export async function freshImportItemD(
-  draft: readonly Pick<DraftItem, 'd' | 'title' | 'topics'>[],
-  index: number,
-  taken: ReadonlySet<string>,
-): Promise<string> {
-  const item = draft[index];
-  if (item === undefined) {
-    throw new RangeError(`no draft row ${index}`);
-  }
-  const key = keyOf(item.title, item.topics);
-  const occurrence = draft
-    .slice(0, index)
-    .filter(
-      (earlier) => earlier.d === undefined && keyOf(earlier.title, earlier.topics) === key,
-    ).length;
-  return freeImportItemD(item.title, item.topics[0] ?? '', occurrence, taken);
 }
 
 /** The merchant's choices for one row of the review screen (5.4, 5.5). */
