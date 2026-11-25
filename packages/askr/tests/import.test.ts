@@ -209,6 +209,19 @@ describe('importItemD and planImport (5.4)', () => {
     expect(actions[2]).toMatchObject({ kind: 'new' });
     expect(actions[3]).toMatchObject({ kind: 'new' });
     expect(actions[2]?.d).not.toBe(actions[3]?.d);
+    // A stated id decides, whatever the title.
+    expect(
+      await planImport(
+        [
+          { d: 'c', title: 'Renamed', topics: [] },
+          { d: 'fresh', title: 'Soup', topics: ['starters'] },
+        ],
+        existing,
+      ),
+    ).toEqual([
+      { kind: 'update', d: 'c' },
+      { kind: 'new', d: 'fresh' },
+    ]);
   });
 });
 

@@ -588,3 +588,66 @@ export function workerSettings(
     entryAsksPerIpPerDayTotal: config.entryAsksPerIpPerDayTotal,
   };
 }
+
+/** What one import and one translation run may spend unless the environment says otherwise (5.8). */
+export const DEFAULT_IMPORT_MAX_USD = '0.5';
+export const DEFAULT_TRANSLATION_MAX_USD = '0.2';
+
+/** The model imports read files with (5.3): a vision-capable one, apart from the chat model. */
+export interface JobModelConfig {
+  model: ModelConfig;
+  price: ModelPrice;
+  importMaxUsd: string;
+  translationMaxUsd: string;
+}
+
+/**
+ * ASKR_IMPORT_MODEL (Anthropic, with ANTHROPIC_API_KEY) or ASKR_IMPORT_OPENROUTER_MODEL (with
+ * OPENROUTER_API_KEY and ASKR_IMPORT_OPENROUTER_PROVIDERS, US or EU hosts only), with
+ * ASKR_IMPORT_PRICE_INPUT / _CACHED_INPUT / _CACHE_WRITE / _OUTPUT, and the per-job caps
+ * ASKR_IMPORT_MAX_USD and ASKR_TRANSLATION_MAX_USD. Neither model set: imports read only Askr
+ * CSV files and translations do not run.
+ */
+export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
+  const env = withoutEmpty(rawEnv);
+  const openRouterModel = env.ASKR_IMPORT_OPENROUTER_MODEL;
+  const anthropicModel = env.ASKR_IMPORT_MODEL;
+  if (openRouterModel === undefined && anthropicModel === undefined) {
+    return undefined;
+  }
+  if (openRouterModel !== undefined && anthropicModel !== undefined) {
+    throw new Error('Set ASKR_IMPORT_MODEL or ASKR_IMPORT_OPENROUTER_MODEL, not both.');
+  }
+  const model: ModelConfig =
+    openRouterModel !== undefined
+      ? {
+          kind: 'openrouter',
+          apiKey: required(env, 'OPENROUTER_API_KEY'),
+          model: openRouterModel,
+          providers: openRouterProvidersFrom(openRouterModel, env.ASKR_IMPORT_OPENROUTER_PROVIDERS),
+          fallbacks: [],
+        }
+      : {
+          kind: 'anthropic',
+          apiKey: required(env, 'ANTHROPIC_API_KEY'),
+          model: anthropicModel ?? '',
+        };
+  const usd = (name: string) => positiveUsd(name, required(env, name));
+  return {
+    model,
+    price: {
+      input: usd('ASKR_IMPORT_PRICE_INPUT'),
+      cachedInput: usd('ASKR_IMPORT_PRICE_CACHED_INPUT'),
+      cacheWrite: usd('ASKR_IMPORT_PRICE_CACHE_WRITE'),
+      output: usd('ASKR_IMPORT_PRICE_OUTPUT'),
+    },
+    importMaxUsd: positiveUsd(
+      'ASKR_IMPORT_MAX_USD',
+      env.ASKR_IMPORT_MAX_USD ?? DEFAULT_IMPORT_MAX_USD,
+    ),
+    translationMaxUsd: positiveUsd(
+      'ASKR_TRANSLATION_MAX_USD',
+      env.ASKR_TRANSLATION_MAX_USD ?? DEFAULT_TRANSLATION_MAX_USD,
+    ),
+  };
+}

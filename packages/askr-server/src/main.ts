@@ -17,6 +17,8 @@ import {
   turnReserveFromEnv,
   workerSettings,
   positiveInteger,
+  jobModelFromEnv,
+  providerFor,
 } from './config';
 import { ShopRateLimiter } from './connectors/http';
 import { ConnectorService } from './connectors/service';
@@ -33,13 +35,16 @@ import { createRoutes } from './gateway/routes';
 import { createStoreDocs, statusFromDirectory } from './gateway/store-docs-http';
 import { createStorefrontApi } from './gateway/storefront';
 import { WidgetVersions, widgetBundle } from './gateway/widget';
+import { ImportRunner } from './imports/runner';
 import { DEFAULT_MEDIA_BASE, MediaDirectory } from './media/media';
 import { DEFAULT_MEDIA_MISSES_PER_IP_PER_MINUTE, createMediaRoute } from './media/route';
+import { ParserPool } from './parser/pool';
 import { StoreEventPublisher } from './publisher';
 import { createServerPool } from './relay/pool';
 import { poolSyncClient } from './relay/sync-client';
 import { BlobStore } from './state/blobs';
 import { reserveWarning } from './state/budget';
+import { ImportDirectory } from './state/imports';
 import { JobBudget } from './state/job-budget';
 import { PgState } from './state/pg-state';
 import { StorefrontDirectory } from './state/storefront';
@@ -108,6 +113,15 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   const mediaBase = (process.env.ASKR_MEDIA_BASE ?? DEFAULT_MEDIA_BASE).replace(/\/+$/, '');
   const media = new MediaDirectory(db, blobs, mediaBase);
   const jobBudget = new JobBudget(db);
+  const imports = new ImportDirectory(db);
+  // Refuses to start on a half-set import model; unset, imports read only Askr CSV files.
+  const jobModel = jobModelFromEnv(process.env);
+  const parser = new ParserPool({
+    concurrency: positiveInteger(
+      'ASKR_PARSER_CONCURRENCY',
+      process.env.ASKR_PARSER_CONCURRENCY ?? '1',
+    ),
+  });
   // Refuses to start on a bad model setting or a max_tokens the reservation cannot pay for.
   const config = serveConfigFromEnv(process.env);
   // Refuses to start on a bad Free setting or an old ASKR_AUTO_TIER* name; unset, Free answers
@@ -146,6 +160,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       sweep: async (now) => {
         // A dead job's reservation is charged in full past its deadline (5.8).
         await jobBudget.sweep(now);
+        await imports.sweep(now);
         return storefrontDirectory.sweep(now);
       },
       touch: (owner, now) => storefrontDirectory.touchStorefront(owner, now),
@@ -170,12 +185,14 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   let server: Server | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let recheckTimer: ReturnType<typeof setInterval> | undefined;
+  let importRunner: ImportRunner | undefined;
   let unlisten: (() => Promise<void>) | undefined;
   let shuttingDown = false;
   async function stopServing(): Promise<void> {
     server?.close();
     clearInterval(pollTimer);
     clearInterval(recheckTimer);
+    importRunner?.stop();
     connectors.stop();
     await unlisten?.().catch(() => undefined);
     // Turns in flight get a bounded wait, then the leases are given up so another instance
@@ -224,6 +241,36 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     connectors.stop();
     return;
   }
+  // Import jobs (5.3): one at a time per instance, any instance may take any store's job it serves.
+  importRunner = new ImportRunner({
+    imports,
+    blobs,
+    parser,
+    jobs: jobBudget,
+    ...(jobModel === undefined
+      ? {}
+      : {
+          model: {
+            provider: providerFor(jobModel.model, undefined, log),
+            price: jobModel.price,
+            maxUsd: jobModel.importMaxUsd,
+          },
+        }),
+    storeFor: (owner) => {
+      const catalog = catalogs.get(owner);
+      const side = worker.sides.get(owner);
+      return catalog === undefined || side === undefined
+        ? undefined
+        : {
+            schema: side.schema.schema,
+            language: catalog.config.language,
+            currency: catalog.config.currency,
+          };
+    },
+    holder: worker.holderId,
+    log,
+  });
+  importRunner.start();
   // Site proofs of QR code targets, re-read when due (3, N19).
   recheckTimer = setInterval(() => {
     recheckVerifiedOrigins({
@@ -311,6 +358,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       catalogFor: (owner) => catalogs.get(owner),
       media,
       blobs,
+      imports,
       reloadStore: (owner) => worker.reloadStore(owner),
     },
     billingSecrets,

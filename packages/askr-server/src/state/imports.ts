@@ -1,0 +1,243 @@
+import { randomBytes } from 'node:crypto';
+import Decimal from 'decimal.js-light';
+import type { Db } from '../db/db';
+
+/** An import job's lease, renewed every 30 s while it runs (5.3). */
+export const IMPORT_LEASE_SECS = 120;
+/** A draft waits this long for review, then expires (5.3). */
+export const IMPORT_EXPIRES_SECS = 7 * 24 * 60 * 60;
+/** A job is tried at most this many times (5.3). */
+export const MAX_IMPORT_ATTEMPTS = 2;
+/** Files and bytes of one import (5.1). */
+export const MAX_IMPORT_FILES = 10;
+export const MAX_IMPORT_BYTES = 40 * 1024 * 1024;
+/** Imports one store may have waiting or running at once. */
+export const MAX_PENDING_IMPORTS_PER_STORE = 2;
+
+export type ImportStatus =
+  | 'queued'
+  | 'running'
+  | 'ready'
+  | 'failed'
+  | 'applied'
+  | 'discarded'
+  | 'expired';
+
+/** A claimed job: what its worker needs, and the fence every write of it carries. */
+export interface ClaimedImport {
+  id: string;
+  owner: string;
+  uploads: string[];
+  attempt: number;
+}
+
+export interface ImportView {
+  id: string;
+  owner: string;
+  status: ImportStatus;
+  uploads: string[];
+  error: string | null;
+  draft: unknown;
+  cost: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface ImportRow extends Record<string, unknown> {
+  id: string;
+  owner: string;
+  status: ImportStatus;
+  uploads: string[];
+  error: string | null;
+  draft: unknown;
+  cost: string;
+  created_at: number;
+  expires_at: number;
+}
+
+function viewOf(row: ImportRow): ImportView {
+  const draft: unknown = typeof row.draft === 'string' ? JSON.parse(row.draft) : row.draft;
+  return {
+    id: row.id,
+    owner: row.owner,
+    status: row.status,
+    uploads: row.uploads,
+    error: row.error,
+    draft: draft ?? null,
+    cost: new Decimal(row.cost).toString(),
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  };
+}
+
+/**
+ * Import jobs (5.3): leased on their own row (never `leases`), unix-second times from the app
+ * clock (N20), at most two attempts. Every write of a running job is fenced by holder and
+ * attempt: zero rows changed means the lease was lost, and the worker stops at once.
+ */
+export class ImportDirectory {
+  constructor(private readonly db: Db) {}
+
+  /**
+   * A queued import of the store's own pending uploads (5.1): at most 10 files and 40 MB, none
+   * taken by another pending import. The reason when refused.
+   */
+  async create(
+    owner: string,
+    uploads: readonly string[],
+    now: number,
+  ): Promise<{ id: string } | { refused: 'bad_uploads' | 'too_large' | 'busy' }> {
+    const unique = [...new Set(uploads)];
+    if (
+      unique.length === 0 ||
+      unique.length !== uploads.length ||
+      unique.length > MAX_IMPORT_FILES
+    ) {
+      return { refused: 'bad_uploads' };
+    }
+    return this.db.transaction(async (tx) => {
+      await tx.query('select 1 from stores where owner = $1 for update', [owner]);
+      const [pending] = await tx.query<{ count: number }>(
+        `select count(*)::int as count from imports
+         where owner = $1 and status in ('queued', 'running')`,
+        [owner],
+      );
+      if ((pending?.count ?? 0) >= MAX_PENDING_IMPORTS_PER_STORE) {
+        return { refused: 'busy' as const };
+      }
+      const blobs = await tx.query<{ id: string; size: number }>(
+        `select b.id, b.size from blobs b
+         where b.owner = $1 and b.kind = 'upload' and b.id = any($2::text[])
+           and not exists (select 1 from imports i where b.id = any(i.uploads)
+                           and i.status in ('queued', 'running', 'ready'))`,
+        [owner, unique],
+      );
+      if (blobs.length !== unique.length) {
+        return { refused: 'bad_uploads' as const };
+      }
+      if (blobs.reduce((sum, blob) => sum + Number(blob.size), 0) > MAX_IMPORT_BYTES) {
+        return { refused: 'too_large' as const };
+      }
+      const id = randomBytes(12).toString('hex');
+      await tx.query(
+        `insert into imports (id, owner, status, uploads, created_at, expires_at)
+         values ($1, $2, 'queued', $3, $4, $5)`,
+        [id, owner, unique, now, now + IMPORT_EXPIRES_SECS],
+      );
+      return { id };
+    });
+  }
+
+  /** Take the oldest job that is queued, or running on a lapsed lease, under its next attempt. */
+  async claim(holder: string, now: number): Promise<ClaimedImport | undefined> {
+    const [row] = await this.db.query<{
+      id: string;
+      owner: string;
+      uploads: string[];
+      attempt: number;
+    }>(
+      `update imports
+          set lease_holder = $1, lease_until = $2, status = 'running', attempt = attempt + 1
+        where id = (select id from imports
+                     where (status = 'queued' or (status = 'running' and lease_until < $3))
+                       and attempt < $4
+                     order by created_at, id for update skip locked limit 1)
+       returning id, owner, uploads, attempt`,
+      [holder, now + IMPORT_LEASE_SECS, now, MAX_IMPORT_ATTEMPTS],
+    );
+    return row;
+  }
+
+  /** Renew the lease; false when it was lost (another holder, another attempt, or ended). */
+  async renew(job: ClaimedImport, holder: string, now: number): Promise<boolean> {
+    const rows = await this.db.query(
+      `update imports set lease_until = $4
+       where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running'
+       returning 1`,
+      [job.id, holder, job.attempt, now + IMPORT_LEASE_SECS],
+    );
+    return rows.length > 0;
+  }
+
+  /** End a running job: its draft for review, or its failure; fenced like every write. */
+  async finish(
+    job: ClaimedImport,
+    holder: string,
+    outcome:
+      | { status: 'ready'; draft: unknown; cost: string }
+      | { status: 'failed'; error: string; cost: string },
+  ): Promise<boolean> {
+    const rows = await this.db.query(
+      `update imports set status = $4, draft = $5::jsonb, error = $6, cost = $7,
+         lease_holder = null, lease_until = null
+       where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running'
+       returning 1`,
+      [
+        job.id,
+        holder,
+        job.attempt,
+        outcome.status,
+        outcome.status === 'ready' ? JSON.stringify(outcome.draft) : null,
+        outcome.status === 'failed' ? outcome.error : null,
+        outcome.cost,
+      ],
+    );
+    return rows.length > 0;
+  }
+
+  async get(owner: string, id: string): Promise<ImportView | undefined> {
+    const [row] = await this.db.query<ImportRow>(
+      `select id, owner, status, uploads, error, draft, cost, created_at, expires_at
+       from imports where owner = $1 and id = $2`,
+      [owner, id],
+    );
+    return row === undefined ? undefined : viewOf(row);
+  }
+
+  /** Jobs ahead of this one in the queue (5.7): queued or running, older. */
+  async ahead(id: string): Promise<number> {
+    const [row] = await this.db.query<{ count: number }>(
+      `select count(*)::int as count from imports i, imports self
+       where self.id = $1 and i.status in ('queued', 'running')
+         and (i.created_at, i.id) < (self.created_at, self.id)`,
+      [id],
+    );
+    return row?.count ?? 0;
+  }
+
+  /** Jobs waiting or running on every instance: past the cap, new imports wait (R11). */
+  async pendingCount(): Promise<number> {
+    const [row] = await this.db.query<{ count: number }>(
+      "select count(*)::int as count from imports where status in ('queued', 'running')",
+    );
+    return row?.count ?? 0;
+  }
+
+  /** A reviewed draft moves on once: applied or discarded. False when it was not `ready`. */
+  async close(owner: string, id: string, status: 'applied' | 'discarded'): Promise<boolean> {
+    const rows = await this.db.query(
+      `update imports set status = $3 where owner = $1 and id = $2 and status = 'ready'
+       returning 1`,
+      [owner, id, status],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Jobs whose last attempt's lease ran out fail; drafts past their week expire (5.3). Their
+   * uploads are then held by no pending import, and the storefront sweep removes them.
+   */
+  async sweep(now: number): Promise<void> {
+    await this.db.query(
+      `update imports set status = 'failed', error = 'interrupted', lease_holder = null,
+         lease_until = null
+       where status = 'running' and lease_until < $1 and attempt >= $2`,
+      [now, MAX_IMPORT_ATTEMPTS],
+    );
+    await this.db.query(
+      `update imports set status = 'expired', draft = null
+       where status = 'ready' and expires_at <= $1`,
+      [now],
+    );
+  }
+}

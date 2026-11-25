@@ -39,6 +39,18 @@ const CODES: Readonly<Record<string, string>> = {
     'This secret key was replaced, so it opens no store. Sign in with the new key; if you did not replace it, take your store back with "Lost your secret key?" on the sign-in page.',
   read_failed: "Your store's settings could not be read just now. Retry in a moment.",
   not_ready: "Your store's catalog is still loading on the server. Retry in a minute.",
+  import_admin_only:
+    'Imports write your products here, so they need the products to be kept here: switch the product source to this admin first.',
+  busy: 'Imports are busy right now. Retry in a few minutes.',
+  import_rows: 'Some rows cannot be applied. Fix or skip the rows shown and apply again.',
+  bad_uploads: 'Some files are missing or already used by another import. Upload them again.',
+  too_large: 'These files are too large for one import. Use at most 10 files and 40 MB in all.',
+  no_such_product:
+    'The product this row is matched to is no longer in your catalog. Match it again.',
+  same_product_twice: 'Two rows update the same product. Skip one, or match it to another product.',
+  value_not_in_draft:
+    'Confirm only values the import found. Edit the product afterwards to add others.',
+  no_price: 'A new product needs a price. Add it, or skip the row.',
   media_in_use:
     'This image is still used by a product or as your logo. Remove it there first, then delete it.',
   not_an_image: 'That file is not an image we can read. Use a JPEG, PNG or WebP photo.',

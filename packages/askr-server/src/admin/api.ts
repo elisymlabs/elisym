@@ -3,6 +3,7 @@ import {
   CONNECTOR_PLATFORMS,
   type CatalogItemInput,
   CatalogItemInputSchema,
+  DraftItemSchema,
   D_TAG_RE,
   KIND_CATALOG_AUTH,
   CONFIG_D_TAG,
@@ -14,7 +15,11 @@ import {
   type StoreConfig,
   type SyncRelayClient,
   decryptPrivateConfig,
+  type ImportAction,
+  importItemD,
+  mergeDraftItem,
   parseConfig,
+  planImport,
   removePolicy,
   setPolicy,
   syncCatalog,
@@ -37,6 +42,7 @@ import { type MediaDirectory, encodeMedia } from '../media/media';
 import { MAX_PENDING_UPLOAD_BYTES, sniffUpload } from '../media/uploads';
 import type { BlobStore } from '../state/blobs';
 import { budgetReached } from '../state/budget';
+import type { ImportDirectory } from '../state/imports';
 import { randomId } from '../state/pg-state';
 import { type StorefrontDirectory, storefrontBaseOf } from '../state/storefront';
 import { type CatalogSyncEnd, proofOrigins, type StoreDirectory } from '../state/stores';
@@ -193,6 +199,7 @@ export interface StorefrontAccess {
   catalogFor: (owner: string) => StoreCatalog | undefined;
   media: MediaDirectory;
   blobs: BlobStore;
+  imports: ImportDirectory;
 }
 
 const UnstrictRequestSchema = z.object({
@@ -205,6 +212,47 @@ const VerifySiteRequestSchema = z.object({ origin: z.string().max(2048) });
 const SITE_CHECKS_PER_HOUR = 10;
 const QR_LABEL_CHARS = 40;
 const MEDIA_PATH_RE = /^\/v1\/admin\/media\/([0-9a-f]{64})$/;
+const IMPORT_PATH_RE = /^\/v1\/admin\/imports\/([0-9a-f]{24})(?:\/(apply|discard))?$/;
+/** Imports waiting or running on every instance before new ones wait (R11). */
+const MAX_QUEUED_IMPORTS = 20;
+const ImportRequestSchema = z.object({
+  uploads: z
+    .array(z.string().regex(/^[0-9a-f]{32}$/))
+    .min(1)
+    .max(10),
+});
+const DraftSchema = z.object({
+  rows: z.array(
+    z.object({
+      item: DraftItemSchema,
+      accepted: z.record(z.string(), z.array(z.string())),
+      source: z.string().optional(),
+    }),
+  ),
+  dropped: z.number(),
+  files: z.array(z.unknown()),
+});
+const ApplyRequestSchema = z.object({
+  rows: z
+    .array(
+      z.object({
+        index: z.number().int().min(0),
+        skip: z.boolean().optional(),
+        /** The existing product to update; null: always a new one. */
+        match: z.string().regex(D_TAG_RE).nullable().optional(),
+        decisions: z
+          .object({
+            strictValues: z.record(z.string(), z.array(z.string()).max(40)).optional(),
+            complete: z.array(z.string()).max(30).optional(),
+            conflicts: z.record(z.string(), z.enum(['keep', 'draft'])).optional(),
+          })
+          .optional(),
+      }),
+    )
+    .max(20_000),
+  replace: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
+});
 /** Images and import files one store may send per hour (5.2, 5.6). */
 const FILES_PER_STORE_PER_HOUR = 120;
 const QrLabelSchema = z.object({
@@ -925,6 +973,183 @@ export function createAdminApi(
     return json({ error: 'not_found' }, 404);
   };
 
+  /** The import routes (5): create, read (with its plan against the catalog), apply, discard. */
+  const importRoute = async (
+    storefront: StorefrontAccess,
+    store: StoreRecord,
+    method: string,
+    pathname: string,
+    body: string,
+  ): Promise<Response> => {
+    const { owner } = store;
+    const catalogNow = storefront.catalogFor(owner);
+    if (method === 'POST' && pathname === '/v1/admin/imports') {
+      // Import writes through the server K: only an `admin` source store (5, 4.5).
+      if (store.status !== 'active' || catalogNow === undefined) {
+        return json({ error: 'inactive' }, 409);
+      }
+      if (catalogNow.config.source.kind !== 'admin') {
+        return json({ error: 'import_admin_only' }, 409);
+      }
+      const parsed = ImportRequestSchema.safeParse(parseJson(body));
+      if (!parsed.success) {
+        return json({ error: 'bad_request' }, 400);
+      }
+      if ((await storefront.imports.pendingCount()) >= MAX_QUEUED_IMPORTS) {
+        return json({ error: 'busy' }, 503);
+      }
+      const created = await storefront.imports.create(owner, parsed.data.uploads, now());
+      if ('refused' in created) {
+        return json({ error: created.refused === 'busy' ? 'busy' : created.refused }, 409);
+      }
+      return json({ id: created.id }, 200);
+    }
+    const match = IMPORT_PATH_RE.exec(pathname);
+    if (match === null) {
+      return json({ error: 'not_found' }, 404);
+    }
+    const [, id = '', action] = match;
+    const view = await storefront.imports.get(owner, id);
+    if (view === undefined) {
+      return json({ error: 'not_found' }, 404);
+    }
+    if (method === 'GET' && action === undefined) {
+      const draft = DraftSchema.safeParse(view.draft);
+      const plan =
+        draft.success && catalogNow !== undefined
+          ? await planImport(
+              draft.data.rows.map((row) => row.item),
+              [...catalogNow.items.values()],
+            )
+          : [];
+      return json(
+        {
+          id: view.id,
+          status: view.status,
+          error: view.error,
+          cost: view.cost,
+          expiresAt: view.expiresAt,
+          ahead:
+            view.status === 'queued' || view.status === 'running'
+              ? await storefront.imports.ahead(id)
+              : 0,
+          draft: draft.success ? draft.data : null,
+          plan,
+        },
+        200,
+      );
+    }
+    if (method === 'POST' && action === 'discard') {
+      return (await storefront.imports.close(owner, id, 'discarded'))
+        ? json({ status: 'discarded' }, 200)
+        : json({ error: 'not_ready' }, 409);
+    }
+    if (method !== 'POST' || action !== 'apply') {
+      return json({ error: 'not_found' }, 404);
+    }
+    if (view.status !== 'ready') {
+      return json({ error: 'not_ready' }, 409);
+    }
+    const side = storefront.sideFor(owner);
+    const draft = DraftSchema.safeParse(view.draft);
+    const parsed = ApplyRequestSchema.safeParse(parseJson(body));
+    if (catalogNow === undefined || side === undefined || !draft.success) {
+      return json({ error: 'not_ready' }, 503);
+    }
+    if (!parsed.success) {
+      return json({ error: 'bad_request' }, 400);
+    }
+    const existing = [...catalogNow.items.values()];
+    const planned = await planImport(
+      draft.data.rows.map((row) => row.item),
+      existing,
+    );
+    const chosen = new Map(parsed.data.rows.map((row) => [row.index, row]));
+    const items: CatalogItemInput[] = [];
+    const problems: { index: number; error: string }[] = [];
+    const written = new Set<string>();
+    for (const [index, row] of draft.data.rows.entries()) {
+      const choice = chosen.get(index);
+      if (choice?.skip === true) {
+        continue;
+      }
+      let action: ImportAction | undefined = planned[index];
+      if (choice?.match === null) {
+        action = {
+          kind: 'new',
+          d:
+            action?.kind === 'new'
+              ? action.d
+              : await importItemD(row.item.title, row.item.topics[0] ?? '', index),
+        };
+      } else if (choice?.match !== undefined) {
+        action = catalogNow.items.has(choice.match)
+          ? { kind: 'update', d: choice.match }
+          : undefined;
+      }
+      if (action === undefined) {
+        problems.push({ index, error: 'no_such_product' });
+        continue;
+      }
+      if (written.has(action.d)) {
+        problems.push({ index, error: 'same_product_twice' });
+        continue;
+      }
+      const strictValues = choice?.decisions?.strictValues ?? row.accepted;
+      // The merchant confirms values the draft holds, never new ones (5.5).
+      const offered = (name: string) =>
+        row.item.attrs.find((attr) => attr.name === name)?.values ?? [];
+      if (
+        Object.entries(strictValues).some(([name, ids]) =>
+          ids.some((valueId) => !offered(name).includes(valueId)),
+        )
+      ) {
+        problems.push({ index, error: 'value_not_in_draft' });
+        continue;
+      }
+      if (action.kind === 'new' && row.item.price === undefined) {
+        problems.push({ index, error: 'no_price' });
+        continue;
+      }
+      written.add(action.d);
+      items.push(
+        mergeDraftItem({
+          draft: row.item,
+          action,
+          ...(action.kind === 'update' ? { existing: catalogNow.items.get(action.d) } : {}),
+          currency: catalogNow.config.currency,
+          schema: side.schema.schema,
+          decisions: {
+            strictValues,
+            ...(choice?.decisions?.complete === undefined
+              ? {}
+              : { complete: choice.decisions.complete }),
+            ...(choice?.decisions?.conflicts === undefined
+              ? {}
+              : { conflicts: choice.decisions.conflicts }),
+          },
+        }),
+      );
+    }
+    if (problems.length > 0) {
+      return json({ error: 'import_rows', problems: problems.slice(0, 50) }, 400);
+    }
+    const dryRun = parsed.data.dryRun === true;
+    // Upsert by default: items not in the draft stay; "replace the whole catalog" hides them (5.4).
+    const response = await catalog(
+      store,
+      JSON.stringify({
+        items,
+        ...(parsed.data.replace === true ? {} : { mode: 'upsert' }),
+        ...(dryRun ? { dryRun: true } : {}),
+      }),
+    );
+    if (response.ok && !dryRun) {
+      await storefront.imports.close(owner, id, 'applied');
+    }
+    return response;
+  };
+
   /** The QR code routes (3): list, create, rename, archive and restore. */
   const qrRoute = async (
     storefront: StorefrontAccess,
@@ -1177,6 +1402,11 @@ export function createAdminApi(
       return storefront === undefined
         ? json({ error: 'not_found' }, 404)
         : mediaRoute(storefront, store, request.method, url.pathname, bytes);
+    }
+    if (url.pathname === '/v1/admin/imports' || url.pathname.startsWith('/v1/admin/imports/')) {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : importRoute(storefront, store, request.method, url.pathname, body);
     }
     if (url.pathname === '/v1/admin/qr-codes' || url.pathname.startsWith('/v1/admin/qr-codes/')) {
       return storefront === undefined

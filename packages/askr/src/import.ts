@@ -5,6 +5,7 @@ import {
   type CatalogAttr,
   type CatalogItem,
   type CatalogItemInput,
+  D_TAG_RE,
   PRICE_AMOUNT_RE,
 } from './events/catalog-item';
 import type { EffectiveFieldSchema, FieldDefinition } from './events/field-schema';
@@ -49,6 +50,8 @@ export interface DraftAttr {
 
 /** One product as the extractor read it (5.3). Fields it did not read are left out. */
 export interface DraftItem {
+  /** The product's own id, when the source states it (an Askr CSV): it decides the match. */
+  d?: string;
   title: string;
   description?: string;
   /** A plain decimal in the store currency. */
@@ -69,6 +72,7 @@ export const DraftAttrSchema = /* @__PURE__ */ z.object({
 });
 
 export const DraftItemSchema = /* @__PURE__ */ z.object({
+  d: z.string().regex(D_TAG_RE).optional(),
   title: z.string().min(1).max(LIMITS.TAG_VALUE_CHARS),
   description: z.string().max(LIMITS.DESCRIPTION_CHARS).optional(),
   price: z.string().regex(PRICE_AMOUNT_RE).optional(),
@@ -341,12 +345,13 @@ export async function importItemD(
 export type ImportAction = { kind: 'new'; d: string } | { kind: 'update'; d: string };
 
 /**
- * Pair the draft with the catalog (5.4, N17): an exact case-folded title within the same first
+ * Pair the draft with the catalog (5.4, N17): an item that states its id (an Askr CSV) is that
+ * product, or a new one under that id; otherwise an exact case-folded title within the same first
  * topic updates the existing item; several draft and several existing items of one (title, topic)
  * pair in order (the n-th draft item with the n-th existing one by `created_at`); the rest are new.
  */
 export async function planImport(
-  draft: readonly Pick<DraftItem, 'title' | 'topics'>[],
+  draft: readonly Pick<DraftItem, 'd' | 'title' | 'topics'>[],
   existing: readonly Pick<CatalogItem, 'd' | 'title' | 'topics' | 'createdAt'>[],
 ): Promise<ImportAction[]> {
   const keyOf = (title: string, topics: readonly string[]) =>
@@ -359,8 +364,14 @@ export async function planImport(
     byKey.set(key, [...(byKey.get(key) ?? []), item.d]);
   }
   const seen = new Map<string, number>();
+  const ids = new Set(existing.map((item) => item.d));
   const actions: ImportAction[] = [];
   for (const item of draft) {
+    // A stated id decides: that product, or a new one under that id.
+    if (item.d !== undefined) {
+      actions.push({ kind: ids.has(item.d) ? 'update' : 'new', d: item.d });
+      continue;
+    }
     const key = keyOf(item.title, item.topics);
     const occurrence = seen.get(key) ?? 0;
     seen.set(key, occurrence + 1);
