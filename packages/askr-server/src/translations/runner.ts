@@ -325,6 +325,22 @@ export class TranslationRunner {
         for (const hash of retried.kept) {
           kept.add(hash);
         }
+        const retryEstimate = buildTranslationCall({
+          price: model.price,
+          sources: batch,
+          from: input.from,
+          to: job.lang,
+          fullAnswer: true,
+        }).estimate;
+        const neverFits = call.estimate.plus(retryEstimate).greaterThan(model.maxUsd);
+        if (retried.stopped && neverFits && !texts.has(only.id) && !kept.has(only.id)) {
+          // Cut, and no run's cap can hold the cut call and its retry: it would be cut (and paid
+          // for) again on every run, so it keeps its source text now instead of waiting.
+          this.log(
+            `translation ${attempt.jobId}: a string cut at its answer cap cannot be retried within a run's cap, kept in its source language`,
+          );
+          keepSource(batch, only.id, texts, kept);
+        }
         return { texts, kept, stopped: retried.stopped };
       }
       this.log(
