@@ -1,4 +1,5 @@
 import {
+  LlmError,
   type LlmProvider,
   type ModelPrice,
   type StoreCatalog,
@@ -216,15 +217,17 @@ export class TranslationRunner {
    * its cap (`unfit` 'cap') records the first sendable string of the call it stopped at in its
    * source language, logged. Paid progress is what a paid call brought: a translation, or a
    * string kept in its source language because its answer changed a number, was still cut at
-   * TRANSLATE_MAX_TOKENS or was dropped (F2). Records made for free do not count: a never-sent
-   * string, and one whose estimate (or its retry's) is above the run's whole cap. Every run so
-   * makes progress, and what one string can cost is bounded by one fresh run's cap: without it,
-   * the same cut cascade would be paid for on every run. The string kept is the one the run
-   * stopped at, which may not be the one the model cut: when the cap runs out part way through a
-   * cascade, the first string of the call that no longer fits is kept, though another string of
-   * the batch may be what made its answers too long. That is accepted: it costs one string its
-   * translation, never more money. A run stopped by the store's budget (`unfit` 'budget') keeps
-   * nothing: a refused reservation costs nothing, and the string waits until the budget has room.
+   * TRANSLATE_MAX_TOKENS, was dropped (F2), or came back not in the form asked for (F3), and a
+   * string whose full-answer retry is above the run's whole cap (its cut call was paid). Records
+   * made for free do not count: a never-sent string, and one whose first call's estimate is above
+   * the run's whole cap. Every run so makes progress, and what one string can cost is bounded by
+   * one fresh run's cap: without it, the same cut cascade would be paid for on every run. The
+   * string kept is the one the run stopped at, which may not be the one the model cut: when the
+   * cap runs out part way through a cascade, the first string of the call that no longer fits is
+   * kept, though another string of the batch may be what made its answers too long. That is
+   * accepted: it costs one string its translation, never more money. A run stopped by the store's
+   * budget (`unfit` 'budget') keeps nothing: a refused reservation costs nothing, and the string
+   * waits until the budget has room.
    */
   private async keepStalled(job: ClaimedTranslation, stalled: TranslationSource): Promise<void> {
     const wrote = await this.deps.translations.put(
@@ -260,9 +263,12 @@ export class TranslationRunner {
    * reservation. An answer that drops a string (its id missing, empty, or implausibly long) is
    * asked again later, but a single string dropped keeps its source text, logged, so it is not
    * paid for on every run, and a batch whose every string was dropped is asked in halves, down to
-   * single strings (F2). `stopped`: the cap, the budget or the lease ended the run before every
-   * string was asked; what came back so far is still returned, with the error of a half that
-   * failed after others answered.
+   * single strings (F2). An answer the model could not give in the form asked for (not the JSON
+   * asked for, or another stop reason: paid, and the same on every run) is treated as one whose
+   * every string was dropped (F3); a provider status, a network error or an abort still fails
+   * the run, keeping nothing of that call. `stopped`: the cap, the budget or the lease ended the
+   * run before every string was asked; what came back so far is still returned, with the error of
+   * a half that failed after others answered.
    */
   private async translateBatch(input: BatchInput): Promise<BatchOutcome> {
     const { holder, model } = this.deps;
@@ -319,22 +325,25 @@ export class TranslationRunner {
       }
       if (call.estimate.greaterThan(model.maxUsd)) {
         // Above the run's whole cap, it never fits: it keeps its source text, as a cut one does.
+        // A full-answer retry comes after its paid cut call, so keeping it is paid progress (F2).
         this.log(
           `translation ${attempt.jobId}: a string estimated at ${call.estimate} is above the run's cap ${model.maxUsd}, kept in its source language`,
         );
         keepSource(batch, first.id, texts, kept);
-        return { texts, kept, stopped: false, paid: false };
+        return { texts, kept, stopped: false, paid: input.fullAnswer === true };
       }
       return { texts, kept, stopped: true, paid: false, unfit, stalled: first };
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
+    let unusable = false;
     try {
       result = await translateStrings({ call, provider: model.provider });
       outcome = { cost: result.cost };
     } catch (error) {
       outcome = { error };
-      if (!(error instanceof TranslationCutError)) {
+      unusable = unusableAnswer(error);
+      if (!unusable && !(error instanceof TranslationCutError)) {
         throw error;
       }
     } finally {
@@ -365,13 +374,15 @@ export class TranslationRunner {
         // Strings dropped beside others are asked again in a later batch.
         return { texts, kept, stopped: false, paid: true };
       }
+    }
+    if (result !== undefined || unusable) {
       if (batch.length > 1) {
-        // Every string dropped: halved down to single strings, so the rule below applies (F2).
+        // Every string dropped, or an answer not in the form asked for: halved down to single
+        // strings, so the rule below applies (F2, F3).
         return this.inHalves(input, batch, texts, kept);
       }
-      this.log(
-        `translation ${attempt.jobId}: a string the answer dropped is kept in its source language`,
-      );
+      const why = unusable ? 'whose answer was not in the form asked for' : 'the answer dropped';
+      this.log(`translation ${attempt.jobId}: a string ${why} is kept in its source language`);
       keepSource(batch, first.id, texts, kept);
       return { texts, kept, stopped: false, paid: true };
     }
@@ -457,9 +468,10 @@ interface BatchOutcome {
   stopped: boolean;
   /**
    * A paid call brought progress (the progress rule, 5.8): a translation, or a string kept in its
-   * source language because its answer changed a number, was still cut at TRANSLATE_MAX_TOKENS or
-   * was dropped. Never-sent strings and strings above the run's whole cap are recorded for free:
-   * they do not count.
+   * source language because its answer changed a number, was still cut at TRANSLATE_MAX_TOKENS,
+   * was dropped or was not in the form asked for, or because its full-answer retry (after a paid
+   * cut call) is above the run's whole cap. Never-sent strings and strings whose first call is
+   * above the run's whole cap are recorded for free: they do not count.
    */
   paid: boolean;
   /**
@@ -475,6 +487,21 @@ interface BatchOutcome {
   stalled?: TranslationSource;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
   error?: unknown;
+}
+
+/**
+ * A paid answer the model could not give in the form asked for (F3): not the JSON asked for, or a
+ * stop reason that is neither an answer nor a cut. `translateStrings` throws it with the call's
+ * cost and no status; a cut (`TranslationCutError`), a provider status (no cost), a network error
+ * or an abort (not an LlmError) is not one.
+ */
+function unusableAnswer(error: unknown): boolean {
+  return (
+    error instanceof LlmError &&
+    !(error instanceof TranslationCutError) &&
+    error.status === undefined &&
+    error.cost !== undefined
+  );
 }
 
 /** Record a batch string as its own translation, kept in the source language (7). */

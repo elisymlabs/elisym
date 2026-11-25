@@ -344,13 +344,16 @@ export function smallestTranslationEstimate(price: ModelPrice): Decimal {
 /**
  * Translate a batch of storefront strings (7): one call, a JSON map back. Numbers are sent as
  * placeholders numbered across the whole batch and put back verbatim, so the model never changes
- * one. Answers for ids not asked for and implausibly long ones are dropped (asked again next
- * run); ones that lose, repeat, edit or invent a placeholder (another string's included) or
- * change a digit outside them are listed in `keptSource`, as is a source holding a placeholder
- * bracket itself (never sent: its numbers could not be told apart), too number-heavy to send
- * (F3), or masking to numbers glued across an invisible character (round 13 F1). With nothing
- * left to send, no call is made. An answer cut at its token cap throws a TranslationCutError,
- * other unusable answers an LlmError, both carrying the call's cost.
+ * one. Answers for ids not asked for, empty and implausibly long ones are dropped: the runner asks
+ * a dropped string again (in a later batch, or in halves when every string of a call was dropped)
+ * and keeps a single dropped string in its source language; ones that lose, repeat, edit or invent
+ * a placeholder (another string's included) or change a digit outside them are listed in
+ * `keptSource`, as is a source holding a placeholder bracket itself (never sent: its numbers
+ * could not be told apart), too number-heavy to send (F3), or masking to numbers glued across an
+ * invisible character (round 13 F1). With nothing left to send, no call is made. An answer cut
+ * at its token cap throws a TranslationCutError, other unusable answers (not the JSON asked for,
+ * another stop reason) an LlmError with no status, both carrying the call's cost; the runner
+ * treats the latter as an answer that dropped every string.
  */
 export async function translateStrings(input: {
   call: TranslationCall;

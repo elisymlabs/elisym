@@ -94,12 +94,12 @@ type ReserveStop = 'too_large' | 'job_cap' | 'budget';
 /**
  * Stops after which what earlier calls read (this file's or earlier files') is kept as a ready
  * draft (5.8): those calls were paid for. `image_too_large`: an image's call is above the import's
- * whole cap; `cap_too_low`: a cut single unit or image could never be read in a fresh import, its
- * cut call's estimate and its full-answer retry's together above the import's whole cap (an
- * operator cap too low for EXTRACT_MAX_TOKENS, not a file to split); `page_cut`: a
- * single unit or an image still cut at EXTRACT_MAX_TOKENS. The file being read is marked with the
- * reason (`page_too_large` for `too_large`), the files after it `not_read`. With nothing read,
- * the import fails with the reason.
+ * whole cap; `cap_too_low`: a cut single unit or image could never be read in a fresh import, what
+ * its cut call charged and its full-answer retry's estimate together above the import's whole cap
+ * (an operator cap too low for EXTRACT_MAX_TOKENS, not a file to split); `page_cut`: a single unit
+ * or an image still cut at EXTRACT_MAX_TOKENS. The file being read is marked with the reason
+ * (`page_too_large` for `too_large`), the files after it `not_read`. With nothing read, the import
+ * fails with the reason.
  */
 const PARTIAL_STOPS: readonly string[] = [
   'too_large',
@@ -297,9 +297,12 @@ export class ImportRunner {
             this.stopLog(attempt, reservation, call, model, 'an image');
             throw new JobStop(stopOf(reservation, source));
           }
-          const read =
-            (await this.extractCut(model, attempt, tally, call, draft)) ??
-            (await this.extractFull(model, attempt, tally, store, call, draft, 'an image'));
+          const spentBefore = tally.spent;
+          let read = await this.extractCut(model, attempt, tally, call, draft);
+          if (read === undefined) {
+            const cut = { call, charged: tally.spent.minus(spentBefore) };
+            read = await this.extractFull(model, attempt, tally, store, cut, draft, 'an image');
+          }
           items.push(...read);
         }
         draft.rows.push(...modelRows(reading));
@@ -372,9 +375,11 @@ export class ImportRunner {
       const call = this.callFor(model, store, { kind: 'text', units: part });
       const reservation = await this.reserveCall(model, attempt, tally, call);
       if (reservation === 'reserved') {
+        const spentBefore = tally.spent;
         let read = await this.extractCut(model, attempt, tally, call, draft);
         if (read === undefined && part.length === 1) {
-          read = await this.extractFull(model, attempt, tally, store, call, draft, 'a text unit');
+          const cut = { call, charged: tally.spent.minus(spentBefore) };
+          read = await this.extractFull(model, attempt, tally, store, cut, draft, 'a text unit');
         }
         if (read === undefined) {
           ceiling = Math.ceil(part.length / 2);
@@ -419,19 +424,21 @@ export class ImportRunner {
    * A single unit or an image whose answer was cut (5.8): read once more with its answer cap at
    * EXTRACT_MAX_TOKENS (a dense page can hold hundreds of products), under its own reservation of
    * that call's estimate. A retry the import's cap refuses stops the job with `cap_too_low` when
-   * the unit or image could never be read in a fresh import: its cut call's estimate and the
-   * retry's together are above the import's whole cap (the operator's cap cannot hold both:
-   * splitting the file would not help). For a unit reached by halving a cut part, the cut call is
-   * its own single-unit one. Otherwise the cap refusal is `job_cap` (a smaller import would read
-   * it), and the store's budget refusing it is `budget`; one still cut, or cut already at that
-   * cap, stops it with `page_cut`.
+   * the unit or image could never be read in a fresh import: what its cut call actually charged
+   * and the retry's estimate together are above the import's whole cap (the operator's cap cannot
+   * hold both: splitting the file would not help). The charge, not the cut call's estimate: a cut
+   * call usually costs less than its estimate, and one billed above it is what a fresh import
+   * pays too. For a unit reached by halving a cut part, the cut call is its own single-unit one.
+   * Otherwise the cap refusal is `job_cap` (a smaller import would read it), and the store's
+   * budget refusing it is `budget`; one still cut, or cut already at that cap, stops it with
+   * `page_cut`.
    */
   private async extractFull(
     model: ImportModel,
     attempt: ImportAttempt,
     tally: { spent: Decimal },
     store: ImportStore,
-    cut: ExtractionCall,
+    cut: { call: ExtractionCall; charged: Decimal },
     draft: ImportDraft,
     what: string,
   ): Promise<DraftItem[]> {
@@ -441,14 +448,16 @@ export class ImportRunner {
       );
       return new JobStop('page_cut');
     };
-    if (cut.request.maxTokens >= EXTRACT_MAX_TOKENS) {
+    if (cut.call.request.maxTokens >= EXTRACT_MAX_TOKENS) {
       throw stillCut();
     }
-    const call = this.callFor(model, store, cut.source, true);
+    const call = this.callFor(model, store, cut.call.source, true);
     const reservation = await this.reserveCall(model, attempt, tally, call);
     if (reservation !== 'reserved') {
       this.stopLog(attempt, reservation, call, model, `${what} read again at its full answer cap`);
-      throw new JobStop(capTooLow(reservation, cut, call, model) ? 'cap_too_low' : reservation);
+      throw new JobStop(
+        capTooLow(reservation, cut.charged, call, model) ? 'cap_too_low' : reservation,
+      );
     }
     const read = await this.extractCut(model, attempt, tally, call, draft);
     if (read === undefined) {
@@ -614,16 +623,16 @@ function modelRows(reading: { items: DraftItem[]; texts: Map<string, string> }):
 
 /**
  * Whether a cut unit's or image's full-answer retry the import's cap refused (5.8) could never be
- * read in a fresh import: the cut call's estimate and the retry's together above the whole cap.
- * The store's budget refusing it is never the cap's fault.
+ * read in a fresh import: what the cut call charged and the retry's estimate together above the
+ * whole cap. The store's budget refusing it is never the cap's fault.
  */
 function capTooLow(
   reservation: ReserveStop,
-  cut: ExtractionCall,
+  cutCharged: Decimal,
   retry: ExtractionCall,
   model: ImportModel,
 ): boolean {
-  return reservation !== 'budget' && cut.estimate.plus(retry.estimate).greaterThan(model.maxUsd);
+  return reservation !== 'budget' && cutCharged.plus(retry.estimate).greaterThan(model.maxUsd);
 }
 
 /**

@@ -390,14 +390,71 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     expect(logs).toEqual([]);
   });
 
-  it('an answer declined is charged its price and the job fails', async () => {
-    const data = await setup(titles(2));
-    const provider = translator(() => ({ stopReason: 'refusal' }));
-    await data.runner(provider).enqueueFor(data.owner);
-    await data.runner(provider).tick();
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
-    const job = await data.job();
-    expect([job?.status, Number(job?.cost)]).toEqual(['failed', Number(CALL_COST)]);
+  it('an answer declined or not the JSON asked for is charged its price, asked in halves, each string kept, and spend stops growing (F3)', async () => {
+    const UNUSABLE_LOG =
+      'a string whose answer was not in the form asked for is kept in its source language';
+    for (const [name, answer] of [
+      ['declined', { stopReason: 'refusal' }],
+      ['not JSON', { text: 'Sorry, here you go: Suppe' }],
+      ['an unknown stop reason', { stopReason: 'unknown' }],
+    ] as const) {
+      const data = await setup(titles(2));
+      const provider = translator(() => answer);
+      const logs: string[] = [];
+      const spentAfter: string[] = [];
+      for (let run = 0; run < 3; run += 1) {
+        await data.runner(provider).enqueueFor(data.owner);
+        await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+        spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+      }
+      expect(
+        provider.asked.map((batch) => batch.length),
+        name,
+      ).toEqual([2, 1, 1]);
+      expect(spentAfter, name).toEqual(['0.0033', '0.0033', '0.0033']);
+      const listing = await data.translations.listing(data.owner, 'de');
+      expect(listing.map((entry) => [entry.machine, entry.keptSource]).sort(), name).toEqual([
+        ['Dish 0', true],
+        ['Dish 1', true],
+      ]);
+      const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
+      expect(logs, name).toEqual([
+        `translation ${row?.id}: ${UNUSABLE_LOG}`,
+        `translation ${row?.id}: ${UNUSABLE_LOG}`,
+      ]);
+      const job = await data.job();
+      expect([job?.status, Number(job?.cost)], name).toEqual(['done', 0.0033]);
+    }
+  });
+
+  it('a provider status, a network error, an abort or a failure with no price fails the run on every attempt, keeping nothing (F3)', async () => {
+    for (const [name, failure] of [
+      ['a status', () => new LlmError('LLM request failed with status 529', 529)],
+      [
+        'a status, even with a price',
+        () => new LlmError('LLM request failed with status 500', 500, new Decimal('0.0011')),
+      ],
+      ['no status and no price', () => new LlmError('unknown failure')],
+      ['a network error', () => new TypeError('fetch failed')],
+      ['an abort', () => new DOMException('The operation was aborted.', 'AbortError')],
+    ] as const) {
+      const data = await setup(titles(2));
+      const provider = translator(() => {
+        throw failure();
+      });
+      for (let run = 0; run < 3; run += 1) {
+        await data.runner(provider).enqueueFor(data.owner);
+        await data.runner(provider).tick();
+        expect((await data.job())?.status, name).toBe('failed');
+        await data.seeded.db.query('delete from translation_jobs');
+      }
+      // Asked whole on each run, never halved, and nothing recorded.
+      expect(
+        provider.asked.map((batch) => batch.length),
+        name,
+      ).toEqual([2, 2, 2]);
+      expect(await data.translations.listing(data.owner, 'de'), name).toEqual([]);
+    }
   });
 
   it('a call the provider refused with an HTTP status is charged nothing', async () => {
@@ -959,9 +1016,9 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
       if (count > 2) {
         return { stopReason: 'max_tokens' };
       }
-      // "Dish 3", sent as "Dish ⟦2:3⟧" in the second half.
+      // "Dish 3", sent as "Dish ⟦2:3⟧" in the second half: the provider refuses it (no charge).
       if (Object.values(asked).some((value) => value.endsWith(':3\u27e7'))) {
-        return { stopReason: 'refusal' };
+        throw new LlmError('LLM request failed with status 529', 529);
       }
       return {};
     });
@@ -969,7 +1026,7 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     await data.runner(provider).tick();
     expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2, 2]);
     expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0033');
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0022');
     expect((await data.job())?.status).toBe('failed');
   });
 
@@ -977,12 +1034,12 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     const data = await setup(titles(4));
     const provider = translator((asked) => {
       const values = Object.values(asked);
-      // "Dish 0" with others is cut, "Dish 1" alone is declined.
+      // "Dish 0" with others is cut, "Dish 1" alone is refused by the provider (no charge).
       if (values.length > 1 && values.some((value) => value.endsWith(':0\u27e7'))) {
         return { stopReason: 'max_tokens' };
       }
       if (values.length === 1 && values[0]?.endsWith(':1\u27e7')) {
-        return { stopReason: 'refusal' };
+        throw new LlmError('LLM request failed with status 529', 529);
       }
       return {};
     });
@@ -993,7 +1050,7 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect(await data.translations.translated(data.owner, 'de')).toEqual(
       new Set([contentHash('Dish 0')]),
     );
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0044');
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0033');
     expect((await data.job())?.status).toBe('failed');
   });
 });
@@ -1313,6 +1370,27 @@ describe('the translation runner and its lease (7, R7, F7)', () => {
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0022');
   });
 
+  it('a lease lost between halves, the first half paid: the second half is never asked, nothing is written or kept (F6b)', async () => {
+    const data = await setup(titles(4));
+    const provider = translator(async (asked) => {
+      if (Object.keys(asked).length > 2) {
+        return { stopReason: 'max_tokens' };
+      }
+      // The first half answers (and is charged); another holder takes the lease before the second.
+      await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    const logs: string[] = [];
+    // A cap that the second half would not fit: a stop at the cap, were the lease checked later.
+    await data.runner(provider, { maxUsd: '0.0035', log: (line) => logs.push(line) }).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2]);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0022');
+    expect(await data.translations.listing(data.owner, 'de')).toEqual([]);
+    expect(logs.some((line) => line.includes('kept in its source language'))).toBe(false);
+    expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
+  });
+
   it('a put refused (the lease fenced it out) ends the run', async () => {
     const data = await setup(titles(45));
     const provider = translator();
@@ -1621,11 +1699,11 @@ describe('only paid progress puts the progress rule off (5.8, second confirming 
     ]);
   });
 
-  it('a string kept for free (its retry above the whole cap) does not put the rule off: the string the second half stalled at is kept', async () => {
+  it('a string kept because its retry is above the whole cap, after its paid cut call, is paid progress: the string the second half stalled at waits (F2)', async () => {
     const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
     // The pair is cut for almost nothing; Soup alone is cut and billed 0.0035; its retry at 8 000
-    // (about 0.0095) is above the 0.005 cap, so Soup keeps its source for free; Tea (about 0.002)
-    // no longer fits what is left.
+    // (about 0.0095) is above the 0.005 cap, so Soup keeps its source after a paid call; Tea
+    // (about 0.002) no longer fits what is left.
     const provider = translator((asked) => ({
       stopReason: 'max_tokens',
       usage: Object.keys(asked).length > 1 ? tiny : drained,
@@ -1636,15 +1714,31 @@ describe('only paid progress puts the progress rule off (5.8, second confirming 
     expect(provider.asked).toEqual([['Soup', 'Tea'], ['Soup']]);
     expect(
       await data.translations.lookup(data.owner, 'de', [contentHash('Soup'), contentHash('Tea')]),
-    ).toEqual(
-      new Map([
-        [contentHash('Soup'), 'Soup'],
-        [contentHash('Tea'), 'Tea'],
-      ]),
+    ).toEqual(new Map([[contentHash('Soup'), 'Soup']]));
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([]);
+  });
+
+  it('a string kept for free (its first call above the whole cap) does not put the rule off: the string a later batch stalled at is kept (F6a)', async () => {
+    // Eleven titles of 1 020 characters fill one batch (11 x 1 090 of its 12 000) and are each
+    // above the 0.005 cap at once (about 0.0066): kept for free, no call made. The next batch,
+    // Soup and Tea, is cut and billed 0.0035: neither half (about 0.002) fits what is left.
+    const letters = 'ABCDEFGHIJK';
+    const long = [...letters].map((letter) =>
+      itemFor(`l${letter}`, `${'Long '.repeat(203)}Dish${letter}`, ''),
     );
-    // The string kept by the rule is Tea, the one the second half stalled at, not the first half's.
+    const data = await setup([...long, itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+    const provider = translator(() => ({ stopReason: 'max_tokens', usage: drained }));
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.005', log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea']]);
+    expect(logs.filter((line) => line.includes("above the run's cap"))).toHaveLength(11);
+    const translated = await data.translations.translated(data.owner, 'de');
+    expect(translated.size).toBe(12);
+    expect(translated.has(contentHash('Soup'))).toBe(true);
+    expect(translated.has(contentHash('Tea'))).toBe(false);
     expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
-      expect.stringContaining(`${contentHash('Tea')} kept in its source language`),
+      expect.stringContaining(`${contentHash('Soup')} kept in its source language`),
     ]);
   });
 
