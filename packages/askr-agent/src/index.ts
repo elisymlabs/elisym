@@ -68,6 +68,7 @@ export {
   storeBlock,
 } from './prompt';
 export { SKILL_NAMES, skillIndex, skillText } from './skills';
+export { type TranslationResult, type TranslationSource, translateStrings } from './translate';
 export { sanitizeAnswerText } from './text-sanitize';
 export { MAX_SEARCH_RESULTS, TOOL_SPECS, type TurnState, executeTool, newTurnState } from './tools';
 export {

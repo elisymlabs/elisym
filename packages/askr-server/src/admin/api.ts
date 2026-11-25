@@ -46,7 +46,9 @@ import type { ImportDirectory } from '../state/imports';
 import { randomId } from '../state/pg-state';
 import { type StorefrontDirectory, storefrontBaseOf } from '../state/storefront';
 import { type CatalogSyncEnd, proofOrigins, type StoreDirectory } from '../state/stores';
+import type { TranslationDirectory } from '../state/translations';
 import type { StoreRecord } from '../state/types';
+import { catalogStrings } from '../translations/strings';
 import type { StoreSide } from '../worker/catalog-loader';
 import { AUTH_WINDOW_SECS, checkNip98 } from './nip98';
 
@@ -200,6 +202,7 @@ export interface StorefrontAccess {
   media: MediaDirectory;
   blobs: BlobStore;
   imports: ImportDirectory;
+  translations: TranslationDirectory;
 }
 
 const UnstrictRequestSchema = z.object({
@@ -212,6 +215,11 @@ const VerifySiteRequestSchema = z.object({ origin: z.string().max(2048) });
 const SITE_CHECKS_PER_HOUR = 10;
 const QR_LABEL_CHARS = 40;
 const MEDIA_PATH_RE = /^\/v1\/admin\/media\/([0-9a-f]{64})$/;
+const TRANSLATION_PATH_RE = /^\/v1\/admin\/translations\/([a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)$/;
+const OverrideRequestSchema = z.object({
+  hash: z.string().regex(/^[0-9a-f]{64}$/),
+  text: z.string().min(1).max(LIMITS.DESCRIPTION_CHARS).nullable(),
+});
 const IMPORT_PATH_RE = /^\/v1\/admin\/imports\/([0-9a-f]{24})(?:\/(apply|discard))?$/;
 /** Imports waiting or running on every instance before new ones wait (R11). */
 const MAX_QUEUED_IMPORTS = 20;
@@ -1150,6 +1158,55 @@ export function createAdminApi(
     return response;
   };
 
+  /**
+   * A language's translations for review (7, m7): every string the store shows, with the
+   * machine's and the merchant's translation; `PUT` sets the merchant's (null: back to the
+   * machine's).
+   */
+  const translationRoute = async (
+    storefront: StorefrontAccess,
+    owner: string,
+    method: string,
+    lang: string,
+    body: string,
+  ): Promise<Response> => {
+    const catalogNow = storefront.catalogFor(owner);
+    if (catalogNow === undefined) {
+      return json({ error: 'not_ready' }, 503);
+    }
+    if (method === 'GET') {
+      const strings = catalogStrings(catalogNow);
+      const listing = new Map(
+        (await storefront.translations.listing(owner, lang)).map((entry) => [entry.hash, entry]),
+      );
+      return json(
+        {
+          lang,
+          strings: [...strings].map(([hash, text]) => ({
+            hash,
+            text,
+            ...(listing.get(hash)?.machine === undefined
+              ? {}
+              : { machine: listing.get(hash)?.machine }),
+            ...(listing.get(hash)?.override === undefined
+              ? {}
+              : { override: listing.get(hash)?.override }),
+          })),
+        },
+        200,
+      );
+    }
+    const parsed = OverrideRequestSchema.safeParse(parseJson(body));
+    if (!parsed.success) {
+      return json({ error: 'bad_request' }, 400);
+    }
+    if (!catalogStrings(catalogNow).has(parsed.data.hash)) {
+      return json({ error: 'not_found' }, 404);
+    }
+    await storefront.translations.override(owner, lang, parsed.data.hash, parsed.data.text, now());
+    return json({ ok: true }, 200);
+  };
+
   /** The QR code routes (3): list, create, rename, archive and restore. */
   const qrRoute = async (
     storefront: StorefrontAccess,
@@ -1402,6 +1459,12 @@ export function createAdminApi(
       return storefront === undefined
         ? json({ error: 'not_found' }, 404)
         : mediaRoute(storefront, store, request.method, url.pathname, bytes);
+    }
+    const translationPath = TRANSLATION_PATH_RE.exec(url.pathname);
+    if (translationPath !== null && (request.method === 'GET' || request.method === 'PUT')) {
+      return storefront === undefined
+        ? json({ error: 'not_found' }, 404)
+        : translationRoute(storefront, owner, request.method, translationPath[1] ?? '', body);
     }
     if (url.pathname === '/v1/admin/imports' || url.pathname.startsWith('/v1/admin/imports/')) {
       return storefront === undefined

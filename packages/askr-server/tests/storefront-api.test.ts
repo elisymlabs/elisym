@@ -153,6 +153,7 @@ async function setup(
     sideFor: (owner) => loader.sides.get(owner),
     isUnservable: () => false,
     report: (owner, reason, ipHash, now) => directory.report(owner, reason, ipHash, now),
+    languagesFor: async () => ['de'],
     mediaUrl: async (_owner, sha256) => `https://media.askr.test/abcdefghijkl/${sha256}.webp`,
     secretKey: generateSecretKey(),
     now: () => NOW,

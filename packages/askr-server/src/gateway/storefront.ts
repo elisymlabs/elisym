@@ -1,9 +1,20 @@
 import { createHmac } from 'node:crypto';
-import { type CatalogItem, type FieldReading, STOREFRONT_ORIGIN } from '@elisym/askr';
+import {
+  type CatalogItem,
+  type FieldDefinition,
+  type FieldReading,
+  STOREFRONT_ORIGIN,
+} from '@elisym/askr';
 import type { StoreCatalog } from '@elisym/askr-agent';
 import * as z from 'zod';
 import type { SlugLookup } from '../state/storefront';
 import type { StoreRecord } from '../state/types';
+import {
+  DESCRIPTION_TRANSLATED_CHARS,
+  contentHash,
+  fieldStrings,
+  itemStrings,
+} from '../translations/strings';
 import type { StoreSide } from '../worker/catalog-loader';
 import type { GatewayRequest } from './gateway';
 import { WindowLimiter, ipKey } from './limits';
@@ -33,6 +44,10 @@ export interface StorefrontApiDeps {
   sideFor: (owner: string) => StoreSide | undefined;
   isUnservable: (owner: string) => boolean;
   report: (owner: string, reason: string, ipHash: string, now: number) => Promise<void>;
+  /** The translated storefront languages a store may show: its config's, capped by its plan (7). */
+  languagesFor?: (owner: string) => Promise<string[]>;
+  /** Translations of content hashes in a language, the merchant's first (7). */
+  lookup?: (owner: string, lang: string, hashes: readonly string[]) => Promise<Map<string, string>>;
   /** The URL of one of the store's media files (the logo, 5.6). */
   mediaUrl?: (owner: string, sha256: string) => Promise<string | undefined>;
   /** Keys the reporter's IP hash. */
@@ -96,28 +111,70 @@ function priceOf(item: CatalogItem) {
   };
 }
 
-function card(catalog: StoreCatalog, item: CatalogItem) {
-  const [image] = item.images;
+/** A text as the visitor's language has it, or as written (7). */
+type Translate = (text: string) => string;
+const AS_WRITTEN: Translate = (text) => text;
+
+/** A field reading with its labels in the visitor's language (7); ids and units never change. */
+function translatedReading(reading: FieldReading, translate: Translate): FieldReading {
   return {
-    d: item.d,
-    title: item.title,
-    summary: cut(item.summary ?? item.description, CARD_SUMMARY_CHARS),
-    ...(image === undefined ? {} : { image }),
-    price: priceOf(item),
-    visibility: item.visibility,
-    topics: item.topics,
-    fields: cardFields(catalog, item),
+    ...reading,
+    label: translate(reading.label),
+    labels:
+      reading.type === 'enum' || reading.type === 'multi-enum'
+        ? reading.labels.map(translate)
+        : reading.labels,
   };
 }
 
+/** The summary a card shows: the item's own, else the start of its description (7). */
+function cardSummary(item: CatalogItem, translate: Translate): string {
+  if (item.summary !== undefined) {
+    return cut(translate(item.summary), CARD_SUMMARY_CHARS);
+  }
+  return cut(translate(cut(item.description, DESCRIPTION_TRANSLATED_CHARS)), CARD_SUMMARY_CHARS);
+}
+
+function card(catalog: StoreCatalog, item: CatalogItem, translate: Translate = AS_WRITTEN) {
+  const [image] = item.images;
+  return {
+    d: item.d,
+    title: translate(item.title),
+    summary: cardSummary(item, translate),
+    ...(image === undefined ? {} : { image }),
+    price: priceOf(item),
+    visibility: item.visibility,
+    topics: item.topics.map(translate),
+    fields: cardFields(catalog, item).map((reading) => translatedReading(reading, translate)),
+  };
+}
+
+/** The schema with its labels in the visitor's language (7). */
+function translatedSchema(fields: readonly FieldDefinition[], translate: Translate) {
+  return fields.map((field) => ({
+    ...field,
+    label: translate(field.label),
+    values: field.values.map((value) => ({ ...value, label: translate(value.label) })),
+  }));
+}
+
 /** The store header every storefront answer starts with (2.2). */
-function header(record: StoreRecord, catalog: StoreCatalog, logo: string | undefined) {
+function header(
+  record: StoreRecord,
+  catalog: StoreCatalog,
+  logo: string | undefined,
+  languages: readonly string[],
+  lang: string,
+) {
   const { config } = catalog;
   const storefront = config.storefront;
   return {
     name: config.name,
     language: config.language,
-    languages: [config.language, ...(storefront?.languages ?? [])],
+    /** The catalog's language, then the translated ones the plan allows (7). */
+    languages: [config.language, ...languages],
+    /** The language this answer is in: the asked one when it is translated, else the catalog's. */
+    lang,
     currency: config.currency,
     handoff: storefront?.handoff ?? 'link',
     strictNote: storefront?.strictNote ?? null,
@@ -130,20 +187,24 @@ function header(record: StoreRecord, catalog: StoreCatalog, logo: string | undef
 }
 
 /** A product's own page (2.2): every field with data and every strict one, cut to its byte cap. */
-function product(catalog: StoreCatalog, item: CatalogItem) {
+function product(catalog: StoreCatalog, item: CatalogItem, translate: Translate = AS_WRITTEN) {
   const fields = catalog
     .viewOf(item)
-    .fields.filter((reading) => reading.strict || reading.state !== 'unknown');
+    .fields.filter((reading) => reading.strict || reading.state !== 'unknown')
+    .map((reading) => translatedReading(reading, translate));
   const ownPage = catalog.pageUrl(item);
+  // The first 4 KiB of a description is translated; the rest stays as written (7).
+  const head = cut(item.description, DESCRIPTION_TRANSLATED_CHARS);
+  const description = `${translate(head)}${item.description.slice(head.length)}`;
   const body = {
     d: item.d,
-    title: item.title,
-    ...(item.summary === undefined ? {} : { summary: item.summary }),
+    title: translate(item.title),
+    ...(item.summary === undefined ? {} : { summary: translate(item.summary) }),
     description: '',
     images: item.images,
     price: priceOf(item),
     visibility: item.visibility,
-    topics: item.topics,
+    topics: item.topics.map(translate),
     options: item.options,
     variants: item.variants,
     fields,
@@ -156,10 +217,10 @@ function product(catalog: StoreCatalog, item: CatalogItem) {
   };
   const room = STOREFRONT_PRODUCT_BYTES - bytesOf(body);
   if (room <= 2) {
-    return { ...body, truncated: item.description.length > 0 };
+    return { ...body, truncated: description.length > 0 };
   }
   // The longest prefix of the description whose JSON fits the room left.
-  const points = [...item.description];
+  const points = [...description];
   let low = 0;
   let high = points.length;
   while (low < high) {
@@ -225,27 +286,48 @@ export function createStorefrontApi(
     return sha256 === undefined ? undefined : deps.mediaUrl?.(record.owner, sha256);
   };
 
-  const page = (
+  /** The translator for `lang` over `texts`: only a language the store has, else as written (7). */
+  const translatorFor = async (
+    owner: string,
+    lang: string | null,
+    languages: readonly string[],
+    texts: readonly string[],
+  ): Promise<Translate> => {
+    if (lang === null || !languages.includes(lang) || deps.lookup === undefined) {
+      return AS_WRITTEN;
+    }
+    const hashes = [...new Set(texts.map((text) => contentHash(text.trim())))];
+    const found = await deps.lookup(owner, lang, hashes);
+    return (text) => found.get(contentHash(text.trim())) ?? text;
+  };
+
+  const page = async (
     record: StoreRecord,
     catalog: StoreCatalog,
     url: URL,
     logo: string | undefined,
-  ): Response => {
+    languages: readonly string[],
+  ): Promise<Response> => {
     const cursor = url.searchParams.get('cursor') ?? '';
     const sorted = [...catalog.items.values()].sort(byD);
     const after = sorted.filter((item) => item.d > cursor);
+    const schemaFields = deps.sideFor(record.owner)?.schema.schema.fields ?? [];
+    const candidates = after.slice(0, STOREFRONT_PAGE_ITEMS);
+    const asked = url.searchParams.get('lang');
+    const translate = await translatorFor(record.owner, asked, languages, [
+      ...candidates.flatMap(itemStrings),
+      ...schemaFields.flatMap(fieldStrings),
+    ]);
+    const lang = translate === AS_WRITTEN || asked === null ? catalog.config.language : asked;
     const top = {
-      store: header(record, catalog, logo),
-      schema: { fields: deps.sideFor(record.owner)?.schema.schema.fields ?? [] },
+      store: header(record, catalog, logo, languages, lang),
+      schema: { fields: translatedSchema(schemaFields, translate) },
       total: sorted.length,
     };
     let room = STOREFRONT_PAGE_BYTES - bytesOf(top) - 64;
     const items: ReturnType<typeof card>[] = [];
-    for (const item of after) {
-      if (items.length >= STOREFRONT_PAGE_ITEMS) {
-        break;
-      }
-      const entry = card(catalog, item);
+    for (const item of candidates) {
+      const entry = card(catalog, item, translate);
       const size = bytesOf(entry) + 1;
       if (size > room && items.length > 0) {
         break;
@@ -301,8 +383,9 @@ export function createStorefrontApi(
       return new Response(null, { status: 204, headers: CORS });
     }
     const logo = await logoOf(record, catalog);
+    const languages = (await deps.languagesFor?.(record.owner)) ?? [];
     if (rest === undefined) {
-      return page(record, catalog, url, logo);
+      return page(record, catalog, url, logo, languages);
     }
     let d: string;
     try {
@@ -314,8 +397,17 @@ export function createStorefrontApi(
     if (item === undefined) {
       return json({ error: 'not_found' }, 404, true);
     }
+    const asked = url.searchParams.get('lang');
+    const translate = await translatorFor(record.owner, asked, languages, [
+      ...itemStrings(item),
+      ...(catalog.schema?.fields ?? []).flatMap(fieldStrings),
+    ]);
+    const lang = translate === AS_WRITTEN || asked === null ? catalog.config.language : asked;
     return json(
-      { store: header(record, catalog, logo), product: product(catalog, item) },
+      {
+        store: header(record, catalog, logo, languages, lang),
+        product: product(catalog, item, translate),
+      },
       200,
       true,
     );

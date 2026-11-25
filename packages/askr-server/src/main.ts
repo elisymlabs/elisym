@@ -49,13 +49,17 @@ import { JobBudget } from './state/job-budget';
 import { PgState } from './state/pg-state';
 import { StorefrontDirectory } from './state/storefront';
 import { StoreDirectory } from './state/stores';
+import { TranslationDirectory } from './state/translations';
 import type { PriceSource } from './stats';
+import { TranslationRunner, translatedLanguages } from './translations/runner';
+import { catalogStrings } from './translations/strings';
 import { isListed } from './worker/catalog';
 import { readStoreConfig } from './worker/config-read';
 import { Worker } from './worker/worker';
 
 /** How often site proofs due for a re-read are looked for (3). */
 const SITE_RECHECK_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const STORE_POLL_MS = 60_000;
 
@@ -114,6 +118,8 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   const media = new MediaDirectory(db, blobs, mediaBase);
   const jobBudget = new JobBudget(db);
   const imports = new ImportDirectory(db);
+  const translations = new TranslationDirectory(db);
+  let translationRunner: TranslationRunner | undefined;
   // Refuses to start on a half-set import model; unset, imports read only Askr CSV files.
   const jobModel = jobModelFromEnv(process.env);
   const parser = new ParserPool({
@@ -161,16 +167,45 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
         // A dead job's reservation is charged in full past its deadline (5.8).
         await jobBudget.sweep(now);
         await imports.sweep(now);
+        await translations.sweep(now);
         return storefrontDirectory.sweep(now);
       },
       touch: (owner, now) => storefrontDirectory.touchStorefront(owner, now),
       pruneVerified: (owner, origins) => storefrontDirectory.pruneVerified(owner, origins),
+      onLoaded: (owner) => {
+        translationRunner?.enqueueFor(owner).catch((error: unknown) => {
+          log(
+            `translations of ${owner} not queued: ${error instanceof Error ? error.message : 'unknown'}`,
+          );
+        });
+      },
     },
     log,
   });
   leasedBy = worker;
   const publisher = new StoreEventPublisher({ directory, pool, relayUrl, log });
   const catalogs = worker.catalogs;
+  /** The storefront languages a store may have translated: its config's, capped by its plan (7, Q1). */
+  const languagesFor = async (owner: string): Promise<string[]> => {
+    const catalog = catalogs.get(owner);
+    if (catalog === undefined) {
+      return [];
+    }
+    const limits = await storefrontDirectory.storeLimits(owner);
+    return translatedLanguages(catalog, limits?.storefrontLanguages ?? 0);
+  };
+  /**
+   * Once a day (N21): queue the translations still missing (a run stopped by its cap or the job
+   * budget does not wait for the next catalog change), and drop machine translations no string
+   * of the store uses any more, or of languages it no longer shows. Overrides always stay.
+   */
+  const dailyTranslationWork = async () => {
+    for (const [owner, catalog] of catalogs) {
+      const langs = await languagesFor(owner);
+      await translations.prune(owner, langs, [...catalogStrings(catalog).keys()]);
+      await translationRunner?.enqueueFor(owner);
+    }
+  };
   const syncClient = poolSyncClient(pool, relayUrl);
   const connectors = new ConnectorService({
     directory,
@@ -186,6 +221,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let recheckTimer: ReturnType<typeof setInterval> | undefined;
   let importRunner: ImportRunner | undefined;
+  let dailyTimer: ReturnType<typeof setInterval> | undefined;
   let unlisten: (() => Promise<void>) | undefined;
   let shuttingDown = false;
   async function stopServing(): Promise<void> {
@@ -193,6 +229,8 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     clearInterval(pollTimer);
     clearInterval(recheckTimer);
     importRunner?.stop();
+    translationRunner?.stop();
+    clearInterval(dailyTimer);
     connectors.stop();
     await unlisten?.().catch(() => undefined);
     // Turns in flight get a bounded wait, then the leases are given up so another instance
@@ -271,6 +309,31 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     log,
   });
   importRunner.start();
+  // Storefront translations (7): only with a job model; queued on catalog loads and once a day.
+  if (jobModel !== undefined) {
+    translationRunner = new TranslationRunner({
+      translations,
+      jobs: jobBudget,
+      model: {
+        provider: providerFor(jobModel.model, undefined, log),
+        price: jobModel.price,
+        maxUsd: jobModel.translationMaxUsd,
+      },
+      catalogFor: (owner) => catalogs.get(owner),
+      languagesFor,
+      holder: worker.holderId,
+      log,
+    });
+    translationRunner.start();
+    for (const owner of catalogs.keys()) {
+      void translationRunner.enqueueFor(owner).catch(() => undefined);
+    }
+  }
+  dailyTimer = setInterval(() => {
+    void dailyTranslationWork().catch((error: unknown) => {
+      log(`daily translation work failed: ${error instanceof Error ? error.message : 'unknown'}`);
+    });
+  }, DAY_MS);
   // Site proofs of QR code targets, re-read when due (3, N19).
   recheckTimer = setInterval(() => {
     recheckVerifiedOrigins({
@@ -359,6 +422,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       media,
       blobs,
       imports,
+      translations,
       reloadStore: (owner) => worker.reloadStore(owner),
     },
     billingSecrets,
