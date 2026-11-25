@@ -23,6 +23,12 @@ export function StoreSettingsForm({
   children,
 }: Props) {
   const [form, setForm] = useState(initial);
+  /**
+   * A store with no site of its own (the storefront alone) cannot get its owner key back: the
+   * recovery proves a site (Q5). Saving it asks the merchant to have kept the key first.
+   */
+  const noOwnSite = form.storefront && form.origins.trim() === '';
+  const [backedUp, setBackedUp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
@@ -49,6 +55,22 @@ export function StoreSettingsForm({
       }}
     >
       <StoreFields form={form} onChange={setForm} />
+      {noOwnSite ? (
+        <Notice tone="warn">
+          <span className="flex flex-col gap-8">
+            Without a site of your own, a lost secret key cannot be recovered: keep a copy of it (a
+            password manager, or the file under Advanced) before you save.
+            <label className="flex items-center gap-8">
+              <input
+                type="checkbox"
+                checked={backedUp}
+                onChange={(event) => setBackedUp(event.target.checked)}
+              />
+              I have a copy of my secret key
+            </label>
+          </span>
+        </Notice>
+      ) : null}
       {error === '' ? null : <Notice tone="error">{error}</Notice>}
       {done === '' ? null : <Notice tone="success">{done}</Notice>}
       {children}
@@ -57,7 +79,11 @@ export function StoreSettingsForm({
         <p className="text-13 text-text-2">
           Saving signs these settings with your secret key and replaces the previous ones.
         </p>
-        <button type="submit" className="btn btn-primary" disabled={busy || !canSubmit}>
+        <button
+          type="submit"
+          className="btn btn-primary"
+          disabled={busy || !canSubmit || (noOwnSite && !backedUp)}
+        >
           {busy ? 'Signing...' : submitLabel}
         </button>
       </div>

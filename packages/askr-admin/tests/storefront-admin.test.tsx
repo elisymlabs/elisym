@@ -304,3 +304,28 @@ describe('translations (7, m7)', () => {
     expect(mounted.container.textContent).toBe('');
   });
 });
+
+describe('a store with no site (Q5)', () => {
+  it('saving it asks for a copy of the secret key first', async () => {
+    const { StoreSettingsForm } = await import('../src/components/StoreSettingsForm');
+    const { EMPTY_FORM } = await import('../src/lib/store-form');
+    mounted = await mount(
+      <StoreSettingsForm
+        initial={{ ...EMPTY_FORM, name: 'Cafe', storefront: true, origins: '' }}
+        submitLabel="Sign and save"
+        onSubmit={async () => 'saved'}
+      />,
+    );
+    const { container } = mounted;
+    expect(container.textContent).toContain('a lost secret key cannot be recovered');
+    expect(buttonNamed(container, 'Sign and save').disabled).toBe(true);
+    const copy = [...container.querySelectorAll('label')]
+      .find((label) => label.textContent === 'I have a copy of my secret key')
+      ?.querySelector('input');
+    if (!(copy instanceof HTMLInputElement)) {
+      throw new Error('no copy box');
+    }
+    await click(copy);
+    expect(buttonNamed(container, 'Sign and save').disabled).toBe(false);
+  });
+});
