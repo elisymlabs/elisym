@@ -227,8 +227,9 @@ function answerJson(text: string): unknown {
  * run); ones that lose, repeat, edit or invent a placeholder (another string's included) or
  * change a digit outside them are listed in `keptSource`, as is a source holding a placeholder
  * bracket itself (never sent: its numbers could not be told apart), too number-heavy to send
- * (F3), or masking to numbers glued across an invisible character (round 13 F1). With nothing left to send, no call is made. An answer cut at its token cap throws a
- * TranslationCutError, other unusable answers an LlmError, both carrying the call's cost.
+ * (F3), or masking to numbers glued across an invisible character (round 13 F1). With nothing
+ * left to send, no call is made. An answer cut at its token cap throws a TranslationCutError,
+ * other unusable answers an LlmError, both carrying the call's cost.
  */
 export async function translateStrings(input: {
   provider: LlmProvider;

@@ -656,6 +656,8 @@ describe('translateStrings, round 13', () => {
       ['5 g', '⟦1:5⟧\u{e0100}0 g', false],
       // The Hangul filler (Lo).
       ['5 g, 0 sugar', '⟦1:5⟧\u3164⟦2:0⟧ g', false],
+      // A format character that is not default-ignorable (an annotation anchor) still hides nothing.
+      ['5 g, 0 sugar', '⟦1:5⟧\ufff9⟦2:0⟧ g', false],
       ['RM12.90', 'RM12\u3164⟦1:90⟧', false],
       ['5 g, 0 sugar', '⟦1:5⟧ g,\u034f ⟦2:0⟧ Zucker', true],
     ];
@@ -663,7 +665,7 @@ describe('translateStrings, round 13', () => {
       expect(unmaskNumbers(translated, maskNumbers(source)) !== undefined, translated).toBe(kept);
     }
     // The same set keeps such a source from being sent.
-    for (const text of ['5\ufe0f0', '5\u31640', 'B12\u{e0100}5']) {
+    for (const text of ['5\ufe0f0', '5\u31640', 'B12\u{e0100}5', '5\ufff90']) {
       expect(neverSent(text), text).toBe(true);
     }
   });
