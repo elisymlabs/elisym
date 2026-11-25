@@ -5,8 +5,9 @@ import { storageArea } from './storage';
 import { type StoreCheck, checkStore } from './store-check';
 
 /** A chat client wired to the real relay, gateway and browser storage. */
-export function createBrowserClient(owner: string): ChatClient {
+export function createBrowserClient(owner: string, options: { src?: string } = {}): ChatClient {
   return new ChatClient({
+    ...(options.src === undefined ? {} : { src: () => options.src }),
     owner,
     connect: connectNostrRelay,
     gateway: httpGateway(),

@@ -1,10 +1,12 @@
 import {
   type CatalogItem,
   type CatalogVariant,
+  type EffectiveFieldSchema,
   type StoreConfig,
   productPageUrl,
 } from '@elisym/askr';
 import type { ClickKind } from '../gateway';
+import type { VisitorList } from '../list';
 import {
   type NativeCartPlatform,
   nativeAddToCart,
@@ -20,6 +22,7 @@ import {
   pickState,
 } from '../variant';
 import { element, httpsUrl } from './dom';
+import { renderFields } from './fields-view';
 import { formatPrice } from './price';
 import { STRINGS } from './strings';
 
@@ -250,11 +253,57 @@ export interface CardContext {
   pageOrigin: string | undefined;
   /** The widget's language, for the card's own texts (the reason is the model's). */
   language?: string;
+  /** The store's effective field schema (4.1): its fields show on cards. */
+  schema?: EffectiveFieldSchema;
+  /** The store's storefront, for products with no page of their own (2.3). */
+  storefrontBase?: string;
+  /** In `list` mode (6) the card's button adds to the visitor's list instead of a cart. */
+  list?: VisitorList;
 }
 
-/** The product page: the first `r` on one of the store's `origin`/`link-origin` entries (K12). */
-export function cardPageUrl(item: CatalogItem, config: StoreConfig): string | undefined {
-  return httpsUrl(productPageUrl(item, { origins: [...config.origins, ...config.linkOrigins] }));
+/**
+ * The product page: the first `r` on one of the store's `origin`/`link-origin` entries (K12),
+ * else its page on the store's storefront (2.3).
+ */
+export function cardPageUrl(
+  item: CatalogItem,
+  config: StoreConfig,
+  storefrontBase?: string,
+): string | undefined {
+  return httpsUrl(
+    productPageUrl(item, {
+      origins: [...config.origins, ...config.linkOrigins],
+      ...(storefrontBase === undefined ? {} : { storefrontBase }),
+    }),
+  );
+}
+
+/** "Add to my list" (6): a line in this browser only; the button says when it is in. */
+function listButton(
+  document: Document,
+  list: VisitorList,
+  item: CatalogItem,
+  state: PickState,
+): HTMLElement {
+  const button = element(document, 'button', 'cart list-add', STRINGS.addToList);
+  button.type = 'button';
+  const announcer = element(document, 'span', 'visually-hidden');
+  announcer.setAttribute('role', 'status');
+  button.addEventListener('click', () => {
+    const variant = state.variant;
+    if (
+      list.add(
+        item,
+        variant === undefined ? undefined : { values: variant.values, price: variant.price },
+      )
+    ) {
+      button.textContent = STRINGS.inList;
+      announcer.textContent = STRINGS.inList;
+    }
+  });
+  const box = element(document, 'span');
+  box.append(button, announcer);
+  return box;
 }
 
 function productLink(
@@ -306,7 +355,7 @@ export function renderCard(context: CardContext, item: CatalogItem, reason?: str
   } else if (badge) {
     body.append(badge);
   }
-  const pageUrl = cardPageUrl(item, context.config);
+  const pageUrl = cardPageUrl(item, context.config, context.storefrontBase);
   body.append(
     pageUrl === undefined
       ? element(document, 'span', 'card-title', item.title)
@@ -314,6 +363,18 @@ export function renderCard(context: CardContext, item: CatalogItem, reason?: str
   );
   if (reason !== undefined) {
     body.append(element(document, 'span', 'reason', reason));
+  }
+  const fields = renderFields(
+    document,
+    item,
+    context.schema,
+    context.config.storefront?.strictNote,
+  );
+  if (fields !== undefined) {
+    if (context.language !== undefined) {
+      fields.lang = context.language;
+    }
+    body.append(fields);
   }
   const pick: Record<string, string> = {};
   const selectorsBox = element(document, 'div', 'card-options');
@@ -390,6 +451,14 @@ export function renderCard(context: CardContext, item: CatalogItem, reason?: str
     actionBox.classList.remove('waits-for-pick', 'hint-shown');
     if (button.kind === 'sold-out') {
       actionBox.append(element(document, 'span', 'label sold-out', STRINGS.soldOut));
+    } else if (context.list !== undefined) {
+      if (state.complete) {
+        actionBox.append(listButton(document, context.list, item, state));
+      } else {
+        const waiting = element(document, 'button', 'cart list-add', STRINGS.addToList);
+        waiting.type = 'button';
+        actionBox.append(waiting, waitForPick(document, actionBox, waiting, unpicked(state)));
+      }
     } else if (button.kind === 'hook') {
       const cart = cartButtonElement(document);
       const add = cart.button;

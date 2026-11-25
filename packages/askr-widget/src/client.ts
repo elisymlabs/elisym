@@ -8,6 +8,7 @@ import {
   SESSION_TTL_SECS,
   type StoreConfig,
   clockOffsetFromTicket,
+  type EffectiveFieldSchema,
 } from '@elisym/askr';
 import {
   type Answer,
@@ -29,8 +30,19 @@ import {
   CONNECTION_WAIT_MS,
   KIND_GIFT_WRAP,
   MAX_QUERY_ATTEMPTS,
+  SCHEMA_CACHE_PREFIX,
 } from './constants';
 import type { ClickKind, Gateway } from './gateway';
+
+/** A cached schema read back: an object with a list of fields, as the gateway wrote it. */
+function isSchema(value: unknown): value is EffectiveFieldSchema {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Array.isArray(Reflect.get(value, 'fields')) &&
+    Array.isArray(Reflect.get(value, 'undefinedStrict'))
+  );
+}
 import {
   type HistoryRead,
   type RelayConnect,
@@ -38,7 +50,7 @@ import {
   openHistoryRead,
   queryHistory,
 } from './relay';
-import type { KeyValueStorage } from './storage';
+import { type KeyValueStorage, readItem, removeItem, writeItem } from './storage';
 import { type StoreData, loadStoreData } from './store-data';
 import { type VisitorKey, loadVisitorKey } from './visitor-key';
 import { type OutgoingWrap, wrapOutgoing } from './wrap-outgoing';
@@ -83,6 +95,10 @@ export interface ChatSnapshot {
   inFlightAskId?: string;
   /** Set with the `moved` phase: the store's new owner key, hex. */
   movedTo?: string;
+  /** The store's effective field schema (4.1): cards show its fields; none, no fields. */
+  schema?: EffectiveFieldSchema;
+  /** The store's storefront, for product pages it has no site for (2.3). */
+  storefrontBase?: string;
 }
 
 export interface ChatClientOptions {
@@ -100,6 +116,8 @@ export interface ChatClientOptions {
   locale?: () => string | undefined;
   /** Jitter source for the backoff. */
   random?: () => number;
+  /** The QR code the visitor came by (3): sent with every session request of this tab. */
+  src?: () => string | undefined;
 }
 
 interface InFlight {
@@ -191,6 +209,11 @@ export class ChatClient {
   private clockOffset = 0;
   private branding = true;
   private bootstrapping = false;
+  private schema: EffectiveFieldSchema | undefined;
+  private schemaHash: string | undefined;
+  private storefrontBase: string | undefined;
+  private readonly localStorage: KeyValueStorage | undefined;
+  private readonly src: () => string | undefined;
 
   private inbox: HistoryRead | undefined;
   private buffering = false;
@@ -220,6 +243,8 @@ export class ChatClient {
     this.locale = options.locale ?? (() => undefined);
     this.backoff = new Backoff(options.random);
     this.visitor = loadVisitorKey(options.owner, options.localStorage);
+    this.localStorage = options.localStorage;
+    this.src = options.src ?? (() => undefined);
   }
 
   /** Gateway-corrected unix seconds: every timestamp the widget writes (4.1). */
@@ -252,6 +277,12 @@ export class ChatClient {
     }
     if (this.movedTo !== undefined && this.phase === 'moved') {
       snapshot.movedTo = this.movedTo;
+    }
+    if (this.schema !== undefined && !this.movedAway) {
+      snapshot.schema = this.schema;
+    }
+    if (this.storefrontBase !== undefined && !this.movedAway) {
+      snapshot.storefrontBase = this.storefrontBase;
     }
     return snapshot;
   }
@@ -503,7 +534,7 @@ export class ChatClient {
         if (!store) {
           // No readable config: the store may have moved to a new owner key (K21), whose old key
           // can still delete or spoil its config. Only the gateway can say.
-          const moved = await this.gateway.openSession(this.owner, this.visitor.pubkey);
+          const moved = await this.gateway.openSession(this.owner, this.visitor.pubkey, this.src());
           if (this.stopped) {
             return;
           }
@@ -546,8 +577,8 @@ export class ChatClient {
    * the config once: a match adopts the new A for sending and the accept
    * rule; otherwise the unavailable state (4.1).
    */
-  private async renewTicket(): Promise<'ok' | 'unavailable' | 'error'> {
-    const result = await this.gateway.openSession(this.owner, this.visitor.pubkey);
+  private async renewTicket(schemaRetry = false): Promise<'ok' | 'unavailable' | 'error'> {
+    const result = await this.gateway.openSession(this.owner, this.visitor.pubkey, this.src());
     if (this.stopped) {
       return 'error';
     }
@@ -561,7 +592,7 @@ export class ChatClient {
     if (result.kind === 'moved') {
       return this.followMove(result.owner);
     }
-    const { ticket, assistant, branding } = result.grant;
+    const { ticket, assistant, branding, schemaHash, storefrontBase } = result.grant;
     if (
       ticket.kind !== KIND_SESSION_TICKET ||
       singleTag(ticket, 'p') !== this.visitor.pubkey ||
@@ -573,6 +604,10 @@ export class ChatClient {
     this.clockOffset = clockOffsetFromTicket(ticket, localSecs());
     this.ticket = ticket;
     this.branding = branding;
+    this.storefrontBase = storefrontBase;
+    if (schemaHash !== this.schemaHash) {
+      await this.loadSchema(schemaHash, schemaRetry);
+    }
     if (assistant !== this.assistant) {
       let reread: StoreData | undefined;
       try {
@@ -589,6 +624,48 @@ export class ChatClient {
       this.emit();
     }
     return 'ok';
+  }
+
+  /**
+   * The schema at `hash` (4.1, N25): from this browser's copy when it has one, else from the
+   * server (immutable by hash). A hash no longer current (the schema changed between the session
+   * and the read) asks for a new session once; a second miss shows cards without fields.
+   */
+  private async loadSchema(hash: string | undefined, retried: boolean): Promise<void> {
+    this.schemaHash = hash;
+    if (hash === undefined) {
+      this.schema = undefined;
+      this.emit();
+      return;
+    }
+    const key = `${SCHEMA_CACHE_PREFIX}${this.owner}:${hash}`;
+    const cached = readItem(this.localStorage, key);
+    if (cached !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(cached);
+        if (isSchema(parsed)) {
+          this.schema = parsed;
+          this.emit();
+          return;
+        }
+      } catch {
+        removeItem(this.localStorage, key);
+      }
+    }
+    const result = await this.gateway.fetchSchema(this.owner, hash);
+    if (result.kind === 'found') {
+      this.schema = result.schema;
+      writeItem(this.localStorage, key, JSON.stringify(result.schema));
+      this.emit();
+      return;
+    }
+    this.schema = undefined;
+    if (result.kind === 'missing' && !retried) {
+      this.schemaHash = undefined;
+      await this.renewTicket(true);
+      return;
+    }
+    this.emit();
   }
 
   /**

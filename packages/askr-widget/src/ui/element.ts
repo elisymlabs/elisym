@@ -2,7 +2,8 @@ import { type StoreConfig, assistantDisplayName, LIMITS } from '@elisym/askr';
 import { HEX_PUBKEY_RE } from '@elisym/commerce';
 import { decode } from 'nostr-tools/nip19';
 import { type ChatClient, type ChatSnapshot, type ChatTurn } from '../client';
-import { ELEMENT_NAME, PANEL_OPEN_PREFIX } from '../constants';
+import { ELEMENT_NAME, PANEL_OPEN_PREFIX, SRC_PREFIX, STORAGE_PREFIX } from '../constants';
+import { VisitorList } from '../list';
 import { readItem, removeItem, storageArea, writeItem } from '../storage';
 import type { StoreCheck } from '../store-check';
 import { renderAnswer } from './answer-view';
@@ -26,7 +27,32 @@ export function parseStoreKey(value: string | null): string | undefined {
   }
 }
 
-export type ClientFactory = (owner: string) => ChatClient;
+/** What the element tells the client it makes: the QR code the visitor came by (3). */
+export interface ClientOptions {
+  src?: string;
+}
+
+export type ClientFactory = (owner: string, options?: ClientOptions) => ChatClient;
+
+/** A QR code id as the gateway takes it (3). */
+const SRC_RE = /^[a-z2-7]{8}$/;
+
+/** The tab's QR code key: the storefront keeps its own, merchant sites theirs (3, N5). */
+function srcKey(owner: string, page: boolean): string {
+  return page ? `${STORAGE_PREFIX}sf:${owner}:src` : `${SRC_PREFIX}${owner}`;
+}
+
+/**
+ * The page's own query, read safely: `?askr=open` opens the chat, `?src=` names the QR code the
+ * visitor came by (3).
+ */
+function pageParams(scope: Window): URLSearchParams {
+  try {
+    return new URLSearchParams(scope.location.search);
+  } catch {
+    return new URLSearchParams();
+  }
+}
 
 /** Whether the widget shows for a store at all, asked before its launcher appears (B). */
 export type StoreChecker = (owner: string) => Promise<StoreCheck>;
@@ -63,6 +89,9 @@ export class WidgetView {
   private language: string;
   private readonly turnViews = new Map<string, TurnView>();
   private config: StoreConfig | undefined;
+  private snapshot: ChatSnapshot | undefined;
+  /** The visitor's list, in a storefront that hands off to a list (6). */
+  list: VisitorList | undefined;
   /** The store's own launcher text: from the store check first, then from each config. */
   private launcherText: string | undefined;
 
@@ -186,6 +215,7 @@ export class WidgetView {
   update(snapshot: ChatSnapshot): void {
     // The texts object is one per page: take this widget's language back before drawing.
     applyLanguage(this.language);
+    this.snapshot = snapshot;
     this.footer.hidden = !snapshot.branding;
     if (snapshot.config && snapshot.config !== this.config) {
       this.config = snapshot.config;
@@ -246,6 +276,13 @@ export class WidgetView {
             pageOrigin: globalThis.location?.origin,
             resolveCards: (addresses) => client.resolveCards(addresses),
             language: this.language,
+            ...(this.snapshot?.schema === undefined ? {} : { schema: this.snapshot.schema }),
+            ...(this.snapshot?.storefrontBase === undefined
+              ? {}
+              : { storefrontBase: this.snapshot.storefrontBase }),
+            ...(this.list !== undefined && this.config.storefront?.handoff === 'list'
+              ? { list: this.list }
+              : {}),
           },
           turn.answer,
         ),
@@ -427,6 +464,10 @@ export function defineAskrElement(
       view.launcher.addEventListener('click', () => this.setOpen(true));
       this.view = view;
       const owner = parseStoreKey(this.getAttribute('store'));
+      if (owner !== undefined && this.isPage()) {
+        view.list = new VisitorList(owner, storageArea('localStorage'));
+      }
+      this.keepSrc(owner);
       if (owner === undefined || checkStore === undefined) {
         this.reveal(view, owner);
         return;
@@ -449,15 +490,42 @@ export function defineAskrElement(
         .catch(() => undefined);
     }
 
-    /** Show the launcher, and the panel too when it was left open in this tab. */
+    /** Show the launcher, and the panel too when it was left open in this tab or the link asks. */
     private reveal(view: WidgetView, owner: string | undefined): void {
       this.shadowRoot?.replaceChildren(view.launcher, view.panel);
-      if (
-        owner &&
-        readItem(storageArea('sessionStorage'), `${PANEL_OPEN_PREFIX}${owner}`) === '1'
-      ) {
+      const leftOpen =
+        owner !== undefined &&
+        readItem(storageArea('sessionStorage'), `${PANEL_OPEN_PREFIX}${owner}`) === '1';
+      // A QR code that leads to a store's own site opens the chat there (3).
+      const asked = !this.isPage() && pageParams(scope).get('askr') === 'open';
+      if (owner && (leftOpen || asked)) {
         this.setOpen(true);
       }
+    }
+
+    /** The storefront page (2.2): no floating launcher, the page opens and closes the chat. */
+    private isPage(): boolean {
+      return this.getAttribute('mode') === 'page';
+    }
+
+    /** Keep the QR code of this visit for the tab (3): from the page's `src`, or the attribute. */
+    private keepSrc(owner: string | undefined): void {
+      if (owner === undefined) {
+        return;
+      }
+      const given = this.getAttribute('src') ?? pageParams(scope).get('src');
+      if (given !== null && SRC_RE.test(given)) {
+        writeItem(storageArea('sessionStorage'), srcKey(owner, this.isPage()), given);
+      }
+    }
+
+    /** The storefront's own button opens the chat (2.2). */
+    openChat(): void {
+      this.setOpen(true);
+    }
+
+    closeChat(): void {
+      this.setOpen(false);
     }
 
     /** Nothing on the page for a store that is not served: no launcher, no panel (B). */
@@ -579,7 +647,8 @@ export function defineAskrElement(
       if (!view) {
         return;
       }
-      const client = createClient(owner);
+      const kept = readItem(storageArea('sessionStorage'), srcKey(owner, this.isPage()));
+      const client = createClient(owner, kept === undefined ? {} : { src: kept });
       this.client = client;
       this.unsubscribe = client.subscribe((snapshot) => {
         if (

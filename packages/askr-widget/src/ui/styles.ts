@@ -192,6 +192,22 @@ a.card-title:hover { text-decoration: underline; }
 .card-media .label { background: #121316; color: #ffffff; }
 .label.sold-out, .label.cart-failed { color: var(--cc-danger); }
 .label.recommended { color: var(--cc-text); }
+.card-fields { display: flex; flex-direction: column; gap: 2px; margin: 0; font-size: 12px; line-height: 1.4; }
+.field { display: flex; gap: 4px; }
+.field dt { color: var(--cc-muted); }
+.field dt::after { content: ':'; }
+.field dd { margin: 0; overflow-wrap: anywhere; }
+.field.strict dd { font-weight: 600; }
+.strict-note { margin: 2px 0 0; font-size: 11px; color: var(--cc-muted); }
+/* The storefront page (2.2): no floating launcher; the chat is a side panel, a sheet on a phone. */
+:host([mode='page']) .launcher { display: none; }
+:host([mode='page']) .panel {
+  position: fixed; inset: auto 0 0 auto; z-index: var(--cc-z);
+  width: min(420px, 100vw); height: min(680px, 100dvh); border-radius: var(--cc-radius) 0 0 0;
+}
+@media (max-width: 480px) {
+  :host([mode='page']) .panel { width: 100vw; height: 85dvh; border-radius: var(--cc-radius) var(--cc-radius) 0 0; }
+}
 .card-options { display: flex; flex-direction: column; gap: 6px; }
 .card-options:empty { display: none; }
 .choice-group { display: flex; flex-direction: column; gap: 5px; }

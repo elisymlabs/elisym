@@ -15,7 +15,13 @@ export {
   isProductAuthor,
   resolveCards,
 } from './cards';
-export { type Gateway, type SessionGrant, type SessionResult, httpGateway } from './gateway';
+export {
+  type Gateway,
+  type SchemaResult,
+  type SessionGrant,
+  type SessionResult,
+  httpGateway,
+} from './gateway';
 export {
   type HistoryRead,
   type HistoryReadHandlers,
@@ -55,6 +61,14 @@ export {
   nativeCartPlatform,
   nativeCartVariantId,
 } from './native-cart';
+export {
+  type ListLine,
+  LIST_EVENT,
+  MAX_LINE_QUANTITY,
+  MAX_LIST_LINES,
+  VisitorList,
+  listKey,
+} from './list';
 export { type VisitorKey, loadVisitorKey } from './visitor-key';
 export { wrapOutgoing } from './wrap-outgoing';
 export { checkBrowserStore, createBrowserClient } from './browser-client';
@@ -71,5 +85,6 @@ export {
   defineAskrElement,
   parseStoreKey,
 } from './ui/element';
+export { fieldText, renderFields } from './ui/fields-view';
 export { parseBlocks, parseInline, renderText } from './ui/render-text';
 export { formatAmount, formatPrice } from './ui/price';

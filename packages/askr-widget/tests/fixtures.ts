@@ -5,6 +5,7 @@ import {
   buildCatalogItemEvent,
   buildConfigEvent,
   buildTicket,
+  type EffectiveFieldSchema,
 } from '@elisym/askr';
 import {
   type ChatMessage,
@@ -15,7 +16,7 @@ import {
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
 import { type Filter, matchFilter } from 'nostr-tools/filter';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
-import type { ClickKind, Gateway, SessionResult } from '../src/gateway';
+import type { ClickKind, Gateway, SchemaResult, SessionResult } from '../src/gateway';
 import type { RelayConnection, RelaySubscriptionHandlers } from '../src/relay';
 import type { KeyValueStorage } from '../src/storage';
 
@@ -215,7 +216,12 @@ export class FakeRelay {
 export const MAIN_RELAY = 'wss://relay.elisym.network';
 
 export class FakeGateway implements Gateway {
-  readonly sessions: { store: string; visitor: string }[] = [];
+  readonly sessions: { store: string; visitor: string; src?: string }[] = [];
+  /** The schema hash grants name, and the schemas `fetchSchema` knows by hash. */
+  schemaHash: string | undefined;
+  readonly schemas = new Map<string, EffectiveFieldSchema>();
+  readonly schemaReads: string[] = [];
+  storefrontBase: string | undefined;
   readonly clicks: { ticket: NostrEvent; address: string; kind: ClickKind }[] = [];
   mode: 'grant' | 'unavailable' | 'error' = 'grant';
   branding = true;
@@ -233,8 +239,8 @@ export class FakeGateway implements Gateway {
     public assistant: string,
   ) {}
 
-  async openSession(store: string, visitor: string): Promise<SessionResult> {
-    this.sessions.push({ store, visitor });
+  async openSession(store: string, visitor: string, src?: string): Promise<SessionResult> {
+    this.sessions.push({ store, visitor, ...(src === undefined ? {} : { src }) });
     const moved = this.moves.get(store);
     if (moved !== undefined) {
       return { kind: 'moved', owner: moved };
@@ -255,8 +261,20 @@ export class FakeGateway implements Gateway {
     );
     return {
       kind: 'granted',
-      grant: { ticket, assistant: this.assistant, branding: this.branding },
+      grant: {
+        ticket,
+        assistant: this.assistant,
+        branding: this.branding,
+        ...(this.schemaHash === undefined ? {} : { schemaHash: this.schemaHash }),
+        ...(this.storefrontBase === undefined ? {} : { storefrontBase: this.storefrontBase }),
+      },
     };
+  }
+
+  async fetchSchema(_store: string, hash: string): Promise<SchemaResult> {
+    this.schemaReads.push(hash);
+    const schema = this.schemas.get(hash);
+    return schema === undefined ? { kind: 'missing' } : { kind: 'found', schema };
   }
 
   async reportClick(ticket: NostrEvent, address: string, kind: ClickKind): Promise<void> {

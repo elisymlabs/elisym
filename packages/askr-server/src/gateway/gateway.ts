@@ -71,7 +71,8 @@ function schemaFile(
       },
     });
   }
-  return new Response(JSON.stringify({ hash, schema: { fields: side.schema.schema.fields } }), {
+  const { fields, undefinedStrict } = side.schema.schema;
+  return new Response(JSON.stringify({ hash, schema: { fields, undefinedStrict } }), {
     status: 200,
     headers: {
       'content-type': 'application/json',

@@ -29,6 +29,10 @@ export const STORAGE_PREFIX = 'askr:';
 export const VISITOR_KEY_PREFIX = `${STORAGE_PREFIX}v:`;
 export const CARD_CACHE_PREFIX = `${STORAGE_PREFIX}card:`;
 export const PANEL_OPEN_PREFIX = `${STORAGE_PREFIX}open:`;
+/** Field schemas by hash (4.1): immutable, so kept across visits. */
+export const SCHEMA_CACHE_PREFIX = `${STORAGE_PREFIX}schema:`;
+/** The QR code a visitor came by on a merchant site (3), per tab. */
+export const SRC_PREFIX = `${STORAGE_PREFIX}src:`;
 /** Whether the widget shows for a store (pending stores show nothing), kept per tab session. */
 export const STORE_CHECK_PREFIX = `${STORAGE_PREFIX}check:`;
 /** A kept decision is read again after this long, so a store that went live shows within minutes. */
