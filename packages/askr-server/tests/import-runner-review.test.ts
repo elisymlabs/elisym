@@ -95,16 +95,22 @@ function oneCallEstimate(request: TurnRequest): Decimal {
   return new Decimal(input).plus(request.maxTokens).div(1_000_000);
 }
 
-/** A one-page, one-font PDF with a text layer holding `line`. */
-function pdfOf(line: string): Uint8Array {
-  const stream = `BT /F1 14 Tf 20 150 Td (${line}) Tj ET`;
+/** A one-font PDF whose pages carry `lines` as their text layer (an empty one: a scanned page). */
+function pdfOf(...lines: string[]): Uint8Array {
+  const font = 3 + lines.length * 2;
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
-    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Type /Pages /Kids [${lines.map((_line, index) => `${3 + index * 2} 0 R`).join(' ')}] /Count ${lines.length} >>`,
   ];
+  for (const [index, line] of lines.entries()) {
+    const stream =
+      line === '' ? '0 0 1 rg 20 20 200 100 re f' : `BT /F1 14 Tf 20 150 Td (${line}) Tj ET`;
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents ${4 + index * 2} 0 R /Resources << /Font << /F1 ${font} 0 R >> >> >>`,
+      `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    );
+  }
+  objects.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
   let out = '%PDF-1.4\n';
   const offsets: number[] = [];
   for (const [index, object] of objects.entries()) {
@@ -849,11 +855,11 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'budget' });
   });
 
-  it('a cut single unit whose full retry does not fit what is left, nothing charged before its cascade and no row read, stops with cap_too_low', async () => {
+  it('a cut single unit whose cut call and retry together are above the whole cap stops with cap_too_low, though the retry alone fits it', async () => {
     const data = await setup();
     const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
-    // The cut call is billed 0.011, leaving under 0.0175 of a 0.02 cap that holds the retry alone:
-    // a fresh job would stop the same way every time.
+    // About 0.0025 cut and 0.0175 again in full, together just above 0.02: a fresh import could
+    // never read it.
     const provider = model(() => ({ stopReason: 'max_tokens' }));
     await data.runner(provider, { maxUsd: '0.02' }).tick();
     expect(provider.requests).toHaveLength(1);
@@ -864,7 +870,44 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     });
   });
 
-  it('rows read for free (an Askr CSV), nothing charged before the cut unit: its unfit retry is cap_too_low', async () => {
+  it('cap_too_low exactly when the cut call and its retry are above the whole cap, job_cap at it', async () => {
+    const probe = await setup();
+    await probe.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const probed = model(() => ({ stopReason: 'max_tokens' }));
+    await probe.runner(probed).tick();
+    const [cutRequest] = probed.requests;
+    if (cutRequest === undefined) {
+      throw new Error('no call');
+    }
+    const cut = oneCallEstimate(cutRequest);
+    // The retry sends the same request with its answer cap at 16 000.
+    const both = cut.times(2).plus(new Decimal(16_000 - cutRequest.maxTokens).div(1_000_000));
+    for (const [cap, error] of [
+      [both, 'job_cap'],
+      [both.minus('0.000001'), 'cap_too_low'],
+    ] as const) {
+      const data = await setup();
+      const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+      // The cut call is billed 0.011: what is left never holds the retry.
+      const provider = model(() => ({ stopReason: 'max_tokens' }));
+      await data.runner(provider, { maxUsd: cap.toString() }).tick();
+      expect(provider.requests).toHaveLength(1);
+      expect(await data.view(id)).toMatchObject({ status: 'failed', error });
+    }
+  });
+
+  it("a retry the store's budget refuses is budget, even with the cut call and retry above the whole cap", async () => {
+    // 0.01 left of the budget; the cut call is billed almost nothing, so the 0.02 cap still holds
+    // the retry (about 0.0175), though both estimates together are above it.
+    const data = await setup('0.01');
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const provider = model(() => ({ usage: tiny, stopReason: 'max_tokens' }));
+    await data.runner(provider, { maxUsd: '0.02' }).tick();
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'budget' });
+  });
+
+  it('rows read for free (an Askr CSV), the cut unit and its retry above the whole cap: cap_too_low, the rows kept', async () => {
     const data = await setup();
     const { id } = await data.queue(
       { bytes: text('d,title,price,currency\nwater,Water,1,USD\n'), type: 'text/plain' },
@@ -882,49 +925,59 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     ]);
   });
 
-  it('charged before the cut unit but no row read: its unfit retry is cap_too_low', async () => {
+  it('charged before the cut unit, no row read, its cut call and retry within the whole cap: job_cap', async () => {
     const data = await setup();
     const { id } = await data.queue({ bytes: text('Empty 1\nDense 1'), type: 'text/plain' });
     // The pair and Dense alone are cut (billed almost nothing); Empty alone answers no item and is
-    // billed 0.011, leaving under 0.0175 for Dense's retry.
+    // billed 0.011, leaving under 0.0175 for Dense's retry. Dense alone (about 0.0025 cut and
+    // 0.0175 in full) fits 0.025: a smaller import would read it.
     const provider = model((request) => {
       const [block] = request.messages[0]?.content ?? [];
       const dense = block?.type === 'text' && block.text.includes('Dense 1');
       return dense ? { usage: tiny, stopReason: 'max_tokens' } : {};
     });
-    await data.runner(provider, { maxUsd: '0.02' }).tick();
+    await data.runner(provider, { maxUsd: '0.025' }).tick();
     expect(partsSent(provider.requests)).toEqual([
       ['Empty 1', 2],
       ['Empty 1', 1],
       ['Dense 1', 1],
     ]);
-    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'cap_too_low' });
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'job_cap' });
   });
 
-  it('charged before the cut unit and a row read: its unfit retry stops with job_cap, the rows kept', async () => {
-    const data = await setup();
-    const { id } = await data.queue({ bytes: text('Soup 5\nDense 1'), type: 'text/plain' });
-    // As above, but Soup alone answers its row: a fresh job could read Dense first.
-    const provider = model((request) => {
-      const [block] = request.messages[0]?.content ?? [];
-      const dense = block?.type === 'text' && block.text.includes('Dense 1');
-      return dense
-        ? { usage: tiny, stopReason: 'max_tokens' }
-        : { text: JSON.stringify({ items: [{ title: 'Soup', price: '5', unit: 0 }] }) };
-    });
-    await data.runner(provider, { maxUsd: '0.02' }).tick();
-    expect(partsSent(provider.requests)).toEqual([
-      ['Soup 5', 2],
-      ['Soup 5', 1],
-      ['Dense 1', 1],
-    ]);
-    const view = await data.view(id);
-    expect(view.status).toBe('ready');
-    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
-    expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error: 'job_cap' }]);
+  it('a cut unit reached by halving: its own cut call and retry against the whole cap, the rows kept either way', async () => {
+    const provider = () =>
+      model((request) => {
+        const [block] = request.messages[0]?.content ?? [];
+        const dense = block?.type === 'text' && block.text.includes('Dense 1');
+        return dense
+          ? { usage: tiny, stopReason: 'max_tokens' }
+          : { text: JSON.stringify({ items: [{ title: 'Soup', price: '5', unit: 0 }] }) };
+      });
+    // Soup alone answers its row (0.011). Dense alone, about 0.0025 cut and 0.0175 in full: above
+    // a 0.02 cap together (cap_too_low, though a row was read and the pair's cut call was charged
+    // before it), within 0.025 (job_cap: a smaller import would read it).
+    for (const [cap, error] of [
+      ['0.02', 'cap_too_low'],
+      ['0.025', 'job_cap'],
+    ] as const) {
+      const data = await setup();
+      const { id } = await data.queue({ bytes: text('Soup 5\nDense 1'), type: 'text/plain' });
+      const answering = provider();
+      await data.runner(answering, { maxUsd: cap }).tick();
+      expect(partsSent(answering.requests)).toEqual([
+        ['Soup 5', 2],
+        ['Soup 5', 1],
+        ['Dense 1', 1],
+      ]);
+      const view = await data.view(id);
+      expect(view.status).toBe('ready');
+      expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
+      expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error }]);
+    }
   });
 
-  it('a cut image whose full retry does not fit what is left: cap_too_low when nothing came before it, job_cap after a paid row', async () => {
+  it('a cut image whose retry does not fit what is left: cap_too_low when its cut call and retry are above the whole cap, job_cap otherwise', async () => {
     const png = new Uint8Array(
       await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
         .png()
@@ -938,14 +991,15 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
           ? { stopReason: 'max_tokens' }
           : { text: JSON.stringify({ items: [{ title: 'Soup', price: '5', unit: 0 }] }) },
       );
-    // About 0.0155 at 8 000 and 0.0235 at 16 000; a 0.03 cap holds either alone, not both.
+    // About 0.0155 at 8 000 and 0.0235 at 16 000, 0.039 together: a 0.03 cap holds either alone,
+    // not both (cap_too_low); a 0.04 cap holds both.
     const alone = await setup();
     const first = await alone.queue({ bytes: png, type: 'image/png' });
     const onlyImage = provider();
     await alone.runner(onlyImage, { maxUsd: '0.03' }).tick();
     expect(onlyImage.requests).toHaveLength(1);
     expect(await alone.view(first.id)).toMatchObject({ status: 'failed', error: 'cap_too_low' });
-    // After a text file read and paid for (0.011) a 0.04 cap leaves under 0.0235 for the retry.
+    // After a text file read and paid for (0.011), a 0.04 cap leaves under 0.0235 for the retry.
     const after = await setup();
     const second = await after.queue(
       { bytes: text('Soup 5'), type: 'text/plain' },
@@ -961,27 +1015,61 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
       { index: 0, units: 1, images: 0 },
       { index: 1, units: 0, images: 1, error: 'job_cap' },
     ]);
-    // A text file paid for that read no row: cap_too_low again.
+    // The same after a paid row, at 0.035: the image could never be read, cap_too_low.
+    const lower = await setup();
+    const third = await lower.queue(
+      { bytes: text('Soup 5'), type: 'text/plain' },
+      { bytes: png, type: 'image/png' },
+    );
+    await lower.runner(provider(), { maxUsd: '0.035' }).tick();
+    expect((await lower.view(third.id)).draft?.files).toEqual([
+      { index: 0, units: 1, images: 0 },
+      { index: 1, units: 0, images: 1, error: 'cap_too_low' },
+    ]);
+    // A text file paid for that read no row, at 0.04: job_cap, nothing read.
     const empty = await setup();
-    const third = await empty.queue(
+    const fourth = await empty.queue(
       { bytes: text('Empty 1'), type: 'text/plain' },
       { bytes: png, type: 'image/png' },
     );
     const noRow = model((request) => (isImage(request) ? { stopReason: 'max_tokens' } : {}));
     await empty.runner(noRow, { maxUsd: '0.04' }).tick();
     expect(noRow.requests).toHaveLength(2);
-    expect(await empty.view(third.id)).toMatchObject({ status: 'failed', error: 'cap_too_low' });
-    // Rows read for free (an Askr CSV), nothing charged: cap_too_low, the rows kept.
+    expect(await empty.view(fourth.id)).toMatchObject({ status: 'failed', error: 'job_cap' });
+    // Rows read for free (an Askr CSV), at 0.03: cap_too_low, the rows kept.
     const csv = await setup();
-    const fourth = await csv.queue(
+    const fifth = await csv.queue(
       { bytes: text('d,title,price,currency\nwater,Water,1,USD\n'), type: 'text/plain' },
       { bytes: png, type: 'image/png' },
     );
     await csv.runner(provider(), { maxUsd: '0.03' }).tick();
-    expect((await csv.view(fourth.id)).draft?.files).toEqual([
+    expect((await csv.view(fifth.id)).draft?.files).toEqual([
       { index: 0, units: 1, images: 0 },
       { index: 1, units: 0, images: 1, error: 'cap_too_low' },
     ]);
+  });
+
+  it('a PDF whose text page reads a row, then a scanned page cut whose retry does not fit what is left: job_cap, the row kept (F5)', async () => {
+    const data = await setup();
+    const { id } = await data.queue({
+      bytes: pdfOf('Latte 4.50 contains milk', ''),
+      type: 'application/pdf',
+    });
+    const isImage = (request: TurnRequest) =>
+      request.messages.some((message) => message.content.some((block) => block.type === 'image'));
+    const provider = model((request) =>
+      isImage(request)
+        ? { stopReason: 'max_tokens' }
+        : { text: JSON.stringify({ items: [{ title: 'Latte', price: '4.50', unit: 0 }] }) },
+    );
+    // The text block and the cut page are billed 0.011 each, leaving 0.018 of 0.04 for the page's
+    // retry (about 0.0235); its cut call and retry (about 0.039) fit the whole cap.
+    await data.runner(provider, { maxUsd: '0.04' }).tick();
+    expect(provider.requests.map((request) => isImage(request))).toEqual([false, true]);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Latte']);
+    expect(view.draft?.files).toEqual([{ index: 0, units: 1, images: 1, error: 'job_cap' }]);
   });
 });
 

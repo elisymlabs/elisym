@@ -709,10 +709,10 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
 
 /**
  * A per-job cap, refused when it cannot hold the call it must (5.8): for an import, the smallest
- * text unit and photo read at the full answer cap (EXTRACT_MAX_TOKENS), so the smallest cut unit
- * or photo can be read again within the cap (a larger one may not: it stops with `cap_too_low`;
- * the full-answer floor is above the first-answer ones, so it covers them); for a translation,
- * its smallest call.
+ * text unit and photo read at the full answer cap (EXTRACT_MAX_TOKENS), so the cap holds the
+ * smallest full-answer retry (a unit or photo whose cut call and retry together are above the cap
+ * stops with `cap_too_low`; the full-answer floor is above the first-answer ones, so it covers
+ * them); for a translation, its smallest call.
  */
 function capHoldingOneCall(name: string, value: string, smallest: Decimal, what: string): string {
   const cap = positiveUsd(name, value);

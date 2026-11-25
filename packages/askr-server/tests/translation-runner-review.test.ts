@@ -1530,3 +1530,348 @@ describe('never-sent strings in a batch (round 13)', () => {
     ]);
   });
 });
+
+describe('only paid progress puts the progress rule off (5.8, second confirming review F1, F4, F6)', () => {
+  const tiny = { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 };
+  /** Billed 0.0035, so a 0.005 cap has no room left for another call (about 0.002). */
+  const drained = {
+    inputTokens: 3_500,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+  };
+  /** An answer leaving out every string the call asked for. */
+  const dropAll = () => ({ text: JSON.stringify({ translations: {} }) });
+
+  it('never-sent strings recorded for free do not put the rule off: the stalled string is kept in the same run', async () => {
+    const billedCap = (request: TurnRequest) => ({
+      stopReason: 'max_tokens' as const,
+      usage: {
+        inputTokens: 1_000,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: request.maxTokens,
+      },
+    });
+    const cut = (asked: Record<string, string>, request: TurnRequest) =>
+      Object.keys(asked).length > 1 ? billedCap(request) : {};
+    const heavy = (index: number) => `${'1 '.repeat(20)}${index}`;
+    // One never-sent string in the pair's batch, or a whole batch of them before it.
+    for (const neverSent of [
+      [itemFor('n', 'Box \u27e67\u27e7', '')],
+      Array.from({ length: 41 }, (_unused, index) => itemFor(`h${index}`, heavy(index), '')),
+    ]) {
+      const items = [...neverSent, itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')];
+      const uncapped = await setup(items);
+      const granted = recordReservations(uncapped.jobs);
+      const all = translator(cut);
+      await uncapped.runner(all).enqueueFor(uncapped.owner);
+      await uncapped.runner(all).tick();
+      const [pair] = granted;
+      if (pair === undefined) {
+        throw new Error('nothing reserved');
+      }
+      const cap = new Decimal(pair).plus('0.0001').toString();
+      const data = await setup(items);
+      const provider = translator(cut);
+      const logs: string[] = [];
+      const spentAfter: string[] = [];
+      const resolvedAfter: number[] = [];
+      for (let run = 0; run < 3; run += 1) {
+        await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+        await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+        spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+        resolvedAfter.push((await data.translations.translated(data.owner, 'de')).size);
+      }
+      // Run 1 records the never-sent strings for free, pays for the cut pair and stops at Soup:
+      // Soup is kept.
+      const free = neverSent.length;
+      expect(provider.asked).toEqual([['Soup', 'Tea'], ['Tea']]);
+      expect(resolvedAfter).toEqual([free + 1, free + 2, free + 2]);
+      expect(spentAfter[2]).toBe(spentAfter[1]);
+      expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
+        expect.stringContaining(`${contentHash('Soup')} kept in its source language`),
+      ]);
+    }
+  });
+
+  it('a cut call billed past the whole cap leaves no cap for its halves: with only a never-sent string recorded, the first half is kept', async () => {
+    const data = await setup([
+      itemFor('n', 'Box \u27e67\u27e7', ''),
+      itemFor('a', 'Soup', ''),
+      itemFor('b', 'Tea', ''),
+    ]);
+    // The pair (about 0.002) is cut and billed 0.01, over its estimate and the 0.005 cap.
+    const over = {
+      inputTokens: 10_000,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+    };
+    const provider = translator(() => ({ stopReason: 'max_tokens', usage: over }));
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.005', log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea']]);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(
+      new Set([contentHash('Box \u27e67\u27e7'), contentHash('Soup')]),
+    );
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
+      expect.stringContaining(`${contentHash('Soup')} kept in its source language`),
+    ]);
+  });
+
+  it('a string kept for free (its retry above the whole cap) does not put the rule off: the string the second half stalled at is kept', async () => {
+    const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+    // The pair is cut for almost nothing; Soup alone is cut and billed 0.0035; its retry at 8 000
+    // (about 0.0095) is above the 0.005 cap, so Soup keeps its source for free; Tea (about 0.002)
+    // no longer fits what is left.
+    const provider = translator((asked) => ({
+      stopReason: 'max_tokens',
+      usage: Object.keys(asked).length > 1 ? tiny : drained,
+    }));
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.005', log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea'], ['Soup']]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [contentHash('Soup'), contentHash('Tea')]),
+    ).toEqual(
+      new Map([
+        [contentHash('Soup'), 'Soup'],
+        [contentHash('Tea'), 'Tea'],
+      ]),
+    );
+    // The string kept by the rule is Tea, the one the second half stalled at, not the first half's.
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
+      expect.stringContaining(`${contentHash('Tea')} kept in its source language`),
+    ]);
+  });
+
+  it('paid progress before a stall at the cap puts the rule off: the stalled string waits', async () => {
+    const soupFive = 'Soup 5';
+    const cases: {
+      name: string;
+      items: CatalogItem[];
+      answer: Answer;
+      cap: string;
+      resolved: string[];
+      kept: boolean;
+    }[] = [
+      {
+        name: 'a translation (Tea dropped beside it)',
+        items: [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')],
+        answer: (asked) => {
+          const [first] = Object.keys(asked);
+          return {
+            usage: drained,
+            text: JSON.stringify({ translations: first === undefined ? {} : { [first]: 'Suppe' } }),
+          };
+        },
+        cap: '0.005',
+        resolved: ['Soup'],
+        kept: false,
+      },
+      {
+        name: 'a string kept because its answer changed a number (Tea dropped beside it)',
+        items: [itemFor('a', soupFive, ''), itemFor('b', 'Tea', '')],
+        answer: (asked) => {
+          const [first] = Object.keys(asked);
+          return {
+            usage: drained,
+            text: JSON.stringify({
+              translations: first === undefined ? {} : { [first]: 'Suppe 6' },
+            }),
+          };
+        },
+        cap: '0.005',
+        resolved: [soupFive],
+        kept: true,
+      },
+      {
+        name: 'translations from both halves of a cut batch (Tea dropped in the first)',
+        items: [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', ''), itemFor('c', 'Cake', '')],
+        answer: (asked) => {
+          const entries = Object.entries(asked);
+          if (entries.length > 2) {
+            return { stopReason: 'max_tokens', usage: tiny };
+          }
+          return {
+            usage: entries.some(([, value]) => value === 'Cake') ? drained : tiny,
+            text: JSON.stringify({
+              translations: Object.fromEntries(
+                entries
+                  .filter(([, value]) => value !== 'Tea')
+                  .map(([id, value]) => [id, `DE ${value}`]),
+              ),
+            }),
+          };
+        },
+        cap: '0.005',
+        resolved: ['Soup', 'Cake'],
+        kept: false,
+      },
+      {
+        name: 'a single string kept because its answer dropped it (after the pair was dropped)',
+        items: [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')],
+        answer: (asked) => ({
+          ...dropAll(),
+          usage: Object.keys(asked).length > 1 ? tiny : drained,
+        }),
+        cap: '0.005',
+        resolved: ['Soup'],
+        kept: true,
+      },
+    ];
+    for (const entry of cases) {
+      const data = await setup(entry.items);
+      const provider = translator(entry.answer);
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      await data.runner(provider, { maxUsd: entry.cap, log: (line) => logs.push(line) }).tick();
+      expect(await data.translations.translated(data.owner, 'de'), entry.name).toEqual(
+        new Set(entry.resolved.map((text) => contentHash(text))),
+      );
+      expect(
+        (await data.translations.listing(data.owner, 'de'))[0]?.keptSource ?? false,
+        entry.name,
+      ).toBe(entry.kept);
+      expect(
+        logs.filter((line) => line.includes(PROGRESS_LOG)),
+        entry.name,
+      ).toEqual([]);
+    }
+  });
+
+  it('a string still cut at 8 000 is paid progress: the string after it waits', async () => {
+    const usageOf = (request: TurnRequest) => ({
+      inputTokens: 1_000,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: request.maxTokens,
+    });
+    // Every call holding Soup is cut; only the one at 8 000 is billed (its whole answer cap).
+    const cut = (asked: Record<string, string>, request: TurnRequest) =>
+      Object.values(asked).includes('Soup')
+        ? {
+            stopReason: 'max_tokens' as const,
+            usage: request.maxTokens === 8_000 ? usageOf(request) : tiny,
+          }
+        : {};
+    const items = [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')];
+    const uncapped = await setup(items);
+    const granted = recordReservations(uncapped.jobs);
+    const all = translator(cut);
+    await uncapped.runner(all).enqueueFor(uncapped.owner);
+    await uncapped.runner(all).tick();
+    const retryEstimate = granted.reduce(
+      (largest, amount) => (largest.greaterThan(amount) ? largest : new Decimal(amount)),
+      new Decimal(0),
+    );
+    // Room for the retry; after it is billed about 0.009, none for Tea (about 0.002).
+    const cap = retryEstimate.plus('0.0005').toString();
+    const data = await setup(items);
+    const provider = translator(cut);
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea'], ['Soup'], ['Soup']]);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(
+      new Set([contentHash('Soup')]),
+    );
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([]);
+  });
+});
+
+describe('a string an answer dropped is not paid for on every run (5.8, second confirming review F2)', () => {
+  const DROP_LOG = 'a string the answer dropped is kept in its source language';
+
+  it('a single string whose answer left it out, left it empty or made it implausibly long keeps its source text, logged, and spend stops growing', async () => {
+    const answers: { name: string; translation: (id: string) => Record<string, string> }[] = [
+      { name: 'id missing', translation: () => ({ other: 'Suppe' }) },
+      { name: 'empty', translation: (id) => ({ [id]: '   ' }) },
+      { name: 'too long', translation: (id) => ({ [id]: 'x'.repeat(4 * 4 + 41) }) },
+    ];
+    for (const entry of answers) {
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      const provider = translator((asked) => ({
+        text: JSON.stringify({ translations: entry.translation(Object.keys(asked)[0] ?? '') }),
+      }));
+      const logs: string[] = [];
+      const spentAfter: string[] = [];
+      for (let run = 0; run < 3; run += 1) {
+        await data.runner(provider).enqueueFor(data.owner);
+        await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+        spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+      }
+      expect(provider.asked, entry.name).toEqual([['Soup']]);
+      expect(spentAfter, entry.name).toEqual([CALL_COST, CALL_COST, CALL_COST]);
+      expect(
+        await data.translations.lookup(data.owner, 'de', [contentHash('Soup')]),
+        entry.name,
+      ).toEqual(new Map([[contentHash('Soup'), 'Soup']]));
+      expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource, entry.name).toBe(
+        true,
+      );
+      const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
+      expect(logs, entry.name).toEqual([`translation ${row?.id}: ${DROP_LOG}`]);
+    }
+  });
+
+  it('a string that answers within MAX_GROWTH is translated, not kept', async () => {
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const provider = translator((asked) => ({
+      text: JSON.stringify({
+        translations: { [Object.keys(asked)[0] ?? '']: 'x'.repeat(4 * 4 + 40) },
+      }),
+    }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
+      new Map([[contentHash('Soup'), 'x'.repeat(4 * 4 + 40)]]),
+    );
+    expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).not.toBe(true);
+  });
+
+  it('a batch whose every string was dropped is asked in halves down to single strings, each kept, and spend stops growing', async () => {
+    const data = await setup(titles(4));
+    const provider = translator(() => ({ text: JSON.stringify({ translations: {} }) }));
+    const spentAfter: string[] = [];
+    for (let run = 0; run < 3; run += 1) {
+      await data.runner(provider).enqueueFor(data.owner);
+      await data.runner(provider).tick();
+      spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+    }
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2, 1, 1, 2, 1, 1]);
+    expect(spentAfter[2]).toBe(spentAfter[0]);
+    const listing = await data.translations.listing(data.owner, 'de');
+    expect(listing).toHaveLength(4);
+    expect(listing.every((entry) => entry.keptSource === true)).toBe(true);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('a string dropped beside answered ones is asked again in a later batch, not in halves, and kept once alone', async () => {
+    const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+    // The answer always leaves Tea out.
+    const provider = translator((asked) => ({
+      text: JSON.stringify({
+        translations: Object.fromEntries(
+          Object.entries(asked)
+            .filter(([, value]) => value !== 'Tea')
+            .map(([id, value]) => [id, `DE ${value}`]),
+        ),
+      }),
+    }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea'], ['Tea']]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [contentHash('Soup'), contentHash('Tea')]),
+    ).toEqual(
+      new Map([
+        [contentHash('Soup'), 'DE Soup'],
+        [contentHash('Tea'), 'Tea'],
+      ]),
+    );
+  });
+});
