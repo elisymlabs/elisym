@@ -636,6 +636,14 @@ alter table slug_history add column slug_set_at bigint;
 alter table imports add column apply_sync_id text;
 `,
   },
+  {
+    id: '0016_translation_kept_source',
+    sql: `
+-- A machine translation refused for a changed number or unit keeps the source text (7): marked so
+-- the admin says so instead of offering it for approval as a translation.
+alter table translations add column kept_source boolean not null default false;
+`,
+  },
 ];
 
 const LOCK_ID = 7_301_995;

@@ -2,8 +2,10 @@ import { fileURLToPath } from 'node:url';
 import {
   type CatalogItem,
   FieldSchemaInputSchema,
+  type ImportAction,
   buildCatalogItemEvent,
   effectiveFieldSchema,
+  importItemD,
   parseCatalogItem,
 } from '@elisym/askr';
 import type { LlmProvider, StoreCatalog, TurnRequest } from '@elisym/askr-agent';
@@ -491,5 +493,33 @@ describe('import admin routes (5.4)', () => {
     expect((await call('POST', `/v1/admin/imports/${id}/discard`)).body).toEqual({
       status: 'discarded',
     });
+  });
+
+  it('an update made new gets an id no other row plans, so the next new row is not refused', async () => {
+    const { call, ready } = await admin();
+    const id = await ready({
+      rows: [row('Scone'), row('Latte'), row('Latte')],
+      dropped: 0,
+      files: [],
+    } as unknown as ImportDraft);
+    const shown = await call('GET', `/v1/admin/imports/${id}`);
+    const plan = shown.body.plan as ImportAction[];
+    expect(plan[1]).toEqual({ kind: 'update', d: 'latte' });
+    expect(plan[2]).toEqual({ kind: 'new', d: await importItemD('Latte', '', 1) });
+    const dryRun = await call('POST', `/v1/admin/imports/${id}/apply`, {
+      dryRun: true,
+      rows: [{ index: 1, match: null }],
+    });
+    expect(dryRun.status).toBe(200);
+    expect(JSON.stringify(dryRun.body)).not.toContain('same_product_twice');
+    // A row the plan already makes new, made new by hand too, keeps the plan's id.
+    const both = await call('POST', `/v1/admin/imports/${id}/apply`, {
+      dryRun: true,
+      rows: [
+        { index: 1, match: null },
+        { index: 2, match: null },
+      ],
+    });
+    expect(both.status).toBe(200);
   });
 });

@@ -136,6 +136,21 @@ describe('limits', () => {
     expect(limiter.hit('k', 60_000)).toBe(true);
   });
 
+  it('a refund gives back a hit, never more than the window counted', () => {
+    const limiter = new WindowLimiter(2, 60_000);
+    // Two hits of a window that lapses before they refund, into the window a third one opened.
+    expect(limiter.hit('k', 0)).toBe(true);
+    expect(limiter.hit('k', 1)).toBe(true);
+    expect(limiter.hit('k', 60_000)).toBe(true);
+    limiter.refund('k');
+    limiter.refund('k');
+    expect(limiter.hit('k', 60_001)).toBe(true);
+    expect(limiter.hit('k', 60_002)).toBe(true);
+    expect(limiter.hit('k', 60_003)).toBe(false);
+    limiter.refund('gone');
+    expect(limiter.hit('gone', 60_004)).toBe(true);
+  });
+
   it('backs off from 1 s doubling to 60 s with jitter', () => {
     const backoff = new Backoff(() => 1);
     expect([backoff.next(), backoff.next(), backoff.next()]).toEqual([1_000, 2_000, 4_000]);

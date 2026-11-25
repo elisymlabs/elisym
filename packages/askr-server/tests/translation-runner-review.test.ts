@@ -317,3 +317,41 @@ describe('a string whose answer changed a number keeps its source text (7, round
     expect(provider.asked).toHaveLength(1);
   });
 });
+
+describe('the admin sees which machine row is a kept source text (7, round 4)', () => {
+  it('marks only the kept string of a batch, the kept one second', async () => {
+    const data = await setup([itemFor('w', 'Green tea', '5 oz tea')]);
+    const provider = translator((asked) => ({
+      text: JSON.stringify({
+        translations: Object.fromEntries(
+          Object.entries(asked).map(([id, value]) => [
+            id,
+            value === '5 oz tea' ? '5 g Tee' : `DE ${value}`,
+          ]),
+        ),
+      }),
+    }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Green tea', '5 oz tea']]);
+    const listing = await data.translations.listing(data.owner, 'de');
+    expect(
+      listing.sort((left, right) => (left.machine ?? '').localeCompare(right.machine ?? '')),
+    ).toEqual([
+      { hash: contentHash('5 oz tea'), machine: '5 oz tea', keptSource: true },
+      { hash: contentHash('Green tea'), machine: 'DE Green tea' },
+    ]);
+    // A later machine translation of the same string clears the mark.
+    await data.seeded.db.query(
+      `insert into translation_jobs (id, owner, lang, status, created_at, lease_holder, attempt)
+       values ('later', $1, 'de', 'running', $2, $3, 1)`,
+      [data.owner, NOW, HOLDER],
+    );
+    const job = { id: 'later', owner: data.owner, lang: 'de', attempt: 1 };
+    const hash = contentHash('5 oz tea');
+    expect(await data.translations.put(job, HOLDER, new Map([[hash, '5 oz Tee']]), NOW)).toBe(true);
+    expect(
+      (await data.translations.listing(data.owner, 'de')).find((entry) => entry.hash === hash),
+    ).toEqual({ hash, machine: '5 oz Tee' });
+  });
+});

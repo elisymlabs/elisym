@@ -180,6 +180,7 @@ export class TranslationRunner {
         }
         let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
         const texts = new Map<string, string>();
+        const kept = new Set<string>();
         try {
           const result = await translateStrings({
             provider: model.provider,
@@ -198,6 +199,7 @@ export class TranslationRunner {
             const source = batch.find((entry) => entry.id === hash);
             if (source !== undefined) {
               texts.set(hash, source.text);
+              kept.add(hash);
             }
           }
         } catch (error) {
@@ -212,7 +214,7 @@ export class TranslationRunner {
         if (
           lease.lost() ||
           texts.size === 0 ||
-          !(await this.deps.translations.put(job, holder, texts, this.now()))
+          !(await this.deps.translations.put(job, holder, texts, this.now(), kept))
         ) {
           // Nothing usable came back, or the lease was lost: the next run tries again.
           break;

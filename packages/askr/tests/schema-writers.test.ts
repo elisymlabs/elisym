@@ -274,6 +274,116 @@ describe('the field schema from a writer (4.5, N11)', () => {
     expect(result.undefinedStrict).toEqual(['halal']);
   });
 
+  it('a field named "Allergens" with a sticky "allergens" is one field, never left undefined', async () => {
+    const { fetcher } = server(['allergens', 'halal']);
+    const capital: FieldSchemaInput = {
+      fields: SCHEMA.fields.map((field) =>
+        field.name === 'allergens' ? { ...field, name: 'Allergens' } : field,
+      ),
+    };
+    const options = {
+      signer: catalog.secretKey,
+      store: owner.pubkey,
+      client: relayWithGrant(),
+      now: NOW,
+      apiBase: API,
+      fetcher,
+    };
+    const result = await setFieldSchema({ ...options, schema: capital });
+    expect(result.undefinedStrict).toEqual(['halal']);
+    const answer = (async () =>
+      Response.json({
+        schema: { fields: [{ ...capital.fields[0], strict: false }] },
+        hash: 'h',
+        stickyStrictNames: ['allergens'],
+        undefinedStrict: [],
+      })) as typeof fetch;
+    const read = await readStoreSchema({ ...options, fetcher: answer });
+    expect(read?.schema.fields.map((field) => [field.name, field.strict])).toEqual([
+      ['Allergens', true],
+    ]);
+    expect(read?.schema.undefinedStrict).toEqual([]);
+  });
+
+  it('an unstrict refused as schema_busy says to run it again; another 409 says refused', async () => {
+    const answering = (status: number, body: string) =>
+      (async (input: RequestInfo | URL) =>
+        String(input).includes('/unstrict')
+          ? new Response(body, { status })
+          : Response.json({
+              schema: { fields: [] },
+              hash: 'h',
+              stickyStrictNames: [],
+              undefinedStrict: [],
+            })) as typeof fetch;
+    const run = async (fetcher: typeof fetch) =>
+      (
+        await setFieldSchema({
+          signer: catalog.secretKey,
+          store: owner.pubkey,
+          client: relayWithGrant(),
+          now: NOW,
+          apiBase: API,
+          fetcher,
+          schema: SCHEMA,
+          unstrict: ['kosher'],
+        })
+      ).serverWarning;
+    expect(await run(answering(409, JSON.stringify({ error: 'schema_busy' })))).toBe(
+      "the server was busy saving this store's fields, so nothing was unstricted: run it again to unstrict",
+    );
+    expect(await run(answering(409, JSON.stringify({ error: 'inactive' })))).toBe(
+      'the server refused the unstrict list (409)',
+    );
+    expect(await run(answering(409, '<html>'))).toBe('the server refused the unstrict list (409)');
+    expect(await run(answering(409, 'null'))).toBe('the server refused the unstrict list (409)');
+    expect(await run(answering(503, JSON.stringify({ error: 'schema_busy' })))).toBe(
+      'the server refused the unstrict list (503)',
+    );
+  });
+
+  it('a failure of its own words reads plain; a fallback reason loses its end stop (Y5, Y6)', async () => {
+    /** A relay that stops answering once the schema is out. */
+    class FailingAfterPublish extends MemoryRelay {
+      override async query(...args: Parameters<MemoryRelay['query']>) {
+        if (this.published.length > 0) {
+          throw new Error('relay parser failed');
+        }
+        return super.query(...args);
+      }
+    }
+    const relay = new FailingAfterPublish();
+    relay.events.push(...relayWithGrant().events);
+    const down = (async () => new Response('', { status: 503 })) as typeof fetch;
+    const failed = await setFieldSchema({
+      signer: catalog.secretKey,
+      store: owner.pubkey,
+      client: relay,
+      now: NOW,
+      apiBase: API,
+      fetcher: down,
+      schema: SCHEMA,
+    });
+    expect(failed.serverWarning).toBe(
+      'the server answer could not be read; run it again to check the strict names',
+    );
+    const offline = (async () => {
+      throw new Error('offline.');
+    }) as typeof fetch;
+    const fallback = await setFieldSchema({
+      signer: catalog.secretKey,
+      store: owner.pubkey,
+      client: relayWithGrant(),
+      now: NOW,
+      apiBase: API,
+      fetcher: offline,
+      schema: SCHEMA,
+    });
+    expect(fallback.serverWarning).toBe(
+      'strict names without a definition could not be checked: the server could not be asked: offline',
+    );
+  });
+
   it('a server answer it cannot read, or a failure ending in a stop, reads as one plain reason (F10, K9)', async () => {
     const unreadable = (async (input: RequestInfo | URL) =>
       String(input).includes('/unstrict')

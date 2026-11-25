@@ -311,26 +311,33 @@ describe('reviewing and applying an import (5.4)', () => {
     expect(await status(id)).toBe('applied');
   });
 
-  it('an Askr CSV d naming a hidden product updates it; a new d over an existing one is refused', async () => {
+  it('an Askr CSV d naming a hidden product updates it; a new id steps past an existing one', async () => {
     const { listing, ready, call } = await admin();
     listing({ d: 'latte', title: 'Latte', hidden: true });
-    // The id "always a new one" gives row 1.
-    const taken = await importItemD('Mocha', '', 1);
+    // The id "always a new one" starts from for Mocha (its first occurrence).
+    const taken = await importItemD('Mocha', '', 0);
     listing({ d: taken, title: 'Mocha', hidden: true });
     const id = await ready([row('Latte again', { d: 'latte' }), row('Mocha')]);
     expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
       { kind: 'update', d: 'latte' },
       { kind: 'update', d: taken },
     ]);
-    // "Always a new one" for Mocha computes the id the hidden Mocha already has.
+    // "Always a new one" for Mocha steps past the id the hidden Mocha already has.
     expect(
       await call('POST', `/v1/admin/imports/${id}/apply`, {
         rows: [{ index: 1, match: null }],
         dryRun: true,
       }),
     ).toEqual({
-      status: 400,
-      body: { error: 'import_rows', problems: [{ index: 1, error: 'd_taken' }] },
+      status: 200,
+      body: {
+        diff: {
+          created: [await importItemD('Mocha', '', 1)],
+          updated: ['latte'],
+          hidden: [],
+          unchanged: [],
+        },
+      },
     });
   });
 

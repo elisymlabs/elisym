@@ -101,6 +101,8 @@ export interface TranslationString {
   hash: string;
   text: string;
   machine?: string;
+  /** The machine's answer changed a number or unit, so `machine` is the source text kept (7). */
+  keptSource?: true;
   override?: string;
 }
 

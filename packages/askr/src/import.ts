@@ -748,6 +748,11 @@ export type ImportAction = ({ kind: 'new'; d: string } | { kind: 'update'; d: st
   problem?: 'same_product_twice';
 };
 
+/** The (title, first topic) a draft item pairs by, case-folded (5.4). */
+function keyOf(title: string, topics: readonly string[]): string {
+  return `${caseFold(title)}\n${caseFold(topics[0] ?? '')}`;
+}
+
 /**
  * Pair the draft with the catalog (5.4, N17): an item that states its id (an Askr CSV) is that
  * product, or a new one under that id; otherwise an exact case-folded title within the same first
@@ -761,8 +766,6 @@ export async function planImport(
   draft: readonly Pick<DraftItem, 'd' | 'title' | 'topics'>[],
   existing: readonly Pick<CatalogItem, 'd' | 'title' | 'topics' | 'createdAt'>[],
 ): Promise<ImportAction[]> {
-  const keyOf = (title: string, topics: readonly string[]) =>
-    `${caseFold(title)}\n${caseFold(topics[0] ?? '')}`;
   const ids = new Set(existing.map((item) => item.d));
   const stated = new Set(draft.flatMap((item) => (item.d === undefined ? [] : [item.d])));
   const byKey = new Map<string, string[]>();
@@ -798,17 +801,50 @@ export async function planImport(
       actions.push({ kind: 'update', d: match });
       continue;
     }
-    const topic = item.topics[0] ?? '';
-    let free = occurrence;
-    let d = await importItemD(item.title, topic, free);
-    while (taken.has(d)) {
-      free += 1;
-      d = await importItemD(item.title, topic, free);
-    }
+    const d = await freeImportItemD(item.title, item.topics[0] ?? '', occurrence, taken);
     taken.add(d);
     actions.push({ kind: 'new', d });
   }
   return actions;
+}
+
+/** The first `importItemD` from `occurrence` up that no id in `taken` holds. */
+async function freeImportItemD(
+  title: string,
+  topic: string,
+  occurrence: number,
+  taken: ReadonlySet<string>,
+): Promise<string> {
+  let free = occurrence;
+  let d = await importItemD(title, topic, free);
+  while (taken.has(d)) {
+    free += 1;
+    d = await importItemD(title, topic, free);
+  }
+  return d;
+}
+
+/**
+ * A new `d` for draft row `index` the merchant made new by hand (5.4), picked as `planImport`
+ * picks one: from the row's occurrence among the earlier draft items of its title and first topic
+ * that state no id, up past every id in `taken` (the plan's, the catalog's, the ones written).
+ */
+export async function freshImportItemD(
+  draft: readonly Pick<DraftItem, 'd' | 'title' | 'topics'>[],
+  index: number,
+  taken: ReadonlySet<string>,
+): Promise<string> {
+  const item = draft[index];
+  if (item === undefined) {
+    throw new RangeError(`no draft row ${index}`);
+  }
+  const key = keyOf(item.title, item.topics);
+  const occurrence = draft
+    .slice(0, index)
+    .filter(
+      (earlier) => earlier.d === undefined && keyOf(earlier.title, earlier.topics) === key,
+    ).length;
+  return freeImportItemD(item.title, item.topics[0] ?? '', occurrence, taken);
 }
 
 /** The merchant's choices for one row of the review screen (5.4, 5.5). */

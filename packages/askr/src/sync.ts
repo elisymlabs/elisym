@@ -578,6 +578,21 @@ function withoutEndStop(text: string): string {
   return text.slice(0, end);
 }
 
+/** A 409 whose body names `schema_busy`: another save of the store's fields held its lock. */
+async function isSchemaBusy(response: Response): Promise<boolean> {
+  if (response.status !== 409) {
+    return false;
+  }
+  try {
+    const body: unknown = await response.json();
+    return (
+      typeof body === 'object' && body !== null && Reflect.get(body, 'error') === 'schema_busy'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function reasonOf(error: unknown, fallback: string): string {
   const text = withoutEndStop(error instanceof Error ? error.message : String(error));
   return text === '' ? fallback : text;
@@ -639,7 +654,11 @@ export async function setFieldSchema(
         );
       }
       if (!response.ok) {
-        throw new ServerWarning(`the server refused the unstrict list (${response.status})`);
+        throw new ServerWarning(
+          (await isSchemaBusy(response))
+            ? "the server was busy saving this store's fields, so nothing was unstricted: run it again to unstrict"
+            : `the server refused the unstrict list (${response.status})`,
+        );
       }
       let body: unknown;
       try {

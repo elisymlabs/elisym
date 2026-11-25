@@ -704,6 +704,22 @@ describe('askr fields (4.5)', () => {
     });
   });
 
+  it('a field named "Allergens" with a sticky "allergens" is that field, never left undefined', async () => {
+    const setup = await activeStore();
+    serverSchema(setup, ['allergens', 'halal']);
+    setup.fake.on('PUT /v1/admin/schema', () => json({ id: 'e'.repeat(64) }));
+    const file = await writeJson({ fields: [{ ...ALLERGENS, name: 'Allergens' }] });
+    const published = await setup.run({ command: 'fields', options: { file } }, [
+      'fields',
+      '--file',
+      file,
+    ]);
+    expect(published).toMatchObject({
+      exitCode: 0,
+      output: { ok: true, strictWithoutDefinition: ['halal'] },
+    });
+  });
+
   it('refuses a bad file before any call, and names the catalog-key path', async () => {
     const setup = await activeStore();
     const before = setup.fake.calls.length;
@@ -884,6 +900,31 @@ describe('askr fields: every answer (4.5)', () => {
       exitCode: 4,
       output: { error: { code: 'schema_busy' }, resume: expect.stringContaining('askr fields') },
     });
+    expect(JSON.stringify(busy.output)).toContain('another request is saving');
+  });
+
+  it('schema_busy with an id: published, only the unstrict was busy; exit 4 to run again', async () => {
+    const setup = await activeStore();
+    const good = await writeJson({ fields: [FIELD] });
+    setup.fake.on('PUT /v1/admin/schema', () =>
+      json({ error: 'schema_busy', id: 'e'.repeat(64) }, 409),
+    );
+    const busy = await setup.run(
+      { command: 'fields', options: { file: good, unstrict: ['halal'] } },
+      ['fields'],
+    );
+    expect(busy).toMatchObject({
+      exitCode: 4,
+      output: {
+        error: { code: 'schema_busy' },
+        id: 'e'.repeat(64),
+        resume: expect.stringContaining('askr fields'),
+      },
+    });
+    expect(JSON.stringify(busy.output)).toContain(
+      'published; the strict-name update was busy: run the resume command again to unstrict',
+    );
+    expect(JSON.stringify(busy.output)).not.toContain('another request is saving');
   });
 
   it('a pending store is refused before any schema call', async () => {

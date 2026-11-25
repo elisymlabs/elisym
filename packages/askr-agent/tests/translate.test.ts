@@ -81,7 +81,8 @@ describe('translateStrings (7)', () => {
   });
 
   it('compares numbers by value in any script, by count, and keeps a short unit', async () => {
-    const cases: [string, string, boolean][] = [
+    /** Source, translation, whether it is kept, and the target language (de unless named). */
+    const cases: [string, string, boolean, string?][] = [
       ['5 g sugar', '５ g Zucker', true],
       ['5 g sugar', '٥ g سكر', true],
       ['250 ml', '۲۵۰ ml', true],
@@ -101,32 +102,58 @@ describe('translateStrings (7)', () => {
       ['1 in stock', '1 auf Lager', true],
       ['3 pcs', '3 Stk', true],
       ['7 días', '7 days', true],
-      // A unit keeps its token, or a localized one in another script.
-      ['250 g flour', '250 г муки', true],
+      // A unit keeps its token, or a localized one in the target language's own script.
+      ['250 g flour', '250 г муки', true, 'ru'],
+      ['250 g flour', '250 г муки', false],
+      ['250 g', '250 кг', false, 'ru'],
+      ['5 oz', '5 кг', false, 'ru'],
+      ['5 oz', '5 унций', true, 'ru'],
+      ['5 oz', '5 унций', false, 'not a tag!'],
+      // A language with no known script reads as Latin too.
+      ['5 oz', '5 унций', false, 'qaa'],
+      ['5 oz', '5 gé', false, 'fr'],
+      ['5 oz', '5 オンス', true, 'ja'],
+      ['5 oz', '5 \u03bcg', false, 'ru'],
+      ['5 µg', '5 мкг', true, 'ru'],
+      ['5 µg', '5 мг', false, 'ru'],
+      // A unit is never added where the source had none.
+      ['5 apples', '5 kg', false],
+      ['5 apples', '5 кг', false, 'ru'],
+      ['5 apples', '5 яблок', true, 'ru'],
       ['250 g flour', '250 Gramm Mehl', false],
       ['250 g flour', '250 Mehl', false],
       ['1 kg', '1 kg', true],
       ['50% off', '50 % Rabatt', true],
       ['50% off', '50 Rabatt', false],
       ['5 µg', '5 µg', true],
+      ['5 µg', '5 mg', false],
+      ['5 OZ', '5 g', false],
+      ['5 oz', '5 OZ', true],
+      ['50\u202f%', '50 %', true],
+      ['50%', '50\u202f%', true],
+      ['20°C', '20°F', false],
+      ['20 °C', '20 °C', true],
+      // NFKC: a mathematical digit is its ASCII value, ℃ is °C.
+      ['\u{1D7D3} oz', '5 oz', true],
+      ['20℃', '20 °C', true],
+      ['20℃', '20 °F', false],
+      // Pao and Eastern Pwo Karen digits run on with no gap: each still counts 0 to 9.
+      ['\u{116D1} kg', '1 kg', true],
+      ['\u{116DB} kg', '1 kg', true],
+      ['\u{116DB} kg', '11 kg', false],
       // NFKC: full-width digits are their ASCII values (F9).
       ['12 items', '１２ Artikel', true],
       ['12 items', '１３ Artikel', false],
     ];
-    const provider = stub(
-      JSON.stringify({
-        translations: Object.fromEntries(cases.map(([, text], index) => [`t${index}`, text])),
-      }),
-    );
-    const result = await translateStrings({
-      provider,
-      price: PRICE,
-      sources: cases.map(([text], index) => ({ id: `t${index}`, text })),
-      from: 'en',
-      to: 'de',
-    });
-    for (const [index, [source, translated, kept]] of cases.entries()) {
-      expect(result.texts.has(`t${index}`), `${source} -> ${translated}`).toBe(kept);
+    for (const [index, [source, translated, kept, to = 'de']] of cases.entries()) {
+      const result = await translateStrings({
+        provider: stub(JSON.stringify({ translations: { [`t${index}`]: translated } })),
+        price: PRICE,
+        sources: [{ id: `t${index}`, text: source }],
+        from: 'en',
+        to,
+      });
+      expect(result.texts.has(`t${index}`), `${source} -> ${translated} (${to})`).toBe(kept);
     }
   });
 

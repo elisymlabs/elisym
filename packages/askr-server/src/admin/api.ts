@@ -20,7 +20,7 @@ import {
   type SyncRelayClient,
   decryptPrivateConfig,
   type ImportAction,
-  importItemD,
+  freshImportItemD,
   LostStrictFieldError,
   mergeDraftItem,
   parseConfig,
@@ -1267,10 +1267,8 @@ export function createAdminApi(
     } catch {
       return json({ error: 'not_ready' }, 503);
     }
-    const planned = await planImport(
-      draft.data.rows.map((row) => row.item),
-      [...listings.items.values()],
-    );
+    const draftItems = draft.data.rows.map((row) => row.item);
+    const planned = await planImport(draftItems, [...listings.items.values()]);
     const chosen = new Map(parsed.data.rows.map((row) => [row.index, row]));
     const items: CatalogItemInput[] = [];
     const problems: { index: number; error: string; names?: string[] }[] = [];
@@ -1282,13 +1280,16 @@ export function createAdminApi(
       }
       let action: ImportAction | undefined = planned[index];
       if (choice?.match === null) {
-        action = {
-          kind: 'new',
-          d:
-            action?.kind === 'new'
-              ? action.d
-              : await importItemD(row.item.title, row.item.topics[0] ?? '', index),
-        };
+        // An update made new by hand gets a fresh id no planned row, listing or written row
+        // holds; a row the plan already makes new keeps the plan's id.
+        if (action?.kind !== 'new') {
+          const taken = new Set([
+            ...planned.map((plannedAction) => plannedAction.d),
+            ...listings.items.keys(),
+            ...written,
+          ]);
+          action = { kind: 'new', d: await freshImportItemD(draftItems, index, taken) };
+        }
       } else if (choice?.match !== undefined) {
         action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;
       }
@@ -1318,6 +1319,8 @@ export function createAdminApi(
       }
       if (action.kind === 'new' && listings.items.has(action.d)) {
         // A new product is never written over one K already lists (it would lose its images).
+        // planImport and freshImportItemD never pick a listed id today: this is the one check
+        // right before the write, kept so a change to either cannot cost a product its data.
         problems.push({ index, error: 'd_taken' });
         continue;
       }
@@ -1404,16 +1407,17 @@ export function createAdminApi(
       return json(
         {
           lang,
-          strings: [...strings].map(([hash, text]) => ({
-            hash,
-            text,
-            ...(listing.get(hash)?.machine === undefined
-              ? {}
-              : { machine: listing.get(hash)?.machine }),
-            ...(listing.get(hash)?.override === undefined
-              ? {}
-              : { override: listing.get(hash)?.override }),
-          })),
+          strings: [...strings].map(([hash, text]) => {
+            const entry = listing.get(hash);
+            return {
+              hash,
+              text,
+              ...(entry?.machine === undefined ? {} : { machine: entry.machine }),
+              // The machine's answer changed a number or unit: the source text was kept (7).
+              ...(entry?.keptSource === true ? { keptSource: true } : {}),
+              ...(entry?.override === undefined ? {} : { override: entry.override }),
+            };
+          }),
         },
         200,
       );
@@ -1593,10 +1597,11 @@ export function createAdminApi(
     const written = await storefront.directory.withSchemaLock(store.owner, (tx) =>
       storefront.directory.unstrict(store.owner, request.unstrict ?? [], tx),
     );
+    // Published either way: the store reloads the new schema, even when the unstrict was busy.
+    storefront.reloadStore(store.owner);
     if (written.busy) {
       return json({ error: 'schema_busy', id: event.id }, 409);
     }
-    storefront.reloadStore(store.owner);
     return json({ id: event.id }, 200);
   };
 

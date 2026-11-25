@@ -939,9 +939,6 @@ export class StorefrontDirectory {
     const matching = stored
       .map((row) => row.name)
       .filter((name) => wanted.has(foldFieldName(name)));
-    if (matching.length === 0) {
-      return [];
-    }
     const removed = await db.query<{ name: string }>(
       'delete from schema_strict_names where owner = $1 and name = any($2::text[]) returning name',
       [owner, matching],

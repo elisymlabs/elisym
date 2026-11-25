@@ -123,9 +123,15 @@ export async function runFields(session: Session, options: FieldsOptions): Promi
           ...(typeof result.detail.message === 'string' ? { message: result.detail.message } : {}),
         });
       case 'schema_busy':
-        throw session.notDone('schema_busy', {
-          hint: 'another request is saving the fields of this store: run the resume command in a moment',
-        });
+        // With an id the schema was published; only the write that unstricts names was busy.
+        throw typeof result.detail.id === 'string'
+          ? session.notDone('schema_busy', {
+              hint: 'published; the strict-name update was busy: run the resume command again to unstrict',
+              fields: { id: result.detail.id },
+            })
+          : session.notDone('schema_busy', {
+              hint: 'another request is saving the fields of this store: run the resume command in a moment',
+            });
       case 'inactive':
         throw inactiveExit(view, session.adminUrl);
       default:

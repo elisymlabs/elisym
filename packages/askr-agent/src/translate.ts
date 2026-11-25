@@ -76,6 +76,26 @@ const UNIT_TOKENS: ReadonlySet<string> = new Set([
   '\u03bcg',
 ]);
 const ASCII_RE = /^[\x20-\x7e°]*$/;
+/**
+ * Localized unit words a translation may write for a unit token, by the token they stand for:
+ * a word here is checked as that unit, so "5 oz" never becomes "5 кг".
+ */
+const LOCALIZED_UNITS: ReadonlyMap<string, string> = new Map([
+  ['г', 'g'],
+  ['кг', 'kg'],
+  ['мг', 'mg'],
+  ['мкг', '\u03bcg'],
+  ['л', 'l'],
+  ['мл', 'ml'],
+  ['см', 'cm'],
+  ['мм', 'mm'],
+  ['м', 'm'],
+  ['км', 'km'],
+  // cspell:disable-next-line
+  ['ккал', 'kcal'],
+  ['кал', 'cal'],
+  ['кдж', 'kj'],
+]);
 
 interface TextNumber {
   /** Its digits as ASCII, leading zeros kept. */
@@ -86,8 +106,9 @@ interface TextNumber {
 
 /**
  * A digit's value: Unicode places each script's digits 0 to 9 in a row, so it is how many
- * digits stand right before it. Runs longer than ten (the mathematical and segmented digits)
- * are folded to ASCII by NFKC before this is asked.
+ * digits stand right before it, modulo ten. Some runs of ten sit next to each other with no gap
+ * that NFKC does not fold to ASCII (Pao and Eastern Pwo Karen, U+116D0-U+116E3): the modulo
+ * keeps the second run's digits 0 to 9 too.
  */
 function digitValue(digit: string): number {
   const codePoint = digit.codePointAt(0) ?? 0;
@@ -95,7 +116,7 @@ function digitValue(digit: string): number {
   while (codePoint - steps - 1 >= 0 && DIGIT_RE.test(String.fromCodePoint(codePoint - steps - 1))) {
     steps += 1;
   }
-  return steps;
+  return steps % 10;
 }
 
 /** The numbers of a text, in order, whatever script the digits are in, each with what follows it. */
@@ -110,31 +131,60 @@ function numbersOf(text: string): TextNumber[] {
   return numbers;
 }
 
+/** The unit token a lower-cased word after a number writes, a localized one included. */
+function unitOf(lower: string): string | undefined {
+  return UNIT_TOKENS.has(lower) ? lower : LOCALIZED_UNITS.get(lower);
+}
+
 /**
- * Whether a number of the translation keeps the source's unit: the same token, or a localized
- * one written in another script ("250 g" may become "250 г"). Words that are not units are free.
+ * Whether a language is written in a script other than Latin, as its likely script says
+ * ("ru" is Cyrillic). An unknown or malformed tag counts as Latin: the stricter reading.
  */
-function sameUnit(source: TextNumber, translated: TextNumber): boolean {
+function nonLatinScript(lang: string): boolean {
+  try {
+    const { script } = new Intl.Locale(lang).maximize();
+    return script !== undefined && script !== 'Latn';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a number of the translation keeps the source's unit: the same token, or, for a target
+ * language written in another script, a word in that script that is not another known unit
+ * ("250 g" may become "250 г", never "250 кг"). Words after a number that are not units are free,
+ * but a unit is never added where the source had none ("5 apples" never becomes "5 kg").
+ */
+function sameUnit(source: TextNumber, translated: TextNumber, nonLatin: boolean): boolean {
   const unit = source.after.toLowerCase();
+  const after = translated.after.toLowerCase();
+  const written = unitOf(after);
   if (!UNIT_TOKENS.has(unit)) {
+    return written === undefined;
+  }
+  if (after === unit) {
     return true;
   }
-  const after = translated.after.toLowerCase();
-  return after === unit || (after.length > 0 && !ASCII_RE.test(after));
+  if (!nonLatin || ASCII_RE.test(after)) {
+    return false;
+  }
+  return written === undefined || written === unit;
 }
 
 /**
  * Whether a translation keeps every number of its source by value, in order, and the unit after
  * each (7): "5 oz" never becomes "5 g".
  */
-function sameNumbers(source: string, translated: string): boolean {
+function sameNumbers(source: string, translated: string, nonLatin: boolean): boolean {
   const before = numbersOf(source);
   const after = numbersOf(translated);
   return (
     before.length === after.length &&
     before.every((number, index) => {
       const other = after[index];
-      return other !== undefined && number.digits === other.digits && sameUnit(number, other);
+      return (
+        other !== undefined && number.digits === other.digits && sameUnit(number, other, nonLatin)
+      );
     })
   );
 }
@@ -197,6 +247,7 @@ export async function translateStrings(input: {
   }
   const texts = new Map<string, string>();
   const keptSource = new Set<string>();
+  const nonLatin = nonLatinScript(input.to);
   for (const [id, text] of Object.entries(answer.data.translations)) {
     const source = asked.get(id);
     const trimmed = text.trim();
@@ -208,7 +259,7 @@ export async function translateStrings(input: {
       continue;
     }
     // Numbers and units are never translated: a changed number keeps the source text (7).
-    if (sameNumbers(source, trimmed)) {
+    if (sameNumbers(source, trimmed, nonLatin)) {
       texts.set(id, trimmed);
     } else {
       keptSource.add(id);

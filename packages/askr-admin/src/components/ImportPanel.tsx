@@ -116,8 +116,10 @@ function rowProblemsOf(failure: unknown): Record<number, string> {
 
 /**
  * The rows Apply will refuse as `same_product_twice`, as the server walks them: in order, each
- * row not skipped writes the product it targets (the one picked, the plan's, or the plan's new
- * id when made new), and a later row targeting a product already written is refused.
+ * row not skipped writes the product it targets (the one picked, or the plan's), and a later row
+ * targeting a product already written is refused. A row the plan updates but the merchant made
+ * new gets a fresh id no other row plans, no listing holds and no earlier row wrote: it never
+ * clashes. A row the plan already makes new keeps the plan's id.
  */
 export function rowsTwice(
   choices: readonly RowChoice[],
@@ -130,13 +132,10 @@ export function rowsTwice(
       continue;
     }
     const planned = plan[index];
-    let target: string | undefined = planned?.d;
-    if (choice.match === null) {
-      // Made new: the plan's new id, or a fresh one of the row's own.
-      target = planned?.kind === 'new' ? planned.d : undefined;
-    } else if (choice.match !== undefined) {
-      target = choice.match;
+    if (choice.match === null && planned?.kind !== 'new') {
+      continue;
     }
+    const target = typeof choice.match === 'string' ? choice.match : planned?.d;
     if (target === undefined) {
       continue;
     }
@@ -207,18 +206,22 @@ export function ImportPanel({
     [store],
   );
 
+  const show = useCallback((read: ImportView) => {
+    setView(read);
+    if (read.status === 'ready' && read.draft !== null) {
+      setChoices(
+        read.draft.rows.map((row) => ({ ...EMPTY_CHOICE, strictValues: { ...row.accepted } })),
+      );
+    }
+  }, []);
+
   const poll = useCallback(
     async (id: string) => {
       const read = await storefront.import(id);
-      setView(read);
-      if (read.status === 'ready' && read.draft !== null) {
-        setChoices(
-          read.draft.rows.map((row) => ({ ...EMPTY_CHOICE, strictValues: { ...row.accepted } })),
-        );
-      }
+      show(read);
       return read;
     },
-    [storefront],
+    [storefront, show],
   );
 
   useEffect(() => {
@@ -228,10 +231,12 @@ export function ImportPanel({
     let live = true;
     const tick = async () => {
       try {
-        const read = await poll(importId);
+        const read = await storefront.import(importId);
+        // Unmounted, or another import since: this read is not shown.
         if (!live) {
           return;
         }
+        show(read);
         setError('');
         if (read.status === 'queued' || read.status === 'running') {
           timer = setTimeout(() => void tick(), pollMs);
@@ -259,7 +264,7 @@ export function ImportPanel({
       live = false;
       clearTimeout(timer);
     };
-  }, [importId, poll, pollMs, finish]);
+  }, [importId, storefront, show, pollMs, finish]);
 
   // After Apply: the import is done only once it reads `applied`. A sync that failed, or one
   // that ended while the import still reads `ready` on the next look, leaves the draft and the

@@ -700,7 +700,13 @@ describe('the storefront page section (2.4, 3, F11, F19)', () => {
 
 describe('translations (7, m7, F12)', () => {
   function translationsApi(
-    strings: { hash: string; text: string; machine?: string; override?: string }[],
+    strings: {
+      hash: string;
+      text: string;
+      machine?: string;
+      keptSource?: true;
+      override?: string;
+    }[],
   ) {
     const saved: unknown[][] = [];
     const reads: string[] = [];
@@ -757,6 +763,25 @@ describe('translations (7, m7, F12)', () => {
     const soupButton = container.querySelectorAll('li')[0]?.querySelector('button');
     expect(soupButton?.textContent).toBe('Save');
     expect(soupButton?.disabled).toBe(true);
+  });
+
+  it('a source text kept for a changed number says so, offers no Approve, takes the merchant own', async () => {
+    const kept = { hash: 'c'.repeat(64), text: '5 oz', machine: '5 oz', keptSource: true as const };
+    const { api, saved } = translationsApi([kept]);
+    mounted = await mount(<TranslationsSection storefront={api} config={config} />);
+    const { container } = mounted;
+    await settle(() => text(container).includes('5 oz'));
+    const row = container.querySelectorAll('li')[0];
+    expect(row?.textContent).toContain('kept in the source language (a number or unit differed)');
+    expect(row?.textContent).not.toContain('machine translated');
+    const button = row?.querySelector('button');
+    expect(button?.textContent).toBe('Save');
+    expect(button?.disabled).toBe(true);
+    await typeInto(byLabel(container, 'Translation of 5 oz') as HTMLInputElement, '5 Unzen');
+    expect(button?.disabled).toBe(false);
+    await click(buttonNamed(container, 'Save'));
+    await settle(() => saved.length === 1);
+    expect(saved[0]).toEqual(['de', kept.hash, '5 Unzen']);
   });
 
   it('trims what is saved; clearing sends null, not an empty text', async () => {

@@ -89,6 +89,8 @@ export class WindowLimiter {
   /** Give back a hit counted in the key's current window (a request refused for another reason). */
   refund(key: string): void {
     const window = this.windows.get(key);
+    // Not below zero: two hits of a window that lapsed meanwhile may both refund into the one
+    // window a third hit opened after them, which counted only its own.
     if (window !== undefined && window.count > 0) {
       window.count -= 1;
     }

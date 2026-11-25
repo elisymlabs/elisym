@@ -182,6 +182,7 @@ export {
   SourceRefSchema,
   autoAcceptStrict,
   caseFold,
+  freshImportItemD,
   importItemD,
   mergeDraftItem,
   normalizeText,

@@ -97,12 +97,16 @@ export class TranslationDirectory {
     return new Set(rows.map((row) => row.content_hash));
   }
 
-  /** Store machine translations of a job, fenced by its lease: false once the lease was lost. */
+  /**
+   * Store machine translations of a job, fenced by its lease: false once the lease was lost.
+   * `keptSource` names the hashes whose text is the source's own, kept for a changed number (7).
+   */
   async put(
     job: ClaimedTranslation,
     holder: string,
     texts: ReadonlyMap<string, string>,
     now: number,
+    keptSource: ReadonlySet<string> = new Set(),
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const held = await tx.query(
@@ -115,10 +119,11 @@ export class TranslationDirectory {
       }
       for (const [hash, text] of texts) {
         await tx.query(
-          `insert into translations (owner, lang, content_hash, text, created_at)
-           values ($1, $2, $3, $4, $5)
-           on conflict (owner, lang, content_hash) do update set text = $4, created_at = $5`,
-          [job.owner, job.lang, hash, text, now],
+          `insert into translations (owner, lang, content_hash, text, created_at, kept_source)
+           values ($1, $2, $3, $4, $5, $6)
+           on conflict (owner, lang, content_hash)
+             do update set text = $4, created_at = $5, kept_source = $6`,
+          [job.owner, job.lang, hash, text, now, keptSource.has(hash)],
         );
       }
       return true;
@@ -179,13 +184,15 @@ export class TranslationDirectory {
   async listing(
     owner: string,
     lang: string,
-  ): Promise<{ hash: string; machine?: string; override?: string }[]> {
+  ): Promise<{ hash: string; machine?: string; keptSource?: true; override?: string }[]> {
     const rows = await this.db.query<{
       content_hash: string;
       machine: string | null;
+      kept_source: boolean | null;
       override: string | null;
     }>(
-      `select coalesce(t.content_hash, o.content_hash) as content_hash, t.text as machine, o.text as override
+      `select coalesce(t.content_hash, o.content_hash) as content_hash, t.text as machine,
+              t.kept_source, o.text as override
        from (select * from translations where owner = $1 and lang = $2) t
        full outer join (select * from translation_overrides where owner = $1 and lang = $2) o
          on o.content_hash = t.content_hash`,
@@ -194,6 +201,7 @@ export class TranslationDirectory {
     return rows.map((row) => ({
       hash: row.content_hash,
       ...(row.machine === null ? {} : { machine: row.machine }),
+      ...(row.kept_source === true ? { keptSource: true as const } : {}),
       ...(row.override === null ? {} : { override: row.override }),
     }));
   }

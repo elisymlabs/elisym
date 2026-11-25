@@ -479,6 +479,33 @@ describe('the import panel (5)', () => {
     expect(reads()).toBe(atUnmount);
   });
 
+  it.each([
+    ['a running import', () => Promise.resolve(QUEUED)],
+    ['a gone import', () => Promise.reject(new ApiError(404, 'not_found'))],
+    ['a read that did not get through', () => Promise.reject(new Error('offline'))],
+  ])(
+    'unmounted during its first read, %s changes nothing and reads no more (P9)',
+    async (_name, answer) => {
+      let settleRead: () => void = () => undefined;
+      const pending = new Promise<ImportView>((resolve, reject) => {
+        settleRead = () => {
+          answer().then(resolve, reject);
+        };
+      });
+      const { api, reads } = fake([pending, importView()]);
+      keepImportId(STORE, IMPORT_ID);
+      await panel(api);
+      await settle(() => reads() === 1);
+      await mounted?.unmount();
+      mounted = undefined;
+      settleRead();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(reads()).toBe(1);
+      // A gone import would have been forgotten by the tab; unmounted, it stays kept.
+      expect(sessionStorage.getItem(KEPT_KEY)).toBe(IMPORT_ID);
+    },
+  );
+
   it('keeps polling after a read that did not get through (F6)', async () => {
     const { api } = fake([new Error('offline'), importView()]);
     keepImportId(STORE, IMPORT_ID);
@@ -937,6 +964,19 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
           { kind: 'update', d: 'latte' },
         ],
       ),
+    ]).toEqual([]);
+  });
+
+  it('an update made new does not clash with the next row the plan makes new (A, A)', () => {
+    // [Scone, Latte, Latte] against a store listing one Latte: the second Latte is planned new.
+    const planned: ImportAction[] = [
+      { kind: 'new', d: 'imp-scone' },
+      { kind: 'update', d: 'latte' },
+      { kind: 'new', d: 'imp-latte-1' },
+    ];
+    expect([...rowsTwice([choice(), choice({ match: null }), choice()], planned)]).toEqual([]);
+    expect([
+      ...rowsTwice([choice(), choice({ match: null }), choice({ match: null })], planned),
     ]).toEqual([]);
   });
 });

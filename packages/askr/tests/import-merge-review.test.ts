@@ -16,6 +16,7 @@ import {
   type DraftItem,
   DraftItemSchema,
   SourceRefSchema,
+  freshImportItemD,
   importItemD,
   mergeDraftItem,
   planImport,
@@ -258,6 +259,23 @@ describe('planImport never gives two rows one product (5.4)', () => {
       { kind: 'update', d: 'a' },
       { kind: 'update', d: 'b' },
     ]);
+  });
+
+  it('a row made new by hand starts at its occurrence and steps past every taken id', async () => {
+    const draft = [
+      { title: 'Scone', topics: [] },
+      { d: 'stated', title: 'Latte', topics: [] },
+      { title: 'Latte', topics: [] },
+      { title: 'latte', topics: [] },
+    ];
+    // Rows stating an id do not count toward the occurrence.
+    expect(await freshImportItemD(draft, 3, new Set())).toBe(await importItemD('latte', '', 1));
+    const first = await importItemD('Latte', '', 1);
+    const second = await importItemD('Latte', '', 2);
+    expect(await freshImportItemD(draft, 3, new Set([first, second]))).toBe(
+      await importItemD('Latte', '', 3),
+    );
+    await expect(freshImportItemD(draft, 4, new Set())).rejects.toThrow(RangeError);
   });
 });
 

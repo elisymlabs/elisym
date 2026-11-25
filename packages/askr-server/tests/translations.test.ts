@@ -355,6 +355,22 @@ describe('translation admin routes (7, m7)', () => {
       override: 'Suppe',
     });
     expect(strings.map((entry) => entry.text)).toContain('Milk');
+    // A machine row that kept its source text for a changed number is marked for the admin.
+    const milk = contentHash('Milk');
+    await data.seeded.db.query(
+      `insert into translations (owner, lang, content_hash, text, created_at, kept_source)
+       values ($1, 'de', $2, 'Milk', $3, true)`,
+      [data.store.owner, milk, NOW],
+    );
+    const relisted = (await call('GET', '/v1/admin/translations/de')).body.strings as {
+      hash: string;
+    }[];
+    expect(relisted.find((entry) => entry.hash === milk)).toEqual({
+      hash: milk,
+      text: 'Milk',
+      machine: 'Milk',
+      keptSource: true,
+    });
     expect(
       (await call('PUT', '/v1/admin/translations/de', { hash: 'a'.repeat(64), text: 'X' })).status,
     ).toBe(404);

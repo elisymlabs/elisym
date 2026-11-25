@@ -509,6 +509,17 @@ describe('sticky strict names compare folded (round 3 F4)', () => {
     expect(effective.undefinedStrict).toEqual([]);
   });
 
+  it('a field named in another case than its sticky name is that field, never a second one', () => {
+    const effective = effectiveFieldSchema(
+      schemaOf([{ ...ALLERGENS, name: 'Allergens', strict: false }]),
+      ['allergens'],
+    );
+    expect(effective.fields.map((field) => [field.name, field.strict])).toEqual([
+      ['Allergens', true],
+    ]);
+    expect(effective.undefinedStrict).toEqual([]);
+  });
+
   it('case variants of one sticky name with no definition are one undefined field', () => {
     const effective = effectiveFieldSchema(undefined, ['Halal', 'halal', 'kosher']);
     expect(effective.undefinedStrict).toEqual(['Halal', 'kosher']);

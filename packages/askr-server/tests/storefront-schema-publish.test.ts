@@ -309,9 +309,12 @@ describe('PUT /v1/admin/schema holds nothing while it reads and publishes (round
   it("the lock is the store's own: taken, a save and an unstrict answer schema_busy (S20)", async () => {
     const events: string[] = [];
     const held = new Set<number>();
-    const { call, store, seeded, storefront, reloads } = await setup('admin', 'active', undefined, {
-      db: (db) => lockingDb(db, events, held),
-    });
+    const { call, relay, store, seeded, storefront, reloads } = await setup(
+      'admin',
+      'active',
+      undefined,
+      { db: (db) => lockingDb(db, events, held) },
+    );
     await seeded.db.query("insert into schema_strict_names (owner, name) values ($1, 'halal')", [
       store.owner,
     ]);
@@ -322,13 +325,51 @@ describe('PUT /v1/admin/schema holds nothing while it reads and publishes (round
     expect((await call({ schema: SCHEMA })).status).toBe(200);
     held.add(schemaLockKey(store.owner));
     const busy = await call({ schema: SCHEMA, unstrict: ['halal'] });
-    expect(busy).toMatchObject({ status: 409, body: { error: 'schema_busy' } });
+    // Published, only the unstrict was busy: the answer names the event, and the store reloads it.
+    expect(relay.published).toHaveLength(2);
+    expect(busy).toEqual({
+      status: 409,
+      body: { error: 'schema_busy', id: relay.published.at(-1)?.id },
+    });
     expect(await call({ names: ['halal'] }, '/v1/admin/schema/unstrict', 'POST')).toEqual({
       status: 409,
       body: { error: 'schema_busy' },
     });
     expect((await storefront.storedSchema(store.owner)).stickyStrictNames).toEqual(['halal']);
-    expect(reloads).toEqual([store.owner]);
+    expect(reloads).toEqual([store.owner, store.owner]);
+  });
+
+  it('a save that throws midway frees the store: the next one is not refused as busy', async () => {
+    const { call, storefront } = await setup('admin');
+    const storedSchema = storefront.storedSchema.bind(storefront);
+    storefront.storedSchema = async () => {
+      throw new Error('database down');
+    };
+    await expect(call({ schema: SCHEMA })).rejects.toThrow('database down');
+    storefront.storedSchema = storedSchema;
+    expect(await call({ schema: SCHEMA })).toMatchObject({ status: 200 });
+  });
+
+  it('busy refusals while a save runs do not count toward the 60 an hour', async () => {
+    const relay = new GatedRelay();
+    let open = () => undefined as void;
+    relay.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const { call } = await setup('admin', 'active', undefined, { relay });
+    const first = call({ schema: SCHEMA });
+    while (relay.reads === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    for (let index = 0; index < 5; index += 1) {
+      expect((await call({ schema: SCHEMA })).body).toEqual({ error: 'schema_busy' });
+    }
+    open();
+    expect((await first).status).toBe(200);
+    for (let index = 0; index < 59; index += 1) {
+      expect((await call({ schema: SCHEMA })).status).toBe(200);
+    }
+    expect((await call({ schema: SCHEMA })).status).toBe(429);
   });
 });
 
@@ -351,6 +392,19 @@ describe('sticky strict names compare folded on the server (round 3 F4)', () => 
       status: 200,
       body: { removed: [] },
     });
+  });
+
+  it('unstricting "ALLERGENS" drops a sticky "allergens"', async () => {
+    const { call, store, seeded, storefront } = await setup('admin');
+    await seeded.db.query(
+      "insert into schema_strict_names (owner, name) values ($1, 'allergens')",
+      [store.owner],
+    );
+    expect(await call({ names: ['ALLERGENS'] }, '/v1/admin/schema/unstrict', 'POST')).toEqual({
+      status: 200,
+      body: { removed: ['allergens'] },
+    });
+    expect((await storefront.storedSchema(store.owner)).stickyStrictNames).toEqual([]);
   });
 
   it('a field saved under another case of its name keeps its retired ids', () => {
