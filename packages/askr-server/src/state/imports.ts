@@ -51,7 +51,18 @@ export interface ImportView {
   cost: string;
   createdAt: number;
   expiresAt: number;
+  /** The catalog sync the last Apply of this draft started (its 202's `syncId`); null before one. */
+  applySyncId: string | null;
 }
+
+/**
+ * How the last Apply of a `ready` import stands (`lastApply` of `GET /v1/admin/imports/<id>`):
+ * `running` while the sync it started publishes, `failed` once that sync ended without publishing
+ * everything (an interrupted one included: the store's catalog sync reads `failed` once nobody
+ * holds it), so the draft waits to be applied again. Null when no Apply started, and on any import
+ * not `ready` (a sync that published everything closes the draft as `applied`).
+ */
+export type ImportApplyState = 'running' | 'failed';
 
 interface ImportRow extends Record<string, unknown> {
   id: string;
@@ -63,6 +74,7 @@ interface ImportRow extends Record<string, unknown> {
   cost: string;
   created_at: number;
   expires_at: number;
+  apply_sync_id: string | null;
 }
 
 function viewOf(row: ImportRow): ImportView {
@@ -77,6 +89,7 @@ function viewOf(row: ImportRow): ImportView {
     cost: new Decimal(row.cost).toString(),
     createdAt: row.created_at,
     expiresAt: row.expires_at,
+    applySyncId: row.apply_sync_id,
   };
 }
 
@@ -253,7 +266,7 @@ export class ImportDirectory {
 
   async get(owner: string, id: string): Promise<ImportView | undefined> {
     const [row] = await this.db.query<ImportRow>(
-      `select id, owner, status, uploads, error, draft, cost, created_at, expires_at
+      `select id, owner, status, uploads, error, draft, cost, created_at, expires_at, apply_sync_id
        from imports where owner = $1 and id = $2`,
       [owner, id],
     );
@@ -279,6 +292,17 @@ export class ImportDirectory {
     return row?.count ?? 0;
   }
 
+  /** Record the catalog sync an Apply of a `ready` draft started; false when it is not `ready`. */
+  async startApply(owner: string, id: string, syncId: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `update imports set apply_sync_id = $3
+       where owner = $1 and id = $2 and status = 'ready'
+       returning 1`,
+      [owner, id, syncId],
+    );
+    return rows.length > 0;
+  }
+
   /**
    * A reviewed draft moves on once: applied or discarded. Its text, read from the merchant's
    * files, goes with it (privacy: import data at most a week). False when it was not `ready`.
@@ -295,8 +319,10 @@ export class ImportDirectory {
 
   /**
    * Jobs whose last attempt's lease ran out fail; so do jobs no instance took for a day (their
-   * store served nowhere); drafts past their week expire (5.3). Their uploads are then held by no
-   * pending import, and the storefront sweep removes them.
+   * store served nowhere): queued ones a day after they were made, and running ones whose lease
+   * lapsed a day ago at any attempt (an instance that stopped serving the store mid-job leaves one
+   * no other instance can claim); drafts past their week expire (5.3). Their uploads are then held
+   * by no pending import, and the storefront sweep removes them.
    */
   async sweep(now: number): Promise<void> {
     await this.db.query(
@@ -306,8 +332,10 @@ export class ImportDirectory {
       [now, MAX_IMPORT_ATTEMPTS],
     );
     await this.db.query(
-      `update imports set status = 'failed', error = 'not_served'
-       where status = 'queued' and created_at <= $1`,
+      `update imports set status = 'failed', error = 'not_served', lease_holder = null,
+         lease_until = null
+       where (status = 'queued' and created_at <= $1)
+          or (status = 'running' and lease_until <= $1)`,
       [now - IMPORT_QUEUED_MAX_SECS],
     );
     await this.db.query(

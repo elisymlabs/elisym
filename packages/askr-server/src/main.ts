@@ -62,6 +62,8 @@ const SITE_RECHECK_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const STORE_POLL_MS = 60_000;
+/** Media images that may wait for an encoding child; past it an upload is answered busy (5.6). */
+const MEDIA_MAX_WAITING = 8;
 
 function required(name: string): string {
   const value = process.env[name];
@@ -128,9 +130,15 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       process.env.ASKR_PARSER_CONCURRENCY ?? '1',
     ),
   });
-  // Media images are decoded in a child of their own (5.7, N15), never in this process, and never
-  // queued behind an import's parse.
-  const mediaEncoder = new ParserPool({ concurrency: 1 });
+  // Media images are decoded in children of their own (5.7, N15), never in this process, and never
+  // queued behind an import's parse; past MEDIA_MAX_WAITING waiting, an upload is answered busy.
+  const mediaEncoder = new ParserPool({
+    concurrency: positiveInteger(
+      'ASKR_MEDIA_CONCURRENCY',
+      process.env.ASKR_MEDIA_CONCURRENCY ?? '1',
+    ),
+    maxWaiting: MEDIA_MAX_WAITING,
+  });
   // Refuses to start on a bad model setting or a max_tokens the reservation cannot pay for.
   const config = serveConfigFromEnv(process.env);
   // Refuses to start on a bad Free setting or an old ASKR_AUTO_TIER* name; unset, Free answers

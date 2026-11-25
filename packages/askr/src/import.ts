@@ -724,8 +724,14 @@ export async function importItemD(
   return `${IMPORT_D_PREFIX}${hash.slice(0, 12)}`;
 }
 
-/** What Apply does with one draft item (5.4). */
-export type ImportAction = { kind: 'new'; d: string } | { kind: 'update'; d: string };
+/**
+ * What Apply does with one draft item (5.4). `problem` marks a row Apply refuses as planned, with
+ * the code the server's Apply answers for it: `same_product_twice` for a row stating the `d` an
+ * earlier row states (skip one of them).
+ */
+export type ImportAction = ({ kind: 'new'; d: string } | { kind: 'update'; d: string }) & {
+  problem?: 'same_product_twice';
+};
 
 /**
  * Pair the draft with the catalog (5.4, N17): an item that states its id (an Askr CSV) is that
@@ -734,6 +740,7 @@ export type ImportAction = { kind: 'new'; d: string } | { kind: 'update'; d: str
  * pair in order (the n-th draft item with the n-th existing one by `created_at`); the rest are new.
  * A product a draft item claims by its id is never matched by title too, and a new item's `d`
  * never names an existing product or another row's (its occurrence goes up until it is free).
+ * A row stating the same id as an earlier row is marked `same_product_twice`.
  */
 export async function planImport(
   draft: readonly Pick<DraftItem, 'd' | 'title' | 'topics'>[],
@@ -755,11 +762,17 @@ export async function planImport(
   }
   const seen = new Map<string, number>();
   const taken = new Set([...ids, ...stated]);
+  const statedBefore = new Set<string>();
   const actions: ImportAction[] = [];
   for (const item of draft) {
-    // A stated id decides: that product, or a new one under that id.
+    // A stated id decides: that product, or a new one under that id. A second row stating it
+    // would write the same product twice: Apply refuses it (`same_product_twice`).
     if (item.d !== undefined) {
-      actions.push({ kind: ids.has(item.d) ? 'update' : 'new', d: item.d });
+      const action: ImportAction = { kind: ids.has(item.d) ? 'update' : 'new', d: item.d };
+      actions.push(
+        statedBefore.has(item.d) ? { ...action, problem: 'same_product_twice' } : action,
+      );
+      statedBefore.add(item.d);
       continue;
     }
     const key = keyOf(item.title, item.topics);

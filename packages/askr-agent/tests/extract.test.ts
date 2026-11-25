@@ -183,6 +183,20 @@ describe('extractItems: what it keeps and drops (5.3)', () => {
     ]);
   });
 
+  it('reads dots in groups of three as thousands: no price, never a small one', async () => {
+    const prices = ['1.250', '12.500', '1.250.000', '1.25', '12.50', '1234.567', '0.5'];
+    const result = await extract(prices.map((price) => ({ title: 'Thing', price, unit: 0 })));
+    expect(result.items.map((item) => item.price)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      '1.25',
+      '12.5',
+      '1234.567',
+      '0.5',
+    ]);
+  });
+
   it('clamps the confidence to 0..1', async () => {
     const result = await extract([
       { title: 'High', unit: 0, confidence: 7 },

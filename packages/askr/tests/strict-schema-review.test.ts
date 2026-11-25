@@ -71,9 +71,29 @@ describe('a degraded strict field reads every value as unknown (4.1)', () => {
   it('flags a strict unknown type and a strict enum with no usable value', () => {
     expect(parsed([UNKNOWN_TYPE]).fields[0]).toMatchObject({ type: 'text', degraded: true });
     expect(parsed([NO_VALUES]).fields[0]).toMatchObject({ type: 'text', degraded: true });
-    // Not strict: an unknown type is plain text, an empty enum is dropped.
-    expect(parsed([{ ...UNKNOWN_TYPE, strict: false }]).fields[0]?.degraded).toBeUndefined();
+    // Not strict: an unknown type is still flagged (a sticky name may make it strict), an
+    // empty enum is dropped.
+    expect(parsed([{ ...UNKNOWN_TYPE, strict: false }]).fields[0]).toMatchObject({
+      type: 'text',
+      strict: false,
+      degraded: true,
+    });
     expect(parsed([{ ...NO_VALUES, strict: false }]).fields).toEqual([]);
+  });
+
+  it('reads a non-strict unknown type made strict by a sticky name as unknown, not as text', () => {
+    const schema = parseFieldSchema(
+      rawSchema({ v: 1, fields: [{ ...UNKNOWN_TYPE, strict: false }] }),
+    );
+    const [reading] = applySchema(
+      item([attr('allergens', 'milk')]),
+      effectiveFieldSchema(schema, ['allergens']),
+    ).fields;
+    expect(reading).toMatchObject({ strict: true, state: 'unknown', complete: false });
+    // Without the sticky name it is plain text.
+    expect(
+      readOne([{ ...UNKNOWN_TYPE, strict: false }], [attr('allergens', 'milk')]),
+    ).toMatchObject({ state: 'values', values: ['milk'] });
   });
 
   it('reads none, a list with all-listed, or a single value as unknown, never as a list', () => {
@@ -100,10 +120,10 @@ describe('a degraded strict field reads every value as unknown (4.1)', () => {
       JSON.parse(JSON.stringify({ v: 1, fields: schema.fields })),
     );
     expect(viaServer?.fields[0]?.degraded).toBe(true);
-    // Only a strict field degrades from the flag.
-    expect(
-      parsed([{ ...ALLERGENS, strict: false, degraded: true }]).fields[0]?.degraded,
-    ).toBeUndefined();
+    // The flag holds whatever `strict` is: a sticky name may make the field strict later.
+    expect(parsed([{ ...ALLERGENS, strict: false, degraded: true }]).fields[0]?.degraded).toBe(
+      true,
+    );
     expect(parsed([{ ...ALLERGENS, degraded: true }]).fields[0]?.degraded).toBe(true);
   });
 
@@ -135,12 +155,77 @@ describe('a name given twice (4.1)', () => {
     expect(parsed([ALLERGENS, loose]).fields[0]).toMatchObject({ strict: true, degraded: true });
     expect(parsed([ALLERGENS, ALLERGENS]).fields[0]?.degraded).toBeUndefined();
     expect(parsed([ALLERGENS, { ...ALLERGENS, label: 'Other' }]).fields[0]?.degraded).toBe(true);
-    // Two non-strict ones: the first stands.
+    // Two non-strict ones: the first stands, degraded when they differ (a sticky name may make
+    // it strict), plain when they are the same.
     expect(parsed([loose, { ...loose, label: 'Second' }]).fields[0]).toMatchObject({
       label: 'Allergens',
       strict: false,
+      degraded: true,
     });
-    expect(parsed([loose, { ...loose, label: 'Second' }]).fields[0]?.degraded).toBeUndefined();
+    expect(parsed([loose, loose]).fields[0]?.degraded).toBeUndefined();
+  });
+
+  it('reads a conflicting non-strict duplicate made strict by a sticky name as unknown', () => {
+    const loose = { ...ALLERGENS, strict: false };
+    const schema = parseFieldSchema(rawSchema({ v: 1, fields: [loose, { ...loose, label: 'B' }] }));
+    const [reading] = applySchema(
+      item([attr('allergens', 'milk')]),
+      effectiveFieldSchema(schema, ['allergens']),
+    ).fields;
+    expect(reading?.state).toBe('unknown');
+  });
+
+  it('counts a case, width or edge-space variant as the same name', () => {
+    for (const variant of ['Allergens', 'ＡＬＬＥＲＧＥＮＳ', 'allergens ']) {
+      const fields = parsed([ALLERGENS, { ...ALLERGENS, name: variant }]).fields;
+      expect(fields, variant).toHaveLength(1);
+      expect(fields[0], variant).toMatchObject({ name: 'allergens', strict: true, degraded: true });
+    }
+    const loose = { ...ALLERGENS, strict: false };
+    expect(parsed([loose, { ...loose, name: 'Allergens' }]).fields).toHaveLength(1);
+    expect(parsed([loose, { ...loose, name: 'Allergens' }]).fields[0]?.degraded).toBe(true);
+  });
+
+  it('is refused at build time in any case', () => {
+    expect(() =>
+      buildFieldSchemaEvent({
+        fields: [
+          { name: 'allergens', label: 'A', type: 'text' },
+          { name: 'Allergens', label: 'B', type: 'text' },
+        ],
+      }),
+    ).toThrow(/ignoring case/);
+    expect(() =>
+      buildFieldSchemaEvent({
+        fields: [
+          { name: 'allergens', label: 'A', type: 'text' },
+          { name: 'allergens ', label: 'B', type: 'text' },
+        ],
+      }),
+    ).toThrow(/ignoring case/);
+  });
+});
+
+describe('attrProblems with case-variant field names', () => {
+  it('checks a variant attr against the first field of its folded name', () => {
+    const schema = {
+      fields: [
+        { ...ALLERGENS, type: 'multi-enum' as const, retired: [], facet: false, onCard: false },
+        {
+          name: 'Allergens',
+          label: 'Second',
+          type: 'text' as const,
+          values: [],
+          retired: [],
+          facet: false,
+          onCard: false,
+          strict: false,
+        },
+      ],
+    };
+    expect(attrProblems(schema, [attr('ALLERGENS', 'x')])).toContain(
+      '"ALLERGENS" is the field Allergens (allergens) in another case: use "allergens"',
+    );
   });
 });
 
@@ -152,12 +237,20 @@ describe('a free attr never shadows a field in another case', () => {
       '"Allergens" is the field Allergens (allergens) in another case: use "allergens"',
     ]);
     expect(attrProblems(schema, [attr('ALLERGENS', 'none')])).toHaveLength(1);
+    expect(attrProblems(schema, [attr('ａｌｌｅｒｇｅｎｓ', 'none')])).toEqual([
+      '"ａｌｌｅｒｇｅｎｓ" is the field Allergens (allergens) in another case: use "allergens"',
+    ]);
+    expect(attrProblems(schema, [attr('allergens ', 'none')])).toEqual([
+      '"allergens " is the field Allergens (allergens) in another case: use "allergens"',
+    ]);
     expect(attrProblems(schema, [attr('origin', 'x')])).toEqual([]);
   });
 
   it('is left out of the free attrs a reader shows', () => {
     const view = applySchema(item([attr('Allergens', 'none'), attr('origin', 'x')]), schema);
     expect(view.freeAttrs).toEqual([attr('origin', 'x')]);
+    const spaced = applySchema(item([attr('allergens ', 'none'), attr('origin', 'x')]), schema);
+    expect(spaced.freeAttrs).toEqual([attr('origin', 'x')]);
     expect(view.fields[0]?.state).toBe('unknown');
   });
 });

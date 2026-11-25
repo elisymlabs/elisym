@@ -144,16 +144,20 @@ export interface AskrToolDeps {
 /** Points the tools at another Askr server (staging, self-hosted), as the CLI's `askr` does. */
 const API_OVERRIDE_ENV = 'ELISYM_ASKR_API';
 
-const DEFAULT_DEPS: AskrToolDeps = {
-  ...(process.env[API_OVERRIDE_ENV] ? { apiBase: process.env[API_OVERRIDE_ENV] } : {}),
-  connect: () => {
-    const [relay] = ASKR_RELAYS;
-    if (relay === undefined) {
-      throw new Error('No Askr relay configured');
-    }
-    return connectSyncClient(relay);
-  },
-};
+/** The tools' dependencies as `env` sets them: the relay, and the Askr server to ask. */
+export function defaultAskrDeps(env: NodeJS.ProcessEnv = process.env): AskrToolDeps {
+  const apiBase = env[API_OVERRIDE_ENV];
+  return {
+    ...(apiBase ? { apiBase } : {}),
+    connect: () => {
+      const [relay] = ASKR_RELAYS;
+      if (relay === undefined) {
+        throw new Error('No Askr relay configured');
+      }
+      return connectSyncClient(relay);
+    },
+  };
+}
 
 function messageOf(error: unknown): string {
   if (error instanceof z.ZodError) {
@@ -201,12 +205,29 @@ async function configWarning(
   return undefined;
 }
 
+/**
+ * Why a write was checked against the relay's copy of the schema rather than the server's: that
+ * copy lacks the store's sticky strict names (R9), so a value for a name the store still holds
+ * strict may pass here and read as unknown.
+ */
+function schemaWarning(schema: StoreSchema | undefined): string | undefined {
+  if (schema === undefined || schema.source === 'server') {
+    return undefined;
+  }
+  return (
+    `Checked against the field schema on the relay, not the Askr server's (${schema.fallback ?? 'no reason given'}): ` +
+    'names the store still holds strict may be missing from it.'
+  );
+}
+
 function diffText(
   store: string,
   diff: SyncDiff,
   dryRun: boolean,
   warning: string | undefined,
+  schema?: StoreSchema,
 ): string {
+  const schemaNote = schemaWarning(schema);
   return JSON.stringify(
     {
       store: nip19.npubEncode(store),
@@ -215,6 +236,7 @@ function diffText(
       updated: diff.updated,
       hidden: diff.hidden,
       unchanged: diff.unchanged,
+      ...(schemaNote === undefined ? {} : { schema_warning: schemaNote }),
       ...(warning === undefined ? {} : { warning }),
     },
     null,
@@ -269,7 +291,7 @@ async function withCatalogKey(
   }
 }
 
-export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefinition[] {
+export function createAskrTools(deps: AskrToolDeps = defaultAskrDeps()): ToolDefinition[] {
   return [
     defineTool({
       name: 'askr_upsert_products',
@@ -292,7 +314,7 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
             ...(schema === undefined ? {} : { schema: schema.schema }),
           });
           const warning = await configWarning(client, key.store, publicKeyOf(key), 'products');
-          return diffText(key.store, diff, input.dry_run, warning);
+          return diffText(key.store, diff, input.dry_run, warning, schema);
         });
       },
     }),
@@ -339,7 +361,7 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
             ...(schema === undefined ? {} : { schema: schema.schema }),
           });
           const warning = await configWarning(client, key.store, publicKeyOf(key), 'products');
-          return diffText(key.store, diff, true, warning);
+          return diffText(key.store, diff, true, warning, schema);
         });
       },
     }),
@@ -379,7 +401,7 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
               ...(result.serverWarning === undefined
                 ? {}
                 : {
-                    server_warning: `Published, but the Askr server could not be asked: ${result.serverWarning}`,
+                    server_warning: `Published, but ${result.serverWarning}.`,
                   }),
               ...(warning === undefined ? {} : { warning }),
             },

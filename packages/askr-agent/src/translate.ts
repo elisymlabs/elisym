@@ -34,16 +34,51 @@ const AnswerSchema = z.object({ translations: z.record(z.string(), z.string()) }
 /** Each translation may be at most this many times longer than its source, plus a margin. */
 const MAX_GROWTH = 4;
 
-/** The runs of digits of a text, in order: numbers, prices, sizes and codes. */
-function digitRuns(text: string): string[] {
-  return text.match(/\d+/gu) ?? [];
+/** A decimal digit in any script, as Unicode lists it (its ten digits run 0 to 9). */
+const DIGIT_RE = /^\p{Nd}$/u;
+/** A number in any script, and a short ASCII unit right after it ("5 oz", "250g"). */
+const NUMBER_RE = /(\p{Nd}+)(?:[ \u00a0]?([A-Za-z]{1,3})(?![A-Za-z]))?/gu;
+/** Unicode's longest run of adjacent digit blocks (the mathematical digits) is five tens. */
+const MAX_DIGIT_STEPS = 50;
+
+/**
+ * A digit's value: Unicode places each script's digits 0 to 9 in a row, so it is how many
+ * digits stand right before it, modulo ten.
+ */
+function digitValue(digit: string): number {
+  const codePoint = digit.codePointAt(0) ?? 0;
+  let steps = 0;
+  while (
+    steps < MAX_DIGIT_STEPS &&
+    codePoint - steps - 1 >= 0 &&
+    DIGIT_RE.test(String.fromCodePoint(codePoint - steps - 1))
+  ) {
+    steps += 1;
+  }
+  return steps % 10;
 }
 
-/** Whether a translation keeps every number of its source as written, in order (7). */
+/**
+ * The numbers of a text, in order, each as its ASCII digits and the short unit after it:
+ * numbers, prices, sizes and codes, whatever script the digits are in.
+ */
+function numbersOf(text: string): string[] {
+  const numbers: string[] = [];
+  for (const match of text.normalize('NFKC').matchAll(NUMBER_RE)) {
+    const digits = Array.from(match[1] ?? '', (digit) => String(digitValue(digit))).join('');
+    numbers.push(`${digits} ${match[2] ?? ''}`);
+  }
+  return numbers;
+}
+
+/**
+ * Whether a translation keeps every number of its source by value, in order, and the short
+ * ASCII unit after each (7): "5 oz" never becomes "5 g".
+ */
 function sameNumbers(source: string, translated: string): boolean {
-  const before = digitRuns(source);
-  const after = digitRuns(translated);
-  return before.length === after.length && before.every((run, index) => run === after[index]);
+  const before = numbersOf(source);
+  const after = numbersOf(translated);
+  return before.length === after.length && before.every((number, index) => number === after[index]);
 }
 
 function answerJson(text: string): unknown {

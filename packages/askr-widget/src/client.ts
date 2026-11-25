@@ -664,6 +664,9 @@ export class ChatClient {
       return 'ok';
     }
     const result = await this.gateway.fetchSchema(this.owner, hash);
+    if (this.stopped) {
+      return 'ok';
+    }
     if (result.kind === 'found') {
       this.schema = result.schema;
       writeItem(this.localStorage, key, JSON.stringify({ hash, schema: result.schema }));

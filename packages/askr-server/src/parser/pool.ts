@@ -29,6 +29,14 @@ export type ParseOutcome =
 /** A child's answer of the agreed shape, or why there is none. */
 type ChildOutcome<Answer> = { ok: true; value: Answer } | { ok: false; reason: string };
 
+/** Every slot taken and `maxWaiting` files already waiting: the caller answers busy. */
+export class ParserBusyError extends Error {
+  constructor() {
+    super('every parser is busy');
+    this.name = 'ParserBusyError';
+  }
+}
+
 /** The environment a child runs with: `PATH` only, never the server's secrets. */
 export function childEnv(): Record<string, string> {
   return { PATH: process.env.PATH ?? '' };
@@ -41,6 +49,8 @@ export interface ParserPoolOptions {
   runtime?: string;
   /** Children at once per process (ASKR_PARSER_CONCURRENCY, 5.7). */
   concurrency?: number;
+  /** Files that may wait for a slot; past it `ParserBusyError` is thrown. Unbounded by default. */
+  maxWaiting?: number;
   timeoutMs?: number;
   maxRssBytes?: number;
   /**
@@ -80,6 +90,7 @@ export class ParserPool {
   private readonly entry: string;
   private readonly runtime: string;
   private readonly concurrency: number;
+  private readonly maxWaiting: number;
   private readonly timeoutMs: number;
   private readonly maxRssBytes: number;
   private readonly requireOomAdjust: boolean;
@@ -88,6 +99,7 @@ export class ParserPool {
     this.entry = options.entry ?? fileURLToPath(new URL('./parser-child.js', import.meta.url));
     this.runtime = options.runtime ?? process.execPath;
     this.concurrency = Math.max(1, options.concurrency ?? 1);
+    this.maxWaiting = Math.max(0, options.maxWaiting ?? Number.POSITIVE_INFINITY);
     this.timeoutMs = options.timeoutMs ?? PARSE_TIMEOUT_MS;
     this.maxRssBytes = options.maxRssBytes ?? PARSE_MAX_RSS_BYTES;
     this.requireOomAdjust = options.requireOomAdjust ?? process.platform === 'linux';
@@ -115,7 +127,8 @@ export class ParserPool {
 
   /**
    * Re-encode a media image in a child (5.6, 5.7, N15): a hostile image is decoded there, never
-   * in the server. Undefined for anything that is not a readable image within the caps.
+   * in the server. Undefined for anything that is not a readable image within the caps; throws
+   * `ParserBusyError` when its queue is full.
    */
   async encodeMedia(bytes: Uint8Array): Promise<EncodedMedia | undefined> {
     const answer = await this.withSlot(() => this.runChild(bytes, 'media', 0, MediaAnswerSchema));
@@ -129,8 +142,12 @@ export class ParserPool {
   /**
    * Run `work` in one of the `concurrency` slots, in order. A finished job hands its slot straight
    * to the next waiter, so a caller arriving in between never finds a slot free that is promised.
+   * With every slot taken and `maxWaiting` already waiting, `ParserBusyError`.
    */
   private async withSlot<Result>(work: () => Promise<Result>): Promise<Result> {
+    if (this.running >= this.concurrency && this.waiting.length >= this.maxWaiting) {
+      throw new ParserBusyError();
+    }
     if (this.running >= this.concurrency) {
       // Woken with the slot already counted for it.
       await new Promise<void>((resolve) => this.waiting.push(resolve));

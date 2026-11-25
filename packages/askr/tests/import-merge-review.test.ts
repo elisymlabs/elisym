@@ -221,6 +221,27 @@ describe('planImport never gives two rows one product (5.4)', () => {
     expect(actions[1]?.kind).toBe('new');
   });
 
+  it('marks a second row stating the same d, as Apply refuses it', async () => {
+    const existing = [{ d: 'abc', title: 'Cake', topics: [], createdAt: 1 }];
+    const actions = await planImport(
+      [
+        { d: 'abc', title: 'Cake', topics: [] },
+        { d: 'abc', title: 'Cake again', topics: [] },
+        { d: 'new-one', title: 'Pie', topics: [] },
+        { d: 'new-one', title: 'Pie', topics: [] },
+        { d: 'abc', title: 'Third', topics: [] },
+      ],
+      existing,
+    );
+    expect(actions).toEqual([
+      { kind: 'update', d: 'abc' },
+      { kind: 'update', d: 'abc', problem: 'same_product_twice' },
+      { kind: 'new', d: 'new-one' },
+      { kind: 'new', d: 'new-one', problem: 'same_product_twice' },
+      { kind: 'update', d: 'abc', problem: 'same_product_twice' },
+    ]);
+  });
+
   it('pairs items of one created_at by d', async () => {
     const existing = [
       { d: 'b', title: 'Soup', topics: [], createdAt: 5 },

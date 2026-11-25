@@ -1,4 +1,5 @@
 import {
+  type EffectiveFieldSchema,
   FieldSchemaInputSchema,
   buildCatalogItemEvent,
   effectiveFieldSchema,
@@ -14,6 +15,7 @@ import { createAdminApi } from '../src/admin/api';
 import { KIND_HTTP_AUTH, sha256Hex } from '../src/admin/nip98';
 import { ShopRateLimiter } from '../src/connectors/http';
 import { ConnectorService } from '../src/connectors/service';
+import { catalogListings } from '../src/imports/listings';
 import type { ImportDraft } from '../src/imports/runner';
 import { MediaDirectory } from '../src/media/media';
 import { BlobStore } from '../src/state/blobs';
@@ -44,11 +46,13 @@ function authHeader(secret: Uint8Array, method: string, url: string, body: strin
   return `Nostr ${Buffer.from(JSON.stringify(event)).toString('base64')}`;
 }
 
-/** A relay whose publishes can be made to fail. */
+/** A relay whose publishes can be made to fail, or to wait for `gate`. */
 class FlakyRelay extends MemoryRelay {
   failPublish = false;
+  gate: Promise<void> | undefined;
 
   override async publish(relays: readonly string[], event: NostrEvent): Promise<void> {
+    await this.gate;
     if (this.failPublish) {
       throw new Error('relay down');
     }
@@ -56,7 +60,26 @@ class FlakyRelay extends MemoryRelay {
   }
 }
 
-async function admin(options: { loaded?: boolean } = {}) {
+/** A strict field with a value the schema has since retired (`soy`). */
+const STRICT_SCHEMA = effectiveFieldSchema(
+  FieldSchemaInputSchema.parse({
+    fields: [
+      {
+        name: 'allergens',
+        label: 'Allergens',
+        type: 'multi-enum',
+        strict: true,
+        values: [
+          { id: 'milk', label: 'Milk' },
+          { id: 'nuts', label: 'Nuts' },
+        ],
+        retired: ['soy'],
+      },
+    ],
+  }),
+);
+
+async function admin(options: { loaded?: boolean; schema?: EffectiveFieldSchema } = {}) {
   const store = syntheticStore();
   const seeded = await stateWith([storeRecord(store)]);
   await seeded.state.acquireLeases(HOLDER, NOW, 3_600);
@@ -105,7 +128,7 @@ async function admin(options: { loaded?: boolean } = {}) {
     storefront: {
       directory: new StorefrontDirectory(seeded.db),
       sideFor: () => ({
-        schema: { schema: SCHEMA, hash: '', newStrictNames: [] },
+        schema: { schema: options.schema ?? SCHEMA, hash: '', newStrictNames: [] },
         productKey: store.catalogKey,
       }),
       reloadStore: () => undefined,
@@ -349,7 +372,162 @@ describe('reviewing and applying an import (5.4)', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     expect(await status(id)).toBe('ready');
-    expect((await call('GET', `/v1/admin/imports/${id}`)).body.draft).not.toBeNull();
+    const shown = await call('GET', `/v1/admin/imports/${id}`);
+    expect(shown.body.draft).not.toBeNull();
+    // The admin tells a failed Apply from one still publishing.
+    expect(shown.body).toMatchObject({ status: 'ready', lastApply: 'failed' });
+  });
+
+  it('an import shows its Apply running, then applied; no Apply yet shows none', async () => {
+    const { ready, call, relay, status, settled } = await admin();
+    const id = await ready([row('Latte')]);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'ready',
+      lastApply: null,
+    });
+    let open = () => undefined as void;
+    relay.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    expect((await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] })).body).toMatchObject({
+      started: true,
+    });
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'ready',
+      lastApply: 'running',
+    });
+    open();
+    await settled(async () => (await status(id)) === 'applied');
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'applied',
+      lastApply: null,
+      draft: null,
+    });
+  });
+
+  it('an Apply whose instance stopped mid-sync reads failed once its guard lapsed, never running for good', async () => {
+    const { ready, call, relay, seeded, status } = await admin();
+    const id = await ready([row('Latte')]);
+    let open = () => undefined as void;
+    relay.gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    // The instance is gone: its guard is no longer renewed and lapses.
+    await seeded.db.query('update catalog_syncs set expires_at = $1', [NOW]);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'ready',
+      lastApply: 'failed',
+    });
+    relay.failPublish = true;
+    open();
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const [sync] = await seeded.db.query<{ state: string | null }>(
+        'select state from catalog_syncs',
+      );
+      if (sync?.state === 'failed') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(await status(id)).toBe('ready');
+  });
+
+  it('a sync that published everything closes the draft when it is read, should its own close not have run', async () => {
+    const { ready, call, seeded, store, imports } = await admin();
+    const id = await ready([row('Latte')]);
+    const other = await ready([row('Tea')]);
+    await imports.startApply(store.owner, id, 'sync-1');
+    await imports.startApply(store.owner, other, 'sync-0');
+    await seeded.db.query(
+      `insert into catalog_syncs (owner, holder, expires_at, state, diff, sync_id)
+       values ($1, null, 0, 'done', '{}'::jsonb, 'sync-1')`,
+      [store.owner],
+    );
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'applied',
+      lastApply: null,
+      draft: null,
+    });
+    // Its sync was followed by another one of the store: it ended without closing the draft.
+    expect((await call('GET', `/v1/admin/imports/${other}`)).body).toMatchObject({
+      status: 'ready',
+      lastApply: 'failed',
+    });
+  });
+
+  it('a row that leaves a strict field whose tags the listing lost is refused, never republished', async () => {
+    const { ready, call, relay, store, published } = await admin({ schema: STRICT_SCHEMA });
+    const template = buildCatalogItemEvent({
+      d: 'latte',
+      title: 'Latte',
+      description: 'Kept.',
+      price: { amount: '4', currency: 'USD' },
+      createdAt: NOW - 40,
+    });
+    // 90 attr tags, then the strict field's: its 91st, past what a reader keeps.
+    const tags = [
+      ...template.tags,
+      ...Array.from({ length: 90 }, (_unused, index) => ['attr', `f${index}`, 'x']),
+      ['attr', 'allergens', 'milk'],
+    ];
+    relay.events.push(finalizeEvent({ ...template, tags }, store.catalogSecret));
+    const id = await ready([row('Latte', { price: '4.5' })]);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
+      { kind: 'update', d: 'latte' },
+    ]);
+    expect(await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] })).toEqual({
+      status: 400,
+      body: {
+        error: 'import_rows',
+        problems: [{ index: 0, error: 'strict_lost', names: ['allergens'] }],
+      },
+    });
+    expect(published()).toEqual([]);
+  });
+
+  it('an import updating a product that carries a since-retired value elsewhere applies', async () => {
+    const { ready, call, relay, store, published, settled, status } = await admin({
+      schema: STRICT_SCHEMA,
+    });
+    relay.events.push(
+      finalizeEvent(
+        buildCatalogItemEvent({
+          d: 'latte',
+          title: 'Latte',
+          description: 'Kept.',
+          price: { amount: '4', currency: 'USD' },
+          attrs: [{ name: 'allergens', value: 'soy' }],
+          fieldNames: ['allergens'],
+          createdAt: NOW - 40,
+        }),
+        store.catalogSecret,
+      ),
+    );
+    const id = await ready([row('Latte', { price: '4.5' })]);
+    const applied = await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    expect(applied.body).toMatchObject({ started: true });
+    await settled(async () => (await status(id)) === 'applied');
+    const latte = published().find(
+      (event) => event.tags.find((tag) => tag[0] === 'd')?.[1] === 'latte',
+    );
+    // The retired value stays as the relay had it; the price is the draft's.
+    expect(latte?.tags).toContainEqual(['attr', 'allergens', 'soy']);
+    expect(parseCatalogItem(latte as NostrEvent, { now: NOW })?.price.amount).toBe('4.5');
+    // A writer's own value is still checked against the schema.
+    const own = await ready([row('Latte', { attrs: [{ name: 'allergens', values: ['soy'] }] })]);
+    expect(
+      await call('POST', `/v1/admin/imports/${own}/apply`, {
+        rows: [
+          {
+            index: 0,
+            decisions: { strictValues: { allergens: ['soy'] }, conflicts: { allergens: 'draft' } },
+          },
+        ],
+        dryRun: true,
+      }),
+    ).toMatchObject({ status: 400, body: { error: 'invalid_values' } });
   });
 
   it('a relay that cannot be read stops the apply', async () => {
@@ -380,5 +558,82 @@ describe('reviewing and applying an import (5.4)', () => {
       status: 'discarded',
       draft: null,
     });
+  });
+});
+
+describe('the listings an import plans against (5.4, NIP-01, NIP-09)', () => {
+  const store = syntheticStore();
+  const product = (d: string, title: string, createdAt: number, secret = store.catalogSecret) =>
+    finalizeEvent(
+      buildCatalogItemEvent({
+        d,
+        title,
+        price: { amount: '4', currency: 'USD' },
+        createdAt,
+      }),
+      secret,
+    );
+  const deletion = (d: string, createdAt: number, secret = store.catalogSecret) =>
+    finalizeEvent(
+      {
+        kind: 5,
+        created_at: createdAt,
+        tags: [['a', `${KIND_PRODUCT}:${store.catalogKey}:${d}`]],
+        content: '',
+      },
+      secret,
+    );
+  /** A copy whose signature no longer matches (no cached verification carried over). */
+  const forged = (event: NostrEvent, change: Partial<NostrEvent>): NostrEvent =>
+    JSON.parse(JSON.stringify({ ...event, ...change })) as NostrEvent;
+  /** A client that answers every event, whatever the filter asks. */
+  const read = (events: NostrEvent[]) =>
+    catalogListings(
+      { query: async () => events, publish: async () => undefined },
+      store.catalogKey,
+    );
+
+  it('of two versions dated the same second, the one with the lower id', async () => {
+    const left = product('tie', 'Left', NOW);
+    const right = product('tie', 'Right', NOW);
+    const lower = left.id < right.id ? left : right;
+    for (const events of [
+      [left, right],
+      [right, left],
+    ]) {
+      expect((await read(events)).items.get('tie')?.title).toBe(
+        lower.id === left.id ? 'Left' : 'Right',
+      );
+    }
+    // A newer version wins whatever its id.
+    const newer = product('tie', 'Newer', NOW + 1);
+    expect((await read([left, newer, right])).items.get('tie')?.title).toBe('Newer');
+  });
+
+  it('a deletion dated at the listing or after it deletes it; an older one does not', async () => {
+    const listings = await read([
+      product('same', 'Same', NOW),
+      deletion('same', NOW),
+      product('older', 'Older', NOW),
+      deletion('older', NOW - 1),
+    ]);
+    expect(listings.items.has('same')).toBe(false);
+    expect(listings.items.get('older')?.title).toBe('Older');
+  });
+
+  it('ignores forged events and events of another key, listings and deletions alike', async () => {
+    const stranger = generateSecretKey();
+    const genuine = product('real', 'Real', NOW);
+    const listings = await read([
+      genuine,
+      forged(product('real', 'Newer', NOW + 5), { content: 'changed' }),
+      product('real', 'Stranger', NOW + 6, stranger),
+      forged(deletion('real', NOW + 7), { content: 'changed' }),
+      deletion('real', NOW + 8, stranger),
+      // Another key's event claiming K as its author: its signature no longer matches.
+      forged(product('other', 'Other', NOW + 9, stranger), { pubkey: store.catalogKey }),
+    ]);
+    expect(listings.items.get('real')?.title).toBe('Real');
+    expect(listings.items.has('other')).toBe(false);
   });
 });

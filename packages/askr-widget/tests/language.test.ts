@@ -248,6 +248,28 @@ describe('the language on the page', () => {
   });
 });
 
+describe('a language switch on the element', () => {
+  it('draws the status line again in the new language', () => {
+    let hints: ReadonlyArray<string | null> = ['en'];
+    const widget = new WidgetView(
+      document,
+      () => undefined,
+      () => undefined,
+      () => hints,
+    );
+    widget.update({ phase: 'loading', branding: true, turns: [] });
+    const status = () => widget.panel.querySelector('.status')?.textContent;
+    expect(status()).toBe(STRINGS.connecting);
+    applyLanguage('de');
+    const german = STRINGS.connecting;
+    applyLanguage('en');
+    expect(german).not.toBe(status());
+    hints = ['de'];
+    widget.followLanguage();
+    expect(status()).toBe(german);
+  });
+});
+
 describe('the embed snippet language', () => {
   it('keeps only a language the widget speaks', () => {
     const script = (value: string) => ({

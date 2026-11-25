@@ -1,5 +1,6 @@
 import type { CatalogItem } from '@elisym/askr';
 import {
+  LlmError,
   type LlmProvider,
   StoreCatalog,
   type TurnRequest,
@@ -156,6 +157,17 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     expect([job?.status, Number(job?.cost)]).toEqual(['failed', Number(CALL_COST)]);
   });
 
+  it('a call the provider refused with an HTTP status is charged nothing', async () => {
+    const data = await setup(titles(2));
+    const provider = translator(() => {
+      throw new LlmError('LLM request failed with status 429', 429);
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.2' }).tick();
+    expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: '0', reserved: '0' });
+    expect((await data.job())?.status).toBe('failed');
+  });
+
   it('a call whose price is unknown is charged its whole reservation', async () => {
     const data = await setup(titles(2));
     const provider = translator(() => {
@@ -215,6 +227,25 @@ describe('the translation runner and its lease (7, R7, F7)', () => {
     expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
     // The call is still charged.
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+  });
+
+  it('a lease found lost during a call stops the run before its next call, though the row still names it', async () => {
+    const data = await setup(titles(45));
+    const provider = translator(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    // The renewals during the call find the lease gone (the check before a call still passes),
+    // so a put would not be fenced out: only the runner's own check stops it.
+    const original = data.translations.renew.bind(data.translations);
+    data.translations.renew = async (job, holder, now, onHeld) =>
+      onHeld === undefined ? original(job, holder, now) : false;
+    await data.runner(provider, { renewMs: 10 }).tick();
+    data.translations.renew = original;
+    expect(provider.asked).toHaveLength(1);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(new Set());
   });
 
   it('a put refused (the lease fenced it out) ends the run', async () => {

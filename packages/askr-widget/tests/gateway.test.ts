@@ -142,3 +142,28 @@ describe('httpGateway.reportClick', () => {
     );
   });
 });
+
+describe('httpGateway.fetchSchema', () => {
+  it('reads a server schema over the 32 KiB a schema event holds (B9)', async () => {
+    const fields = Array.from({ length: 30 }, (_unused, index) => ({
+      name: `field${index}`,
+      label: `Field ${index}`,
+      type: 'multi-enum',
+      values: Array.from({ length: 20 }, (_value, valueIndex) => ({
+        id: `v${valueIndex}`,
+        label: `Value ${valueIndex} ${'x'.repeat(50)}`,
+      })),
+    }));
+    const body = { schema: { fields, undefinedStrict: ['gone'] } };
+    expect(new TextEncoder().encode(JSON.stringify({ v: 1, fields })).length).toBeGreaterThan(
+      32 * 1024,
+    );
+    const fake = fakeFetch(() => json(200, body));
+    const result = await httpGateway(BASE, fake.fetch).fetchSchema('a'.repeat(64), 'c'.repeat(64));
+    if (result.kind !== 'found') {
+      throw new Error(`not found: ${result.kind}`);
+    }
+    expect(result.schema.fields).toHaveLength(30);
+    expect(result.schema.undefinedStrict).toEqual(['gone']);
+  });
+});

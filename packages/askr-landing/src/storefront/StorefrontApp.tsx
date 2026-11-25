@@ -48,7 +48,8 @@ type Progress = 'loading' | 'complete' | 'incomplete';
 /** A product page's read, for the product (slug and `d`) it was made for. */
 type ProductLoad =
   | { key: string; state: 'ready'; product: Product }
-  | { key: string; state: 'missing' };
+  | { key: string; state: 'missing' }
+  | { key: string; state: 'error' };
 
 const SRC_RE = /^[a-z2-7]{8}$/;
 /** A language tag as an address or this browser gives it; the server decides what it serves. */
@@ -66,18 +67,21 @@ function productKey(slug: string, d: string): string {
   return `${slug}\u0000${d}`;
 }
 
-/** The language the page asks for first: the address's `?lang=`, else the one kept for the store. */
+/**
+ * The language the page asks for first, lower-cased: the address's `?lang=`, else the one kept
+ * for the store.
+ */
 function initialLang(): string | undefined {
   const given = new URLSearchParams(location.search).get('lang');
   if (given !== null && LANG_RE.test(given)) {
-    return given;
+    return given.toLowerCase();
   }
   const route = routeOf(location.pathname);
   if (route.kind === 'none') {
     return undefined;
   }
   const kept = readItem(storageArea('localStorage'), langKey(route.slug));
-  return kept !== undefined && LANG_RE.test(kept) ? kept : undefined;
+  return kept !== undefined && LANG_RE.test(kept) ? kept.toLowerCase() : undefined;
 }
 
 /** What a failed first catalog read means for the page. */
@@ -222,8 +226,11 @@ export function StorefrontApp({ fetcher = fetch }: Props) {
       }
       if (answer.kind === 'ok') {
         setProductLoad({ key, state: 'ready', product: answer.body.product });
-      } else if (answer.kind !== 'moved') {
+      } else if (answer.kind === 'missing') {
         setProductLoad({ key, state: 'missing' });
+      } else if (answer.kind !== 'moved') {
+        // A read that failed (network, server): the product may well exist.
+        setProductLoad({ key, state: 'error' });
       }
     });
     return () => {
@@ -231,14 +238,19 @@ export function StorefrontApp({ fetcher = fetch }: Props) {
     };
   }, [route, lang, fetcher]);
 
-  // A kept language the store no longer offers is forgotten (the server answered in another).
+  // A kept language the store no longer offers is forgotten. Only the kept one is checked: a
+  // stray `?lang=` the store does not offer leaves a good kept language as it is.
   useEffect(() => {
-    if (store !== undefined && slug !== undefined && lang !== undefined) {
-      if (!store.languages.includes(lang)) {
-        removeItem(storageArea('localStorage'), langKey(slug));
-      }
+    if (store === undefined || slug === undefined) {
+      return;
     }
-  }, [store, slug, lang]);
+    const area = storageArea('localStorage');
+    const kept = readItem(area, langKey(slug));
+    const offered = store.languages.map((code) => code.toLowerCase());
+    if (kept !== undefined && !offered.includes(kept.toLowerCase())) {
+      removeItem(area, langKey(slug));
+    }
+  }, [store, slug]);
 
   const language = resolveLanguage(
     store === undefined ? [lang, navigator.language] : [store.lang, store.language],
@@ -285,7 +297,7 @@ export function StorefrontApp({ fetcher = fetch }: Props) {
           {...(listing ? { onAdd: addProduct } : {})}
         />
       );
-    } else if (shown?.state === 'missing') {
+    } else if (shown?.state === 'missing' || shown?.state === 'error') {
       content = (
         <div className="flex flex-col gap-16">
           <div>
@@ -293,7 +305,9 @@ export function StorefrontApp({ fetcher = fetch }: Props) {
               {strings.back}
             </button>
           </div>
-          <p className="text-15">{strings.productMissing}</p>
+          <p className="text-15">
+            {shown.state === 'missing' ? strings.productMissing : strings.error}
+          </p>
         </div>
       );
     } else {

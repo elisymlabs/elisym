@@ -122,6 +122,51 @@ describe('import jobs: caps (5.1, R11)', () => {
   });
 });
 
+/** `db` recording every statement each transaction runs, in order, by transaction. */
+function recordingDb(db: Db, transactions: string[][]): Db {
+  return {
+    query: (sql, params) => db.query(sql, params),
+    script: (sql) => db.script(sql),
+    transaction: (work) =>
+      db.transaction((tx) => {
+        const seen: string[] = [];
+        transactions.push(seen);
+        return work({
+          query: (sql, params) => {
+            seen.push(`${sql} ${JSON.stringify(params ?? [])}`);
+            return tx.query(sql, params);
+          },
+          script: (sql) => tx.script(sql),
+        });
+      }),
+    listen: (channel, onNotify) => db.listen(channel, onNotify),
+    close: () => db.close(),
+  };
+}
+
+describe('the queue cap lock (R11)', () => {
+  // PGlite runs one transaction at a time, so two creates at once can never race here: what is
+  // checked is that the global count runs under the queue lock, in the create's transaction.
+  it('counts every pending import only after taking the queue lock, in one transaction', async () => {
+    const { db, owner } = await seed();
+    const transactions: string[][] = [];
+    const imports = new ImportDirectory(recordingDb(db, transactions));
+    expect(await imports.create(owner, [await uploadRow(db, owner)], NOW)).toMatchObject({
+      id: expect.any(String),
+    });
+    expect(transactions).toHaveLength(1);
+    const [statements = []] = transactions;
+    const lock = statements.findIndex((sql) => sql.includes('pg_advisory_xact_lock'));
+    const count = statements.findIndex(
+      (sql) => sql.includes("status in ('queued', 'running')") && !sql.includes('owner = $1'),
+    );
+    expect(lock).toBeGreaterThanOrEqual(0);
+    expect(count).toBeGreaterThan(lock);
+    const insert = statements.findIndex((sql) => sql.includes('insert into imports'));
+    expect(insert).toBeGreaterThan(count);
+  });
+});
+
 describe('import jobs: claim, fences and the sweep (5.3, R6)', () => {
   it('claims only jobs of stores this holder leases, on a live lease, and of the given owners', async () => {
     const { db, owners } = await seed(2);
@@ -223,11 +268,36 @@ describe('import jobs: claim, fences and the sweep (5.3, R6)', () => {
     await importRow(db, owner, { id: 'stale', createdAt: NOW + 1 - IMPORT_QUEUED_MAX_SECS });
     await importRow(db, owner, { id: 'young', createdAt: NOW - IMPORT_QUEUED_MAX_SECS + 2 });
     await imports.sweep(NOW + 1);
+    // Lapsed at its first attempt: another instance serving the store may still take it.
     expect(await statusOf(db, 'first')).toMatchObject({ status: 'running' });
-    expect(await statusOf(db, 'last')).toMatchObject({ status: 'failed' });
+    expect((await imports.get(owner, 'last'))?.error).toBe('interrupted');
     expect(await statusOf(db, 'live')).toMatchObject({ status: 'running' });
     expect((await imports.get(owner, 'stale'))?.error).toBe('not_served');
     expect(await statusOf(db, 'young')).toMatchObject({ status: 'queued' });
+  });
+
+  it('a running job whose lease lapsed a day ago fails as not served, at any attempt', async () => {
+    const { db, owner } = await seed();
+    const imports = new ImportDirectory(db);
+    // Its instance stopped serving the store mid-job, and no other instance holds the store: no
+    // claim ever takes it, so it would wait for good.
+    await db.query('update leases set holder = $1 where owner = $2', ['someone-else', owner]);
+    await importRow(db, owner, { id: 'orphan', status: 'running', attempt: 1, leaseUntil: NOW });
+    await importRow(db, owner, { id: 'later', status: 'running', attempt: 1, leaseUntil: NOW + 1 });
+    await imports.sweep(NOW + IMPORT_QUEUED_MAX_SECS - 1);
+    expect(await statusOf(db, 'orphan')).toMatchObject({ status: 'running' });
+    await imports.sweep(NOW + IMPORT_QUEUED_MAX_SECS);
+    expect(await imports.get(owner, 'orphan')).toMatchObject({
+      status: 'failed',
+      error: 'not_served',
+    });
+    expect(await statusOf(db, 'later')).toMatchObject({ status: 'running' });
+    const [row] = await db.query<{ lease_holder: string | null }>(
+      "select lease_holder from imports where id = 'orphan'",
+    );
+    expect(row?.lease_holder).toBeNull();
+    // Its upload is no longer held by a pending import.
+    expect(await imports.pendingCount()).toBe(1);
   });
 
   it('a draft expires after exactly its week', async () => {

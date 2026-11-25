@@ -11,6 +11,7 @@ import { MAX_FILE_BODY_BYTES, serveGateway } from '../src/gateway/http';
 import { type EncodedMedia, MediaDirectory } from '../src/media/media';
 import { ByteLru, createMediaRoute } from '../src/media/route';
 import { MAX_PENDING_UPLOAD_BYTES, UPLOAD_UNUSED_SECS, sniffUpload } from '../src/media/uploads';
+import { ParserBusyError } from '../src/parser/pool';
 import { BlobStore } from '../src/state/blobs';
 import { ImportDirectory } from '../src/state/imports';
 import { StorefrontDirectory } from '../src/state/storefront';
@@ -247,6 +248,17 @@ describe('media and upload routes (5.2, 5.6)', () => {
       body: { error: 'inactive' },
     });
     expect(encodes).toBe(0);
+  });
+
+  it('every media child busy and its queue full: 503 busy, nothing stored', async () => {
+    const { call } = await admin(async () => {
+      throw new ParserBusyError();
+    });
+    expect(await call('POST', '/v1/admin/media', new Uint8Array([9]))).toEqual({
+      status: 503,
+      body: { error: 'busy' },
+    });
+    expect((await call('GET', '/v1/admin/media')).body.media).toEqual([]);
   });
 
   it('images and files each have their own hourly limit', async () => {

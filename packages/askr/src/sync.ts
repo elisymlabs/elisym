@@ -574,7 +574,10 @@ export interface SetFieldSchemaResult {
    * value of them reads as unknown until they are defined again or unstricted.
    */
   undefinedStrict: string[];
-  /** Why the server could not be asked; the schema is published on the relay either way. */
+  /**
+   * What went wrong with the server (could not be asked, refused, or its answer could not be
+   * read), as a full sentence's reason; the schema is published on the relay either way.
+   */
   serverWarning?: string;
 }
 
@@ -602,12 +605,19 @@ export async function setFieldSchema(
   let unstricted: string[] = [];
   try {
     if (options.unstrict !== undefined && options.unstrict.length > 0) {
-      const response = await schemaCall(
-        options,
-        'POST',
-        '/v1/admin/schema/unstrict',
-        JSON.stringify({ names: options.unstrict }),
-      );
+      let response: Response;
+      try {
+        response = await schemaCall(
+          options,
+          'POST',
+          '/v1/admin/schema/unstrict',
+          JSON.stringify({ names: options.unstrict }),
+        );
+      } catch (error) {
+        throw new Error(
+          `the server could not be asked to unstrict: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
       if (!response.ok) {
         throw new Error(`the server refused the unstrict list (${response.status})`);
       }

@@ -2,6 +2,7 @@ import {
   type EffectiveFieldSchema,
   FIELD_SCHEMA_D_TAG,
   KIND_FIELD_SCHEMA,
+  LIMITS,
   STOREFRONT_ORIGIN,
   type StoreConfig,
   buildCatalogItemEvent,
@@ -23,10 +24,12 @@ import type { Db } from '../src/db/db';
 import { createQrRoute } from '../src/gateway/qr';
 import { createStorefrontApi } from '../src/gateway/storefront';
 import {
+  SCHEMA_LOCK_CLASS,
   SLUG_HOLD_SECS,
   SLUG_IDLE_SECS,
   SLUG_MIN_LIVE_SECS,
   StorefrontDirectory,
+  schemaLockKey,
   slugFormRefusal,
 } from '../src/state/storefront';
 import { schemaAddress } from '../src/worker/schema';
@@ -55,6 +58,28 @@ const changesOf = (setup: Setup, owner: string) =>
   column<number>(setup.db, 'select count(*)::int as value from slug_changes where owner = $1', [
     owner,
   ]);
+
+/** `db` recording every statement each transaction runs, in order, by transaction. */
+function recordingDb(db: Db, transactions: string[][]): Db {
+  return {
+    query: (sql, params) => db.query(sql, params),
+    script: (sql) => db.script(sql),
+    transaction: (work) =>
+      db.transaction((tx) => {
+        const seen: string[] = [];
+        transactions.push(seen);
+        return work({
+          query: (sql, params) => {
+            seen.push(`${sql} ${JSON.stringify(params ?? [])}`);
+            return tx.query(sql, params);
+          },
+          script: (sql) => tx.script(sql),
+        });
+      }),
+    listen: (channel, onNotify) => db.listen(channel, onNotify),
+    close: () => db.close(),
+  };
+}
 
 /** A database that runs `hook` once, right after the sweep has picked its idle stores. */
 function racingDb(db: Db, hook: () => Promise<void>): Db {
@@ -221,11 +246,18 @@ const ALLERGENS = {
   ],
 };
 
-async function adminSetup(input: { schema?: EffectiveFieldSchema; served?: NostrEvent[] } = {}) {
+async function adminSetup(
+  input: {
+    schema?: EffectiveFieldSchema;
+    served?: NostrEvent[];
+    /** Wraps the database the storefront directory runs on. */
+    storefrontDb?: (db: Db) => Db;
+  } = {},
+) {
   const store = syntheticStore();
   const seeded = await stateWith([storeRecord(store)]);
   const relay = new MemoryRelay();
-  const storefront = new StorefrontDirectory(seeded.db);
+  const storefront = new StorefrontDirectory(input.storefrontDb?.(seeded.db) ?? seeded.db);
   const items = new Map(
     (input.served ?? []).map((event) => {
       const d = event.tags.find((tag) => tag[0] === 'd')?.[1] ?? '';
@@ -371,22 +403,84 @@ describe('POST /v1/admin/catalog takes field names and preserved sources from th
     expect(forged.body.error).toBe('invalid_items');
   });
 
-  it('preserved attrs are checked against the schema too', async () => {
+  it("only the writer's own values are checked against the schema, never the preserved copy", async () => {
     const store = syntheticStore();
     const served = [listing(store, 'latte', [{ name: 'allergens', value: 'soy' }])];
     const setup = await adminSetup({ schema, served });
-    const result = await post(setup, {
+    // The store's own events (its key authorization), so the dry run reaches its diff.
+    setup.relay.events.push(...setup.store.events);
+    // A value the schema no longer has, preserved verbatim from the listing: already the relay's.
+    const preserved = await post(setup, {
       d: 'latte',
       attrs: [],
       preservedAttrs: [{ name: 'allergens', value: 'soy' }],
     });
-    expect(result).toEqual({
+    expect(preserved.status).toBe(200);
+    expect(preserved.body).toHaveProperty('diff');
+    const written = await post(setup, {
+      d: 'latte',
+      attrs: [{ name: 'allergens', value: 'soy' }],
+    });
+    expect(written).toEqual({
       status: 400,
       body: {
         error: 'invalid_values',
         problems: ['latte: Allergens (allergens): "soy" is not one of milk, nuts'],
       },
     });
+  });
+
+  it("two hidden products: each one's preserved source is its own listing", async () => {
+    const setup = await adminSetup();
+    setup.relay.events.push(
+      ...setup.store.events,
+      listing(setup.store, 'first', [{ name: 'kept', value: 'one' }], 'hidden'),
+      listing(setup.store, 'second', [{ name: 'kept', value: 'two' }], 'hidden'),
+    );
+    const both = await setup.call('POST', '/v1/admin/catalog', {
+      items: [
+        {
+          d: 'first',
+          title: 'First',
+          price: { amount: '4', currency: 'USD' },
+          attrs: [],
+          preservedAttrs: [{ name: 'kept', value: 'one' }],
+        },
+        {
+          d: 'second',
+          title: 'Second',
+          price: { amount: '4', currency: 'USD' },
+          attrs: [],
+          preservedAttrs: [{ name: 'kept', value: 'two' }],
+        },
+      ],
+      dryRun: true,
+    });
+    expect(both.status).toBe(200);
+    // The other product's value is not in this one's listing.
+    const crossed = await post(setup, {
+      d: 'second',
+      attrs: [],
+      preservedAttrs: [{ name: 'kept', value: 'one' }],
+    });
+    expect(crossed.body.error).toBe('invalid_items');
+  });
+
+  it('a relay that cannot be read for a preserved source answers 503, never an empty source', async () => {
+    const setup = await adminSetup();
+    setup.relay.events.push(
+      listing(setup.store, 'secret', [{ name: 'kept', value: 'old' }], 'hidden'),
+    );
+    setup.relay.query = async () => {
+      throw new Error('relay down');
+    };
+    expect(
+      await post(setup, {
+        d: 'secret',
+        attrs: [],
+        preservedAttrs: [{ name: 'kept', value: 'old' }],
+      }),
+    ).toEqual({ status: 503, body: { error: 'not_ready' } });
   });
 });
 
@@ -456,6 +550,58 @@ describe('PUT /v1/admin/schema against the current schema (F5, F6)', () => {
     expect(setup.relay.published.map((event) => event.created_at)).toEqual([NOW, NOW + 1]);
   });
 
+  it('two saves at once of one store run one after the other, under its schema lock', async () => {
+    const transactions: string[][] = [];
+    const setup = await adminSetup({ storefrontDb: (db) => recordingDb(db, transactions) });
+    const [first, second] = await Promise.all([
+      put(setup, [ALLERGENS]),
+      put(setup, [{ ...ALLERGENS, label: 'Allergy' }]),
+    ]);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(setup.relay.published.map((event) => event.created_at)).toEqual([NOW, NOW + 1]);
+    // PGlite runs one transaction at a time; on Postgres the lock is what keeps them apart.
+    const owner = setup.store.owner;
+    expect(transactions).toHaveLength(2);
+    for (const statements of transactions) {
+      expect(statements[0]).toBe(
+        `select pg_advisory_xact_lock($1, $2) ${JSON.stringify([SCHEMA_LOCK_CLASS, schemaLockKey(owner)])}`,
+      );
+    }
+  });
+
+  it('retired ids: at most the cap, a duplicate counted and published once', async () => {
+    const setup = await adminSetup();
+    const ids = Array.from({ length: LIMITS.MAX_RETIRED_VALUES - 1 }, (_, index) => `r${index}`);
+    const size = (values: string[], retired: string[]) => ({
+      name: 'size',
+      label: 'Size',
+      type: 'enum',
+      values: values.map((id) => ({ id, label: id })),
+      retired,
+    });
+    expect((await put(setup, [size(['a', 'b'], ids)])).status).toBe(200);
+    // Dropping `a` (named twice among the retired ids) makes exactly the cap: saved, once each.
+    const atCap = await put(setup, [size(['b'], [...ids, ids[0] ?? ''])]);
+    expect(atCap.status).toBe(200);
+    const retired = fieldOf(setup.relay.published[1])?.retired ?? [];
+    expect(retired).toHaveLength(LIMITS.MAX_RETIRED_VALUES);
+    expect(new Set(retired).size).toBe(retired.length);
+    // One more past the cap: refused.
+    expect(await put(setup, [size(['c'], [...ids, 'a'])])).toEqual({
+      status: 400,
+      body: {
+        error: 'bad_schema',
+        issues: [
+          {
+            code: 'custom',
+            path: ['fields'],
+            message: `size: at most ${LIMITS.MAX_RETIRED_VALUES} retired value ids`,
+          },
+        ],
+      },
+    });
+  });
+
   it('a schema deleted in the future of the clock is outdated by the next save', async () => {
     const setup = await adminSetup();
     setup.relay.events.push(
@@ -485,13 +631,15 @@ describe('slug changes and holds (F7)', () => {
     const at = NOW + SLUG_IDLE_SECS + 1;
     expect(await setup.storefront.sweep(at)).toEqual([owner]);
     expect(await changesOf(setup, owner)).toBe(0);
-    const day = Math.floor(at / DAY) * DAY;
+    // An operator rename the same day and month as three of the merchant's: those three pass.
+    const day = Math.floor(at / DAY) * DAY + DAY;
+    await setup.storefront.setSlug(owner, 'by-operator-2', day, { limited: false });
     for (const [index, slug] of ['m-1', 'm-2', 'm-3'].entries()) {
       expect(
-        await setup.storefront.setSlug(owner, slug, day + index, { limited: true }),
+        await setup.storefront.setSlug(owner, slug, day + 1 + index, { limited: true }),
       ).toMatchObject({ ok: true });
     }
-    expect(await setup.storefront.setSlug(owner, 'm-4', day + 3, { limited: true })).toEqual({
+    expect(await setup.storefront.setSlug(owner, 'm-4', day + 4, { limited: true })).toEqual({
       ok: false,
       reason: 'daily_limit',
     });

@@ -18,7 +18,7 @@ In the admin's **Fields** tab, add a field with:
 
 **Publish fields** signs and publishes them. A list value you remove in the admin is retired: its id is never valid again, so an old product cannot silently change meaning. When you publish fields another way (the CLI, `askr_set_fields`, the SDK), list removed ids under the field's `retired` yourself.
 
-Limits: 30 fields, 40 values a field, 5 other words a value, labels up to 64 characters. `none` and `all-listed` are reserved value ids. A field's name cannot change once published: add a new field instead.
+Limits: 30 fields, 40 values a field, 5 other words a value, labels up to 64 characters. `none` and `all-listed` are reserved value ids. Two fields cannot share a name in different case (`allergens` and `Allergens`), and an attr whose name is a field's in another case is refused. A field's name cannot change once published: add a new field instead.
 
 ## Strict fields
 

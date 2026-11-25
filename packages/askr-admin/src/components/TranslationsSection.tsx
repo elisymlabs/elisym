@@ -1,6 +1,7 @@
 import type { StoreConfig } from '@elisym/askr';
 import { useCallback, useEffect, useState } from 'react';
 import { errorMessage } from '../lib/errors';
+import { PLAN_LANGUAGES } from '../lib/plan-languages';
 import type { StorefrontApi, TranslationString } from '../lib/storefront';
 import type { Tier } from '../lib/types';
 import { Notice } from './Notice';
@@ -13,19 +14,6 @@ interface Props {
   /** The store's plan: it caps how many languages are translated (Q1). */
   tier?: Tier | null;
 }
-
-/**
- * Storefront languages besides the catalog's each plan translates (Q1), as migration `0013` of
- * `packages/askr-server/src/db/migrations.ts` sets them; the server applies its own number and
- * ignores the rest. Enterprise is set by the operator: no number here, nothing flagged.
- */
-const PLAN_LANGUAGES: Readonly<Record<string, number>> = {
-  free: 1,
-  starter: 3,
-  growth: 5,
-  pro: 8,
-  scale: 8,
-};
 
 /** The merchant's own text of a string once a save went through: `null` takes it back. */
 function withOverride(entry: TranslationString, text: string | null): TranslationString {

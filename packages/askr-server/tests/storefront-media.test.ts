@@ -468,6 +468,22 @@ describe('media and upload admin routes (5.2, 5.6)', () => {
     expect((await call('DELETE', path)).status).toBe(404);
   });
 
+  it('a relay that cannot be read answers 503 and removes nothing, never "no products use it"', async () => {
+    const { call, catalogs, store, relay } = await admin();
+    const added = await call('POST', '/v1/admin/media', await png(32, 32));
+    const entry = added.body.entry as { sha256: string };
+    catalogs.set(store.owner, { items: new Map(), config: {} } as unknown as StoreCatalog);
+    const query = relay.query.bind(relay);
+    relay.query = async () => {
+      throw new Error('relay down');
+    };
+    const path = `/v1/admin/media/${entry.sha256}`;
+    expect(await call('DELETE', path)).toEqual({ status: 503, body: { error: 'not_ready' } });
+    relay.query = query;
+    expect((await call('GET', '/v1/admin/media')).body.media).toHaveLength(1);
+    expect((await call('DELETE', path)).status).toBe(200);
+  });
+
   it('keeps an import file by its sniffed type, within the pending cap', async () => {
     const { call, blobs, store } = await admin();
     const uploaded = await call('POST', '/v1/admin/uploads', new TextEncoder().encode('a,b\n1,2'));

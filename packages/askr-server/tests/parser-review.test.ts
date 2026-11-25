@@ -16,7 +16,12 @@ import {
 const ENTRY = fileURLToPath(new URL('../dist/parser-child.js', import.meta.url));
 const fixture = (name: string) =>
   fileURLToPath(new URL(`./parser-fixtures/${name}`, import.meta.url));
-const pool = new ParserPool({ entry: ENTRY, requireOomAdjust: false });
+/**
+ * The tests that build or parse a large file: past the default 30 s on a loaded machine. The
+ * pool's own child timeout is as long, so a slow child is never read as a cap it did not hit.
+ */
+const HEAVY_TEST_MS = 120_000;
+const pool = new ParserPool({ entry: ENTRY, requireOomAdjust: false, timeoutMs: HEAVY_TEST_MS });
 
 /** A ZIP of deflated entries; `declared` overrides an entry's stated inflated size. */
 function zipOf(entries: { name: string; content: Buffer; declared?: number }[]): Uint8Array {
@@ -95,14 +100,18 @@ function pdfWithLines(lines: { text: string; y: number }[]): Uint8Array {
 }
 
 describe('the XLSX pre-pass caps, each alone (5.7, N16)', () => {
-  it('stops at 100 MB inflated in all, though no entry passes the ratio', async () => {
-    const half = 55 * 1024 * 1024;
-    const bytes = zipOf([
-      { name: 'xl/a.xml', content: lowEntropy(half) },
-      { name: 'xl/b.xml', content: lowEntropy(half) },
-    ]);
-    expect(await pool.parse(bytes, 'xlsx', 0)).toEqual({ ok: false, reason: 'zip_bomb' });
-  });
+  it(
+    'stops at 100 MB inflated in all, though no entry passes the ratio',
+    async () => {
+      const half = 55 * 1024 * 1024;
+      const bytes = zipOf([
+        { name: 'xl/a.xml', content: lowEntropy(half) },
+        { name: 'xl/b.xml', content: lowEntropy(half) },
+      ]);
+      expect(await pool.parse(bytes, 'xlsx', 0)).toEqual({ ok: false, reason: 'zip_bomb' });
+    },
+    HEAVY_TEST_MS,
+  );
 
   it('stops an entry past the ratio, though the total is small', async () => {
     const bytes = zipOf([{ name: 'xl/a.xml', content: Buffer.alloc(1024 * 1024) }]);
@@ -127,58 +136,76 @@ describe('the XLSX pre-pass caps, each alone (5.7, N16)', () => {
 });
 
 describe('the sheet and text caps (5.7)', () => {
-  it('reads at most 20 sheets, cuts a cell at 2 048 characters and a row at 4 000', async () => {
-    const workbook = new ExcelJS.Workbook();
-    for (let index = 0; index <= MAX_SHEETS; index += 1) {
-      workbook.addWorksheet(`S${index}`).addRow([`row of ${index}`]);
-    }
-    workbook.getWorksheet('S0')?.addRow(['x'.repeat(MAX_CELL_CHARS + 50)]);
-    workbook.getWorksheet('S0')?.addRow(['a'.repeat(2_000), 'b'.repeat(2_000), 'c'.repeat(2_000)]);
-    const result = await pool.parse(new Uint8Array(await workbook.xlsx.writeBuffer()), 'xlsx', 0);
-    if (!result.ok) {
-      throw new Error(result.reason);
-    }
-    const sheets = new Set(
-      result.file.units.map((unit) => (unit.ref.kind === 'row' ? unit.ref.sheet : '')),
-    );
-    expect(sheets.size).toBe(MAX_SHEETS);
-    expect(sheets.has(`S${MAX_SHEETS}`)).toBe(false);
-    expect(result.file.units[1]?.text).toBe('x'.repeat(MAX_CELL_CHARS));
-    expect(result.file.units[2]?.text.length).toBe(MAX_UNIT_CHARS);
-  });
+  it(
+    'reads at most 20 sheets, cuts a cell at 2 048 characters and a row at 4 000',
+    async () => {
+      const workbook = new ExcelJS.Workbook();
+      for (let index = 0; index <= MAX_SHEETS; index += 1) {
+        workbook.addWorksheet(`S${index}`).addRow([`row of ${index}`]);
+      }
+      workbook.getWorksheet('S0')?.addRow(['x'.repeat(MAX_CELL_CHARS + 50)]);
+      workbook
+        .getWorksheet('S0')
+        ?.addRow(['a'.repeat(2_000), 'b'.repeat(2_000), 'c'.repeat(2_000)]);
+      const result = await pool.parse(new Uint8Array(await workbook.xlsx.writeBuffer()), 'xlsx', 0);
+      if (!result.ok) {
+        throw new Error(result.reason);
+      }
+      const sheets = new Set(
+        result.file.units.map((unit) => (unit.ref.kind === 'row' ? unit.ref.sheet : '')),
+      );
+      expect(sheets.size).toBe(MAX_SHEETS);
+      expect(sheets.has(`S${MAX_SHEETS}`)).toBe(false);
+      expect(result.file.units[1]?.text).toBe('x'.repeat(MAX_CELL_CHARS));
+      expect(result.file.units[2]?.text.length).toBe(MAX_UNIT_CHARS);
+    },
+    HEAVY_TEST_MS,
+  );
 
-  it('reads at most 20 000 rows of a sheet', async () => {
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet('Big');
-    for (let index = 0; index <= MAX_ROWS; index += 1) {
-      sheet.addRow([index]);
-    }
-    const result = await pool.parse(new Uint8Array(await workbook.xlsx.writeBuffer()), 'xlsx', 0);
-    expect(result.ok && result.file.units.length).toBe(MAX_ROWS);
-  });
+  it(
+    'reads at most 20 000 rows of a sheet',
+    async () => {
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Big');
+      for (let index = 0; index <= MAX_ROWS; index += 1) {
+        sheet.addRow([index]);
+      }
+      const result = await pool.parse(new Uint8Array(await workbook.xlsx.writeBuffer()), 'xlsx', 0);
+      expect(result.ok && result.file.units.length).toBe(MAX_ROWS);
+    },
+    HEAVY_TEST_MS,
+  );
 
-  it('cuts a text line at 4 000 characters and reads at most 20 000 lines', async () => {
-    const long = await pool.parse(
-      new TextEncoder().encode('y'.repeat(MAX_UNIT_CHARS + 9)),
-      'text',
-      0,
-    );
-    expect(long.ok && long.file.units[0]?.text.length).toBe(MAX_UNIT_CHARS);
-    const many = Array.from({ length: MAX_ROWS + 3 }, (_unused, index) => `line ${index}`).join(
-      '\n',
-    );
-    const result = await pool.parse(new TextEncoder().encode(many), 'text', 0);
-    expect(result.ok && result.file.units.length).toBe(MAX_ROWS);
-  });
+  it(
+    'cuts a text line at 4 000 characters and reads at most 20 000 lines',
+    async () => {
+      const long = await pool.parse(
+        new TextEncoder().encode('y'.repeat(MAX_UNIT_CHARS + 9)),
+        'text',
+        0,
+      );
+      expect(long.ok && long.file.units[0]?.text.length).toBe(MAX_UNIT_CHARS);
+      const many = Array.from({ length: MAX_ROWS + 3 }, (_unused, index) => `line ${index}`).join(
+        '\n',
+      );
+      const result = await pool.parse(new TextEncoder().encode(many), 'text', 0);
+      expect(result.ok && result.file.units.length).toBe(MAX_ROWS);
+    },
+    HEAVY_TEST_MS,
+  );
 
-  it('refuses an answer past the output cap', async () => {
-    const line = 'z'.repeat(MAX_UNIT_CHARS);
-    const text = Array.from({ length: 13_000 }, () => line).join('\n');
-    expect(await pool.parse(new TextEncoder().encode(text), 'text', 0)).toEqual({
-      ok: false,
-      reason: 'too_large',
-    });
-  });
+  it(
+    'refuses an answer past the output cap',
+    async () => {
+      const line = 'z'.repeat(MAX_UNIT_CHARS);
+      const text = Array.from({ length: 13_000 }, () => line).join('\n');
+      expect(await pool.parse(new TextEncoder().encode(text), 'text', 0)).toEqual({
+        ok: false,
+        reason: 'too_large',
+      });
+    },
+    HEAVY_TEST_MS,
+  );
 });
 
 describe('images and PDF blocks in the child (5.7)', () => {

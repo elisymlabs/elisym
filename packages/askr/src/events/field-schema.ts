@@ -35,9 +35,12 @@ function isAttrName(name: string): boolean {
   return name.length <= LIMITS.ATTR_NAME_CHARS && ATTR_NAME_RE.test(name);
 }
 
-/** A name as a reader compares it with a schema name, so a case variant cannot shadow a field. */
+/**
+ * A name as a reader compares it with a schema name, so a case, width or edge-space variant
+ * cannot shadow a field.
+ */
 function foldName(name: string): string {
-  return name.normalize('NFKC').toLowerCase();
+  return name.normalize('NFKC').trim().toLowerCase();
 }
 
 export interface FieldValueDefinition {
@@ -142,9 +145,13 @@ export const FieldSchemaInputSchema = /* @__PURE__ */ z
     createdAt: z.number().int().positive().optional(),
   })
   .superRefine((schema, context) => {
-    const names = schema.fields.map((field) => field.name);
+    const names = schema.fields.map((field) => foldName(field.name));
     if (new Set(names).size !== names.length) {
-      context.addIssue({ code: 'custom', path: ['fields'], message: 'field names must be unique' });
+      context.addIssue({
+        code: 'custom',
+        path: ['fields'],
+        message: 'field names must be unique, ignoring case',
+      });
     }
   });
 
@@ -244,7 +251,8 @@ function readValue(raw: unknown): FieldValueDefinition | undefined {
 
 /**
  * One field as a reader takes it, or `undefined` when it is unusable (dropped alone).
- * An unknown `type` reads as `text`, keeping `strict` (4.1); a strict one is `degraded`.
+ * An unknown `type` reads as `text`, keeping `strict` (4.1), and is `degraded` whatever its
+ * `strict`: a sticky strict name may make it strict again.
  */
 function readField(raw: unknown): FieldDefinition | undefined {
   if (!isRecord(raw)) {
@@ -274,7 +282,7 @@ function readField(raw: unknown): FieldDefinition | undefined {
     onCard: record.onCard === true,
     strict,
   };
-  if (strict && (!knownType || record.degraded === true)) {
+  if (!knownType || record.degraded === true) {
     field.degraded = true;
   }
   if (type === 'enum' || type === 'multi-enum') {
@@ -345,26 +353,26 @@ export function readFieldSchemaJson(parsed: unknown): FieldSchema | undefined {
     return undefined;
   }
   const fields: FieldDefinition[] = [];
-  const byName = new Map<string, FieldDefinition>();
+  const byFolded = new Map<string, FieldDefinition>();
   for (const rawField of record.fields.slice(0, LIMITS.MAX_SCHEMA_FIELDS)) {
     const field = readField(rawField);
     if (field === undefined) {
       continue;
     }
-    const first = byName.get(field.name);
+    const first = byFolded.get(foldName(field.name));
     if (first === undefined) {
-      byName.set(field.name, field);
+      byFolded.set(foldName(field.name), field);
       fields.push(field);
       continue;
     }
-    // A repeated name is ambiguous: the first one stands. If any of them is strict the field is
-    // strict, and unless every one is the same strict definition, every value reads as unknown.
-    if (first.strict || field.strict) {
-      const same = schemaContent([first]) === schemaContent([field]);
+    // A repeated name (in any case) is ambiguous: the first one stands. If any of them is strict
+    // the field is strict, and unless every one is the same definition, it is degraded: every
+    // value reads as unknown once the field is strict (now or by a sticky name).
+    if (schemaContent([first]) !== schemaContent([field])) {
+      first.degraded = true;
+    }
+    if (field.strict) {
       first.strict = true;
-      if (!same) {
-        first.degraded = true;
-      }
     }
   }
   return { fields };
@@ -682,7 +690,12 @@ export function attrProblems(
 ): string[] {
   const undefinedStrict = new Set('undefinedStrict' in schema ? schema.undefinedStrict : []);
   const problems: string[] = [];
-  const byFolded = new Map(schema.fields.map((field) => [foldName(field.name), field]));
+  const byFolded = new Map<string, FieldDefinition>();
+  for (const field of schema.fields) {
+    if (!byFolded.has(foldName(field.name))) {
+      byFolded.set(foldName(field.name), field);
+    }
+  }
   const shadows = new Set<string>();
   for (const attr of attrs) {
     const field = byFolded.get(foldName(attr.name));

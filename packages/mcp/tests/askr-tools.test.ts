@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { AgentContext, type AgentInstance } from '../src/context.js';
 import { teardownRegistry } from '../src/server.js';
 import { buildAgentInstance, scrubAgent } from '../src/tools/agent.js';
-import { createAskrTools } from '../src/tools/askr.js';
+import { createAskrTools, defaultAskrDeps } from '../src/tools/askr.js';
 import type { ToolResult } from '../src/tools/types.js';
 
 const NOW = Math.floor(Date.now() / 1000);
@@ -580,6 +580,78 @@ describe('Askr catalog tools', () => {
       expect(body).not.toHaveProperty('strict_without_definition');
     });
 
+    it('says when a write was checked against the relay copy, and why', async () => {
+      const run = world();
+      const tool = tools(run.relay);
+      await tool('askr_set_fields').handler(run.ctx, { fields: [MILK_ONLY], unstrict: [] });
+      const milk = { ...SOCKS, attrs: [{ name: 'allergens', value: 'milk' }] };
+      const upsert = await tool('askr_upsert_products').handler(run.ctx, {
+        products: [milk],
+        dry_run: true,
+      });
+      expect(upsert.isError).toBeUndefined();
+      expect(JSON.parse(text(upsert)).schema_warning).toBe(
+        "Checked against the field schema on the relay, not the Askr server's (the server answered 404): names the store still holds strict may be missing from it.",
+      );
+      const preview = await tool('askr_preview_diff').handler(run.ctx, {
+        products: [milk],
+        replace: false,
+      });
+      expect(JSON.parse(text(preview)).schema_warning).toContain('the server answered 404');
+      // From the server: no warning.
+      const { fetcher } = server(run, () =>
+        Response.json({
+          schema: { fields: [MILK_ONLY] },
+          hash: 'h',
+          stickyStrictNames: ['allergens'],
+          undefinedStrict: [],
+        }),
+      );
+      const fromServer = await tools(
+        run.relay,
+        fetcher,
+      )('askr_upsert_products').handler(run.ctx, {
+        products: [milk],
+        dry_run: true,
+      });
+      expect(JSON.parse(text(fromServer))).not.toHaveProperty('schema_warning');
+    });
+
+    it('askr_set_fields names what the server did, not "could not be asked" when it answered', async () => {
+      const run = world();
+      const notFound = await tools(run.relay)('askr_set_fields').handler(run.ctx, {
+        fields: [MILK_ONLY],
+        unstrict: [],
+      });
+      expect(JSON.parse(text(notFound)).server_warning).toBe(
+        'Published, but strict names without a definition could not be checked: the server answered 404.',
+      );
+      const refusing = (async () => new Response('', { status: 403 })) as typeof fetch;
+      const refused = await tools(
+        run.relay,
+        refusing,
+      )('askr_set_fields').handler(run.ctx, {
+        fields: [MILK_ONLY],
+        unstrict: ['kosher'],
+      });
+      expect(JSON.parse(text(refused)).server_warning).toBe(
+        'Published, but the server refused the unstrict list (403).',
+      );
+      const offline = (async () => {
+        throw new Error('fetch failed');
+      }) as typeof fetch;
+      const unasked = await tools(
+        run.relay,
+        offline,
+      )('askr_set_fields').handler(run.ctx, {
+        fields: [MILK_ONLY],
+        unstrict: ['kosher'],
+      });
+      expect(JSON.parse(text(unasked)).server_warning).toBe(
+        'Published, but the server could not be asked to unstrict: fetch failed.',
+      );
+    });
+
     it('askr_set_fields: no config warning when only the policy key differs; rate limited', async () => {
       const run = world({ otherPolicyKey: true });
       const tool = tools(run.relay)('askr_set_fields');
@@ -596,5 +668,15 @@ describe('Askr catalog tools', () => {
         'Rate limit exceeded',
       );
     });
+  });
+});
+
+describe('the default dependencies', () => {
+  it('point at the Askr server ELISYM_ASKR_API names, and the default one without it', () => {
+    expect(defaultAskrDeps({ ELISYM_ASKR_API: 'https://staging.askr.test' }).apiBase).toBe(
+      'https://staging.askr.test',
+    );
+    expect(defaultAskrDeps({})).not.toHaveProperty('apiBase');
+    expect(defaultAskrDeps({ ELISYM_ASKR_API: '' })).not.toHaveProperty('apiBase');
   });
 });

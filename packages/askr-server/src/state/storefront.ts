@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { STOREFRONT_ORIGIN } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
 import type { Db, Queryable } from '../db/db';
@@ -24,7 +24,17 @@ const ACTIVE_THROTTLE_SECS = 60 * 60;
  * (R3), plus a margin.
  */
 const SLUG_CHANGES_KEEP_SECS = 40 * DAY_SECS;
-const SLUG_LOCK_ID = 7_301_996;
+const SLUG_LOCK_ID = 7_301_998;
+/**
+ * The advisory lock class of a store's schema publish (4.5): with the store's hash as the second
+ * key, so two saves of one store at once cannot date their events the same second.
+ */
+export const SCHEMA_LOCK_CLASS = 7_301_997;
+
+/** The store's half of its schema lock: a 32-bit integer of its owner's hash. */
+export function schemaLockKey(owner: string): number {
+  return createHash('sha256').update(owner).digest().readInt32BE(0);
+}
 /** A site proof is read again this often, and a failed read retried this often (N19). */
 export const VERIFIED_RECHECK_SECS = 7 * DAY_SECS;
 /** Reports of a page (reason and a hashed address) are kept this long (2.6, privacy). */
@@ -234,13 +244,30 @@ export class StorefrontDirectory {
     return rows.length > 0;
   }
 
+  /**
+   * Run `work` holding the store's schema lock (4.5), in a transaction its reads and writes go
+   * through (`tx`): one schema publish of a store at a time, on every instance.
+   */
+  async withSchemaLock<Result>(
+    owner: string,
+    work: (tx: Queryable) => Promise<Result>,
+  ): Promise<Result> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('select pg_advisory_xact_lock($1, $2)', [
+        SCHEMA_LOCK_CLASS,
+        schemaLockKey(owner),
+      ]);
+      return work(tx);
+    });
+  }
+
   /** What the database remembers of a store's schema (4.1). */
-  async storedSchema(owner: string): Promise<StoredSchema> {
-    const names = await this.db.query<{ name: string }>(
+  async storedSchema(owner: string, db: Queryable = this.db): Promise<StoredSchema> {
+    const names = await db.query<{ name: string }>(
       'select name from schema_strict_names where owner = $1 order by name',
       [owner],
     );
-    const [row] = await this.db.query<{ catalog_key: string; event: unknown }>(
+    const [row] = await db.query<{ catalog_key: string; event: unknown }>(
       'select catalog_key, event from store_schema_last_valid where owner = $1',
       [owner],
     );
@@ -891,11 +918,15 @@ export class StorefrontDirectory {
   }
 
   /** Drop names from the sticky strict set on the merchant's explicit request (4.5); the names removed. */
-  async unstrict(owner: string, names: readonly string[]): Promise<string[]> {
+  async unstrict(
+    owner: string,
+    names: readonly string[],
+    db: Queryable = this.db,
+  ): Promise<string[]> {
     if (names.length === 0) {
       return [];
     }
-    const removed = await this.db.query<{ name: string }>(
+    const removed = await db.query<{ name: string }>(
       'delete from schema_strict_names where owner = $1 and name = any($2::text[]) returning name',
       [owner, [...names]],
     );

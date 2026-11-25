@@ -526,6 +526,33 @@ describe('the client and the schema (4.1, N25)', () => {
     chat.stop();
   });
 
+  it('a widget stopped while its schema is read keeps nothing of it', async () => {
+    const { store, relay, local } = setup();
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    class SlowGateway extends FakeGateway {
+      override async fetchSchema(owner: string, hash: string): Promise<SchemaResult> {
+        await held;
+        return super.fetchSchema(owner, hash);
+      }
+    }
+    const gateway = new SlowGateway(store.gatewayKey, store.assistant.pubkey);
+    gateway.schemaHash = HASH;
+    gateway.schemas.set(HASH, SCHEMA);
+    const chat = client(gateway, relay, store, local);
+    chat.start();
+    await settle(60);
+    expect(gateway.schemaReads).toEqual([]);
+    chat.stop();
+    answer();
+    await settle(20);
+    expect(gateway.schemaReads).toEqual([HASH]);
+    expect(chat.snapshot().schema).toBeUndefined();
+    expect(local.getItem(cacheKey(store))).toBeNull();
+  });
+
   it('keeps one copy of the schema per store, replaced when the hash changes (F5)', async () => {
     const { store, relay, gateway, local } = setup();
     const chat = client(gateway, relay, store, local);

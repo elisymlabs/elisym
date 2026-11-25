@@ -116,6 +116,11 @@ describe('the deploy checks', () => {
       'script-src on /s/(.*) is set more than once',
       `script-src on /s/(.*) is "*", must be "'self'"`,
     ]);
+    // Names are case-insensitive: `Script-Src` after `script-src` is the same directive again.
+    const cased = withHeaders((rules) =>
+      withCsp(rules, STOREFRONT_RULE, `${cspOf(rules, STOREFRONT_RULE)}; Script-Src *`),
+    );
+    expect(problems(cased)).toEqual(['script-src on /s/(.*) is set more than once']);
     const landing = withHeaders((rules) =>
       withCsp(rules, '/((?!s/).*)', `${cspOf(rules, '/((?!s/).*)')}; worker-src *`),
     );

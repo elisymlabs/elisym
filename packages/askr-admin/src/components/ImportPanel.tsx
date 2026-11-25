@@ -10,6 +10,7 @@ import {
 } from '../lib/import-files';
 import type { ApplyRow, ImportView, StorefrontApi } from '../lib/storefront';
 import { keepImportId, keptImportId } from '../lib/tab-session';
+import type { CatalogSyncStatus } from '../lib/types';
 import { ImportReviewRow, type RowChoice } from './ImportReviewRow';
 import { Notice } from './Notice';
 import { Section } from './Section';
@@ -20,8 +21,10 @@ interface Props {
   store: string;
   products: readonly CatalogItemInput[];
   schemaFields: readonly FieldDefinition[];
-  /** Read the catalog again once an import is applied. */
+  /** Read the catalog again once an import's publish ended, applied or not. */
   onApplied: () => void;
+  /** The store's last catalog sync (`GET /store`'s `catalogSync`): how an Apply's publish ended. */
+  readSync: () => Promise<CatalogSyncStatus | null>;
   /** How often a running import is read again; tests shorten it. */
   pollMs?: number;
 }
@@ -47,11 +50,13 @@ const FILE_ERRORS: Readonly<Record<string, string>> = {
   bad_type: 'is not a photo, PDF, spreadsheet or text file.',
 };
 
+const SAME_PRODUCT_TWICE = 'Another row updates the same product: skip one, or make one new.';
+
 /** Why Apply refused a row (the server's `import_rows` problems). */
 const ROW_PROBLEMS: Readonly<Record<string, string>> = {
   no_such_product:
     'The product it updates is not in your catalog any more: pick another, or make it new.',
-  same_product_twice: 'Another row updates the same product: skip one, or make one new.',
+  same_product_twice: SAME_PRODUCT_TWICE,
   value_not_in_draft: 'A ticked value is not one the import read: clear its box.',
   no_price: 'A new product needs a price: skip it, or have it update an existing product.',
   d_taken:
@@ -69,6 +74,8 @@ const CLOSED: Readonly<Record<string, string>> = {
 };
 
 const GONE = 'That import is gone. Start a new one.';
+const PUBLISHED = 'The import is published.';
+const PUBLISH_FAILED = 'Publishing failed: apply again.';
 const NOT_READY =
   'This import cannot be applied any more: it was applied, discarded or expired meanwhile.';
 
@@ -128,6 +135,7 @@ export function ImportPanel({
   products,
   schemaFields,
   onApplied,
+  readSync,
   pollMs = POLL_MS,
 }: Props) {
   const [files, setFiles] = useState<File[]>([]);
@@ -140,6 +148,11 @@ export function ImportPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
+  /**
+   * An Apply the server took: its sync publishes the rows, and the server closes the import as
+   * `applied` only once that sync is done. `syncId` is the sync its 202 named (null: not named).
+   */
+  const [publishing, setPublishing] = useState<{ syncId: string | null }>();
   /** An Apply or Discard on its way: a second press before the first re-renders does nothing. */
   const acting = useRef(false);
   const strictFields = schemaFields.filter((field) => field.strict);
@@ -152,6 +165,7 @@ export function ImportPanel({
       setChoices([]);
       setProblems({});
       setReplace(false);
+      setPublishing(undefined);
       setError('');
       setDone(message);
     },
@@ -206,6 +220,65 @@ export function ImportPanel({
     };
   }, [importId, poll, pollMs, finish]);
 
+  // After Apply: the import is done only once it reads `applied`. A sync that failed, or one
+  // that ended while the import still reads `ready` on the next look, leaves the draft and the
+  // merchant's choices here to apply again.
+  useEffect(() => {
+    if (publishing === undefined || importId === undefined) {
+      return;
+    }
+    let live = true;
+    let endedBefore = false;
+    const tick = async () => {
+      try {
+        const sync = await readSync();
+        const read = await storefront.import(importId);
+        if (!live) {
+          return;
+        }
+        setError('');
+        if (read.status === 'applied') {
+          finish(PUBLISHED);
+          onApplied();
+          return;
+        }
+        if (read.status !== 'ready') {
+          setPublishing(undefined);
+          setView(read);
+          return;
+        }
+        const ours =
+          sync !== null && (publishing.syncId === null || sync.syncId === publishing.syncId);
+        const failed = ours && sync.state === 'failed';
+        const ended = !ours || sync.state !== 'running';
+        // The server records the sync's end a moment before it closes the import: one more look.
+        if (failed || (ended && endedBefore)) {
+          setPublishing(undefined);
+          setError(PUBLISH_FAILED);
+          onApplied();
+          return;
+        }
+        endedBefore = ended;
+        timer = setTimeout(() => void tick(), pollMs);
+      } catch (failure) {
+        if (!live) {
+          return;
+        }
+        if (isGone(failure)) {
+          finish(GONE);
+          return;
+        }
+        setError(errorMessage(failure));
+        timer = setTimeout(() => void tick(), pollMs);
+      }
+    };
+    let timer = setTimeout(() => void tick(), pollMs);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [publishing, importId, storefront, readSync, pollMs, finish, onApplied]);
+
   const sourceCount = files.length + (pasted.trim() === '' ? 0 : 1);
   const tooMany = sourceCount > MAX_IMPORT_FILES;
 
@@ -250,7 +323,7 @@ export function ImportPanel({
   };
 
   const apply = async () => {
-    if (importId === undefined || acting.current) {
+    if (importId === undefined || acting.current || publishing !== undefined) {
       return;
     }
     acting.current = true;
@@ -267,9 +340,9 @@ export function ImportPanel({
     setBusy(true);
     setError('');
     try {
-      await storefront.applyImport(importId, rows, replace);
-      finish('The import is being published. Products update in a minute.');
-      onApplied();
+      const started = await storefront.applyImport(importId, rows, replace);
+      setProblems({});
+      setPublishing({ syncId: started.syncId ?? null });
     } catch (failure) {
       setProblems(rowProblemsOf(failure));
       if (isGone(failure)) {
@@ -312,6 +385,22 @@ export function ImportPanel({
     }
   };
 
+  /**
+   * Why a row cannot be applied: the last Apply's refusal, or a row the plan already knows
+   * updates a product an earlier row updates, while it follows that plan.
+   */
+  const problemOf = (index: number): { problem?: string } => {
+    const refused = problems[index];
+    if (refused !== undefined) {
+      return { problem: refused };
+    }
+    const choice = choices[index];
+    const twice =
+      view?.plan[index]?.problem === 'same_product_twice' &&
+      choice?.skip !== true &&
+      choice?.match === undefined;
+    return twice ? { problem: SAME_PRODUCT_TWICE } : {};
+  };
   const waiting = view?.status === 'queued' || view?.status === 'running';
   const draft = view?.status === 'ready' ? view.draft : null;
   const updates = new Set(
@@ -342,6 +431,9 @@ export function ImportPanel({
       description="Photos of a menu, a PDF, a spreadsheet or pasted text: the assistant reads them into products you check before anything is published."
     >
       {done === '' ? null : <Notice tone="success">{done}</Notice>}
+      {publishing === undefined ? null : (
+        <Notice tone="info">Publishing the import: products update in a minute...</Notice>
+      )}
       {error === '' ? null : <Notice tone="error">{error}</Notice>}
       {importId === undefined ? (
         <div className="flex flex-col gap-12">
@@ -423,7 +515,7 @@ export function ImportPanel({
                 choice={choices[index] ?? EMPTY_CHOICE}
                 products={products}
                 strictFields={strictFields}
-                {...(problems[index] === undefined ? {} : { problem: problems[index] })}
+                {...problemOf(index)}
                 onChange={(next) =>
                   setChoices((current) =>
                     current.map((choice, position) => (position === index ? next : choice)),
@@ -444,12 +536,17 @@ export function ImportPanel({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy}
+              disabled={busy || publishing !== undefined}
               onClick={() => void apply()}
             >
-              {busy ? 'Publishing...' : 'Apply'}
+              {busy || publishing !== undefined ? 'Publishing...' : 'Apply'}
             </button>
-            <button type="button" className="btn" disabled={busy} onClick={() => void discard()}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || publishing !== undefined}
+              onClick={() => void discard()}
+            >
               Discard
             </button>
           </div>

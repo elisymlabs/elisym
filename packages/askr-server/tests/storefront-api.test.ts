@@ -255,6 +255,26 @@ describe('GET /v1/storefront/<slug> (2.5)', () => {
     expect(page.cursor).toBe(page.items.at(-1)?.d);
   });
 
+  it('pages in d order however the catalog was loaded, every product once', async () => {
+    // Loaded newest-first and shuffled: the cursor is a d, so pages must follow d order.
+    const order = Array.from({ length: 205 }, (_unused, index) => (index * 37) % 205);
+    const shuffled = await setup({
+      dishes: (store) => order.map((index) => dish(store, `d-${String(index).padStart(3, '0')}`)),
+    });
+    const seen: string[] = [];
+    let cursor: string | null = '';
+    while (cursor !== null) {
+      const page = (await (
+        await shuffled.get(`/v1/storefront/cafe-roma${cursor === '' ? '' : `?cursor=${cursor}`}`)
+      ).json()) as { items: { d: string }[]; cursor: string | null };
+      seen.push(...page.items.map((item) => item.d));
+      cursor = page.cursor;
+    }
+    expect(seen).toHaveLength(205);
+    expect(seen).toEqual([...seen].sort());
+    expect(new Set(seen).size).toBe(205);
+  });
+
   it('says why a slug shows nothing: unknown, moved, taken down, suspended, turned off, loading', async () => {
     const { get, directory, store, seeded, catalogs } = await setup();
     expect((await get('/v1/storefront/nobody')).status).toBe(404);

@@ -804,6 +804,18 @@ describe('askr fields: every answer (4.5)', () => {
       ['fields'],
     );
     expect(longName).toMatchObject({ exitCode: 1, output: { error: { code: 'invalid_flag' } } });
+    const tooMany = await setup.run(
+      {
+        command: 'fields',
+        options: {
+          file: good,
+          unstrict: Array.from({ length: 201 }, (_unused, index) => `n${index}`),
+        },
+      },
+      ['fields'],
+    );
+    expect(tooMany).toMatchObject({ exitCode: 1, output: { error: { code: 'invalid_flag' } } });
+    expect(JSON.stringify(tooMany.output)).toContain('at most 200 names');
 
     setup.fake.on('PUT /v1/admin/schema', () =>
       json({ error: 'bad_schema', issues: [{ message: 'x' }] }, 400),
@@ -812,6 +824,21 @@ describe('askr fields: every answer (4.5)', () => {
     expect(badSchema).toMatchObject({
       exitCode: 1,
       output: { error: { code: 'invalid_file' }, issues: [{ message: 'x' }] },
+    });
+  });
+
+  it('sends an --unstrict list of exactly 200 names', async () => {
+    const setup = await activeStore();
+    setup.fake.on('PUT /v1/admin/schema', () => json({ id: 'e'.repeat(64) }));
+    setup.fake.on('GET /v1/admin/schema', () => json(SCHEMA));
+    const good = await writeJson({ fields: [FIELD] });
+    const atCap = Array.from({ length: 200 }, (_unused, index) => `n${index}`);
+    const fits = await setup.run({ command: 'fields', options: { file: good, unstrict: atCap } }, [
+      'fields',
+    ]);
+    expect(fits.exitCode).toBe(0);
+    expect(setup.fake.routeCalls('PUT /v1/admin/schema')[0]?.body).toMatchObject({
+      unstrict: atCap,
     });
   });
 
@@ -877,6 +904,32 @@ describe('askr products and the store fields (4.2)', () => {
     expect(items[0]?.attrs).toEqual([
       { name: 'allergens', value: 'gluten' },
       { name: 'allergens', value: 'milk' },
+    ]);
+  });
+
+  it('splits only a multi-enum cell: a text field value with | stays whole', async () => {
+    const setup = await activeStore();
+    setup.fake.on('GET /v1/admin/schema', () =>
+      json({
+        ...SCHEMA,
+        schema: {
+          fields: [
+            ...SCHEMA.schema.fields,
+            { name: 'note', label: 'Note', type: 'text', values: [], strict: false },
+          ],
+        },
+      }),
+    );
+    const file = await writeCsv(
+      'd,title,price,attr:allergens,attr:note\na,Soup,5,gluten|milk,hot|spicy\n',
+    );
+    await setup.run({ command: 'products', options: { file } }, ['products']);
+    const [sent] = setup.fake.routeCalls('POST /v1/admin/catalog');
+    const items = (sent?.body as { items: { attrs: unknown[] }[] }).items;
+    expect(items[0]?.attrs).toEqual([
+      { name: 'allergens', value: 'gluten' },
+      { name: 'allergens', value: 'milk' },
+      { name: 'note', value: 'hot|spicy' },
     ]);
   });
 

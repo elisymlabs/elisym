@@ -40,15 +40,17 @@ import { type FreeTier, publicBaseOf } from '../config';
 import { livePolicies } from '../connectors/policies';
 import { type ConnectorService, shopIdentity } from '../connectors/service';
 import { SYNC_HOLD_SECS, SYNC_RENEW_MS } from '../constants';
+import type { Queryable } from '../db/db';
 import type { GatewayRequest } from '../gateway/gateway';
 import { BINARY_PATHS } from '../gateway/http';
 import { WindowLimiter, ipKey } from '../gateway/limits';
 import { catalogListings } from '../imports/listings';
 import type { EncodedMedia, MediaDirectory } from '../media/media';
 import { MAX_PENDING_UPLOAD_BYTES, sniffUpload } from '../media/uploads';
+import { ParserBusyError } from '../parser/pool';
 import type { BlobStore } from '../state/blobs';
 import { budgetReached } from '../state/budget';
-import type { ImportDirectory } from '../state/imports';
+import type { ImportApplyState, ImportDirectory } from '../state/imports';
 import { randomId } from '../state/pg-state';
 import { type StorefrontDirectory, storefrontBaseOf } from '../state/storefront';
 import { type CatalogSyncEnd, proofOrigins, type StoreDirectory } from '../state/stores';
@@ -197,6 +199,12 @@ const CreateRequestSchema = z.object({ email: EmailSchema.optional() });
 /** Free is chosen here; a paid plan starts a checkout (`POST /v1/admin/billing/checkout`, 6.1). */
 const PlanRequestSchema = z.object({ plan: z.literal('free') });
 
+/** What a started catalog sync tells its caller: its id once it started, and how it ended. */
+interface SyncHooks {
+  started: (syncId: string) => Promise<void>;
+  ended: (state: 'done' | 'failed') => Promise<void>;
+}
+
 /** What `POST /v1/admin/store/plan` did, beside the view it answers with (6.1). */
 export type Activation = 'activated' | 'already_active';
 
@@ -220,7 +228,10 @@ export interface StorefrontAccess {
   /** A loaded store's catalog: what uses a media file (5.6). */
   catalogFor: (owner: string) => StoreCatalog | undefined;
   media: MediaDirectory;
-  /** Re-encode an uploaded image in the parser child (5.6, 5.7); undefined: not an image. */
+  /**
+   * Re-encode an uploaded image in the parser child (5.6, 5.7); undefined: not an image. Throws
+   * `ParserBusyError` when every child is busy and the queue is full (answered 503 `busy`).
+   */
   encodeMedia: (bytes: Uint8Array) => Promise<EncodedMedia | undefined>;
   blobs: BlobStore;
   imports: ImportDirectory;
@@ -731,11 +742,14 @@ export function createAdminApi(
     return sourced;
   };
 
-  /** `onEnd`: told how a started sync ended (an import closes its draft once it is done). */
+  /**
+   * `hooks`: told the id of a sync once it started (an import records it, so its view reads how
+   * that sync stands) and how it ended (an import closes its draft once it is done).
+   */
   const catalog = async (
     store: StoreRecord,
     body: string,
-    onEnd?: (state: 'done' | 'failed') => Promise<void>,
+    hooks?: SyncHooks,
   ): Promise<Response> => {
     const parsed = CatalogRequestSchema.safeParse(parseJson(body));
     if (!parsed.success) {
@@ -760,10 +774,11 @@ export function createAdminApi(
       return json({ error: 'invalid_items', issues: items.error.issues.slice(0, 20) }, 400);
     }
     if (schema !== undefined) {
+      // Only the writer's own values: preserved attrs are a verbatim copy of the listing the
+      // server serves (their source is the server's), so a value the schema has since retired
+      // there is the relay's data already, never a reason to refuse the rest of the write.
       const problems = items.data.flatMap((item) =>
-        attrProblems(schema, [...item.attrs, ...(item.preservedAttrs ?? [])]).map(
-          (problem) => `${item.d}: ${problem}`,
-        ),
+        attrProblems(schema, item.attrs).map((problem) => `${item.d}: ${problem}`),
       );
       if (problems.length > 0) {
         return json({ error: 'invalid_values', problems: problems.slice(0, 20) }, 400);
@@ -781,7 +796,7 @@ export function createAdminApi(
     const dryRun = parsed.data.dryRun === true;
     const change = upsert ? { mode: 'upsert' as const, hide } : {};
     const started = await withSyncGuard(store.owner, (holder, release) =>
-      startSync(store, items.data, change, dryRun, holder, release, onEnd),
+      startSync(store, items.data, change, dryRun, holder, release, hooks),
     );
     return started ?? json({ error: 'sync_running' }, 409);
   };
@@ -828,7 +843,7 @@ export function createAdminApi(
     dryRun: boolean,
     holder: string,
     release: (ended?: CatalogSyncEnd) => Promise<void>,
-    onEnd?: (state: 'done' | 'failed') => Promise<void>,
+    hooks?: SyncHooks,
   ): Promise<Response> => {
     const refused = await overTier(store, items, change);
     if (refused !== undefined) {
@@ -858,15 +873,17 @@ export function createAdminApi(
     // the guard, its status in GET /store on any instance.
     const syncId = randomId();
     await deps.directory.startCatalogSync(store.owner, holder, syncId, diff, now());
+    // Thrown, the guard is released by `withSyncGuard` and the sync reads as interrupted.
+    await hooks?.started(syncId);
     void syncCatalog(options)
       .then(
         async (done) => {
           await release({ state: 'done', diff: done });
-          await onEnd?.('done');
+          await hooks?.ended('done');
         },
         async (error: unknown) => {
           await release({ state: 'failed', diff, error: errorText(error) });
-          await onEnd?.('failed');
+          await hooks?.ended('failed');
         },
       )
       .catch((error: unknown) => log(`catalog sync status not saved: ${errorText(error)}`));
@@ -1060,7 +1077,15 @@ export function createAdminApi(
       if (!mediaPerStore.hit(owner, now() * 1000)) {
         return json({ error: 'rate_limited' }, 429);
       }
-      const encoded = await storefront.encodeMedia(bytes);
+      let encoded: EncodedMedia | undefined;
+      try {
+        encoded = await storefront.encodeMedia(bytes);
+      } catch (error) {
+        if (error instanceof ParserBusyError) {
+          return json({ error: 'busy' }, 503);
+        }
+        throw error;
+      }
       if (encoded === undefined) {
         return json({ error: 'not_an_image' }, 400);
       }
@@ -1092,6 +1117,29 @@ export function createAdminApi(
       return json({ id: blob.id, size: blob.size, type, sha256: blob.sha256 }, 200);
     }
     return json({ error: 'not_found' }, 404);
+  };
+
+  /**
+   * How the last Apply of a `ready` import stands, read from the store's catalog sync (so an
+   * instance that stopped mid-sync leaves it `failed` once its guard lapses, never `running` for
+   * good). A sync that published everything closes the draft here too (`done`), should its own
+   * close not have run; a later sync of the store means this one ended without closing it.
+   */
+  const lastApplyOf = async (
+    storefront: StorefrontAccess,
+    owner: string,
+    id: string,
+    syncId: string,
+  ): Promise<ImportApplyState | 'done'> => {
+    const sync = await deps.directory.catalogSync(owner, now());
+    if (sync === null || sync.syncId !== syncId || sync.state === 'failed') {
+      return 'failed';
+    }
+    if (sync.state === 'running') {
+      return 'running';
+    }
+    await storefront.imports.close(owner, id, 'applied');
+    return 'done';
   };
 
   /** The import routes (5): create, read (with its plan against the catalog), apply, discard. */
@@ -1130,11 +1178,20 @@ export function createAdminApi(
       return json({ error: 'not_found' }, 404);
     }
     const [, id = '', action] = match;
-    const view = await storefront.imports.get(owner, id);
+    let view = await storefront.imports.get(owner, id);
     if (view === undefined) {
       return json({ error: 'not_found' }, 404);
     }
     if (method === 'GET' && action === undefined) {
+      let lastApply: ImportApplyState | null = null;
+      if (view.status === 'ready' && view.applySyncId !== null) {
+        const applied = await lastApplyOf(storefront, owner, id, view.applySyncId);
+        if (applied === 'done') {
+          view = (await storefront.imports.get(owner, id)) ?? view;
+        } else {
+          lastApply = applied;
+        }
+      }
       const draft = DraftSchema.safeParse(view.draft);
       let plan: ImportAction[] = [];
       if (draft.success && catalogNow !== undefined) {
@@ -1161,6 +1218,7 @@ export function createAdminApi(
             view.status === 'queued' || view.status === 'running'
               ? await storefront.imports.ahead(id)
               : 0,
+          lastApply,
           draft: draft.success ? draft.data : null,
           plan,
         },
@@ -1293,10 +1351,15 @@ export function createAdminApi(
         ...(parsed.data.replace === true ? {} : { mode: 'upsert' }),
         ...(dryRun ? { dryRun: true } : {}),
       }),
-      async (state) => {
-        if (state === 'done') {
-          await storefront.imports.close(owner, id, 'applied');
-        }
+      {
+        started: async (syncId) => {
+          await storefront.imports.startApply(owner, id, syncId);
+        },
+        ended: async (state) => {
+          if (state === 'done') {
+            await storefront.imports.close(owner, id, 'applied');
+          }
+        },
       },
     );
   };
@@ -1447,9 +1510,23 @@ export function createAdminApi(
         400,
       );
     }
+    // One save of a store at a time (read, publish, store), on every instance: two at once would
+    // read the same current schema and date their events the same second.
+    return storefront.directory.withSchemaLock(store.owner, (tx) =>
+      publishSchemaLocked(storefront, store, parsed.data, input.data, tx),
+    );
+  };
+
+  const publishSchemaLocked = async (
+    storefront: StorefrontAccess,
+    store: StoreRecord,
+    request: z.infer<typeof PublishSchemaRequestSchema>,
+    schemaInput: z.infer<typeof FieldSchemaInputSchema>,
+    tx: Queryable,
+  ): Promise<Response> => {
     // The schema a reader takes now (4.1): its value ids stay out of reuse, and the new one is
     // dated after it, so a second save in the same second is never read as the older one.
-    const stored = await storefront.directory.storedSchema(store.owner);
+    const stored = await storefront.directory.storedSchema(store.owner, tx);
     let events: NostrEvent[];
     try {
       const read = await Promise.all(
@@ -1461,7 +1538,7 @@ export function createAdminApi(
     }
     const at = now();
     const current = readSchema(events, store.catalogKey, stored, at).schema;
-    const kept = keepRetired(current, input.data.fields);
+    const kept = keepRetired(current, schemaInput.fields);
     if ('issues' in kept) {
       return json(
         {
@@ -1476,7 +1553,7 @@ export function createAdminApi(
     try {
       event = finalizeEvent(
         {
-          ...buildFieldSchemaEvent({ ...input.data, fields: kept.fields }),
+          ...buildFieldSchemaEvent({ ...schemaInput, fields: kept.fields }),
           created_at: datedAt === undefined ? at : Math.max(at, datedAt + 1),
         },
         store.catalogSecretKey,
@@ -1485,7 +1562,7 @@ export function createAdminApi(
     } catch (error) {
       return json({ error: 'publish_refused', message: errorText(error) }, 409);
     }
-    await storefront.directory.unstrict(store.owner, parsed.data.unstrict ?? []);
+    await storefront.directory.unstrict(store.owner, request.unstrict ?? [], tx);
     storefront.reloadStore(store.owner);
     return json({ id: event.id }, 200);
   };

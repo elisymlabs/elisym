@@ -252,6 +252,27 @@ describe('attrs past the 30th (R2)', () => {
   });
 });
 
+describe('a strict field put back in another order (R2)', () => {
+  it('is no change: its tags past the 30th are kept', async () => {
+    const item = parsedListing([
+      ...free(29),
+      { name: 'allergens', value: 'milk' },
+      { name: 'allergens', value: 'nuts' },
+    ]);
+    const { container, saved } = await editor(inputOfListing(item), [ALLERGENS]);
+    expect(box(container, 'Milk').checked).toBe(true);
+    expect(box(container, 'Nuts').checked).toBe(true);
+    // Untick and tick Milk again: the choice now reads nuts, milk.
+    await click(box(container, 'Milk'));
+    await click(box(container, 'Milk'));
+    const sent = await save(container, saved);
+    expect(sent.preservedAttrs).toEqual([{ name: 'allergens', value: 'nuts' }]);
+    expect((sent.attrs ?? []).filter((attr) => attr.name === 'allergens')).toEqual([
+      { name: 'allergens', value: 'milk' },
+    ]);
+  });
+});
+
 describe('contradicting strict values (F2)', () => {
   it.each([[['none', 'milk']], [['none', 'all-listed']]])(
     '%j shows as unclear and is written back verbatim on an unrelated save',
@@ -453,5 +474,30 @@ describe('a listing whose reader cut tags of a field (R2)', () => {
     const input = inputOfListing(listing);
     const carried = [...(input.attrs ?? []), ...(input.preservedAttrs ?? [])];
     expect(carried.some((attr) => attr.name === 'allergens')).toBe(false);
+  });
+  it('carries no tag of a cut name from past the 30th either', () => {
+    const template = buildCatalogItemEvent({
+      d: 'cake',
+      title: 'Cake',
+      price: { amount: '5', currency: 'USD' },
+      attrs: [...free(30)],
+      fieldNames: ['allergens'],
+    });
+    // Tag 31 is allergens (kept by the reader, past the shown 30), then filler to 90, then
+    // a 91st allergens the reader cuts.
+    template.tags.push(['attr', 'allergens', 'milk']);
+    for (let index = 0; index < 59; index += 1) {
+      template.tags.push(['attr', `g${index}`, 'x']);
+    }
+    template.tags.push(['attr', 'allergens', 'nuts']);
+    const listing = parseCatalogItem(finalizeEvent(template, SERVER_KEY_SECRET), { now: NOW });
+    if (listing === undefined) {
+      throw new Error('not read');
+    }
+    expect(listing.droppedAttrNames).toContain('allergens');
+    expect(attrsPastShown(listing)).toContainEqual({ name: 'allergens', value: 'milk' });
+    const input = inputOfListing(listing);
+    expect((input.preservedAttrs ?? []).some((attr) => attr.name === 'allergens')).toBe(false);
+    expect(input.preservedAttrs).toHaveLength(59);
   });
 });

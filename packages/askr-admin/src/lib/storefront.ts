@@ -126,7 +126,7 @@ export const storefrontApi = (api: AdminApi) => ({
     api.call<{ id: string }>('POST', '/v1/admin/imports', { uploads }),
   import: (id: string) => api.call<ImportView>('GET', `/v1/admin/imports/${id}`),
   applyImport: (id: string, rows: ApplyRow[], replace: boolean) =>
-    api.call<{ started?: boolean }>('POST', `/v1/admin/imports/${id}/apply`, {
+    api.call<{ started?: boolean; syncId?: string }>('POST', `/v1/admin/imports/${id}/apply`, {
       rows,
       ...(replace ? { replace: true } : {}),
     }),

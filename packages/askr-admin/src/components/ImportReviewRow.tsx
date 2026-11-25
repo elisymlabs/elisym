@@ -5,6 +5,7 @@ import {
   type FieldDefinition,
   type ImportAction,
 } from '@elisym/askr';
+import Decimal from 'decimal.js-light';
 import { useState } from 'react';
 import type { DraftRow } from '../lib/storefront';
 
@@ -54,6 +55,15 @@ export function conflictsWith(now: readonly string[], chosen: readonly string[])
   return !(now.length === values.length && now.every((value) => values.includes(value)));
 }
 
+/** Whether two prices differ as amounts ("4" and "4.00" do not); an unreadable one differs. */
+function pricesDiffer(left: string, right: string): boolean {
+  try {
+    return !new Decimal(left).eq(new Decimal(right));
+  } catch {
+    return left !== right;
+  }
+}
+
 function matchesOf(products: readonly CatalogItemInput[], query: string): CatalogItemInput[] {
   const wanted = query.trim().toLowerCase();
   if (wanted === '') {
@@ -94,7 +104,10 @@ export function ImportReviewRow({
     becomes = `Updates ${existing?.title ?? target}`;
   }
   const variantPriced =
-    existing !== undefined && (existing.variants ?? []).length > 0 && item.price !== undefined;
+    existing !== undefined &&
+    (existing.variants ?? []).length > 0 &&
+    item.price !== undefined &&
+    pricesDiffer(existing.price.amount, item.price);
   return (
     <li className={`card flex flex-col gap-8 ${low || problem !== undefined ? 'border-warn' : ''}`}>
       <div className="flex flex-wrap items-center justify-between gap-8">

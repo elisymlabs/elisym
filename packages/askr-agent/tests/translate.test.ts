@@ -80,6 +80,38 @@ describe('translateStrings (7)', () => {
     ]);
   });
 
+  it('compares numbers by value in any script, by count, and keeps a short unit', async () => {
+    const cases: [string, string, boolean][] = [
+      ['5 g sugar', '５ g Zucker', true],
+      ['5 g sugar', '٥ g سكر', true],
+      ['250 ml', '۲۵۰ ml', true],
+      ['250 ml', '٢٥١ ml', false],
+      ['5', '5 5', false],
+      ['5 5', '5', false],
+      ['5 oz', '5 g', false],
+      ['5oz tea', '5oz Tee', true],
+      ['5 OZ', '5 oz', false],
+      ['2 cups', '2 Tassen', true],
+      ['१२ items', '12 Artikel', true],
+      ['05 x', '5 x', false],
+    ];
+    const provider = stub(
+      JSON.stringify({
+        translations: Object.fromEntries(cases.map(([, text], index) => [`t${index}`, text])),
+      }),
+    );
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: cases.map(([text], index) => ({ id: `t${index}`, text })),
+      from: 'en',
+      to: 'de',
+    });
+    for (const [index, [source, translated, kept]] of cases.entries()) {
+      expect(result.texts.has(`t${index}`), `${source} -> ${translated}`).toBe(kept);
+    }
+  });
+
   it('fails on a cut or malformed answer', async () => {
     const run = (text: string, stop?: string) =>
       translateStrings({

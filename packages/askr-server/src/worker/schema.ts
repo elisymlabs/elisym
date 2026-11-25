@@ -144,24 +144,24 @@ export function keepRetired<Field extends RetiringField>(
   const issues: string[] = [];
   const kept = fields.map((field) => {
     const before = currentByName.get(field.name);
-    if (before === undefined) {
-      return field;
-    }
-    const dropped = before.retired.filter((id) => !field.retired.includes(id));
+    const dropped = (before?.retired ?? []).filter((id) => !field.retired.includes(id));
     if (dropped.length > 0) {
       issues.push(
         `${field.name}: retired value ids stay retired, never used again: ${dropped.join(', ')}`,
       );
     }
     const ids = new Set(field.values.map((value) => value.id));
-    const removed = before.values
+    const removed = (before?.values ?? [])
       .map((value) => value.id)
       .filter((id) => !ids.has(id) && !field.retired.includes(id));
-    const retired = [...field.retired, ...removed];
+    // A retired id named twice counts, and is published, once.
+    const retired = [...new Set([...field.retired, ...removed])];
     if (retired.length > LIMITS.MAX_RETIRED_VALUES) {
       issues.push(`${field.name}: at most ${LIMITS.MAX_RETIRED_VALUES} retired value ids`);
     }
-    return removed.length === 0 ? field : { ...field, retired };
+    return removed.length === 0 && retired.length === field.retired.length
+      ? field
+      : { ...field, retired };
   });
   return issues.length > 0 ? { issues } : { fields: kept };
 }

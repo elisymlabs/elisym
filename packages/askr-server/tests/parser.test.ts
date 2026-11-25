@@ -3,7 +3,7 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
-import { ParserPool } from '../src/parser/pool';
+import { ParserBusyError, ParserPool } from '../src/parser/pool';
 
 const ENTRY = fileURLToPath(new URL('../dist/parser-child.js', import.meta.url));
 const fixture = (name: string) =>
@@ -194,6 +194,30 @@ describe('the parser pool (5.7, N15)', () => {
     } else {
       expect(answer).toEqual({ ok: false, reason: 'oom_adjust' });
     }
+  });
+
+  it('past its waiting cap a pool refuses at once as busy; a freed place takes the next file', async () => {
+    const capped = new ParserPool({
+      entry: fixture('sleepy-child.mjs'),
+      requireOomAdjust: false,
+      concurrency: 2,
+      maxWaiting: 1,
+    });
+    const running = [
+      capped.encodeMedia(new Uint8Array([1])),
+      capped.encodeMedia(new Uint8Array([1])),
+    ];
+    const waiting = capped.parse(new Uint8Array([1]), 'text', 2);
+    expect([capped.active, capped.queued]).toEqual([2, 1]);
+    await expect(capped.encodeMedia(new Uint8Array([1]))).rejects.toBeInstanceOf(ParserBusyError);
+    await expect(capped.parse(new Uint8Array([1]), 'text', 3)).rejects.toBeInstanceOf(
+      ParserBusyError,
+    );
+    expect([capped.active, capped.queued]).toEqual([2, 1]);
+    await Promise.all([...running, waiting]);
+    expect([capped.active, capped.queued]).toEqual([0, 0]);
+    // Room again: taken, not refused.
+    expect(await capped.parse(new Uint8Array([1]), 'text', 4)).toMatchObject({ ok: true });
   });
 
   it('runs one child at a time by default: two files wait for each other', async () => {

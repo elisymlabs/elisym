@@ -646,6 +646,23 @@ describe('a product page (2.2, 6)', () => {
     }
   });
 
+  it('lists each link once, as the browser opens it, never the page link again (F5)', async () => {
+    const box = await page(
+      product({
+        page: 'https://shop.example/latte',
+        links: [
+          'https://SHOP.example/latte',
+          'https://reviews.example/latte',
+          'https://REVIEWS.example:443/latte',
+        ],
+      }),
+    );
+    expect([...box.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([
+      'https://shop.example/latte',
+      'https://reviews.example/latte',
+    ]);
+  });
+
   it('the description goes through the renderer', async () => {
     const box = await page(product({ description: '- a <img src=x>' }));
     expect(box.querySelector('li')?.textContent).toBe('a <img src=x>');
@@ -808,6 +825,70 @@ describe('the storefront page (2)', () => {
     box = await render('/s/cafe', fetcher);
     await settle(() => text(box).includes('Soup'));
     expect(asked).toEqual(['/v1/storefront/cafe']);
+  });
+
+  it('a stray ?lang= leaves a good kept language, and asks lower-cased (F3)', async () => {
+    const twoLanguages = { languages: ['en', 'de'] };
+    const { fetcher, asked } = fakeApi({
+      '/v1/storefront/cafe': catalog([card('soup', 'Soup', 'Soups', '1', false)], twoLanguages),
+      '/v1/storefront/cafe?lang=de': catalog([card('soup', 'Suppe', 'Suppen', '1', false)], {
+        ...twoLanguages,
+        lang: 'de',
+      }),
+    });
+    localStorage.setItem(langKey('cafe'), 'de');
+    let box = await render('/s/cafe?lang=fr', fetcher);
+    await settle(() => text(box).includes('Soup'));
+    expect(asked).toEqual(['/v1/storefront/cafe?lang=fr']);
+    expect(localStorage.getItem(langKey('cafe'))).toBe('de');
+    asked.splice(0);
+    box = await render('/s/cafe?lang=DE', fetcher);
+    await settle(() => text(box).includes('Suppe'));
+    expect(asked).toEqual(['/v1/storefront/cafe?lang=de']);
+    expect(localStorage.getItem(langKey('cafe'))).toBe('de');
+  });
+
+  it('a malformed ?lang= is not sent: the kept language is asked instead', async () => {
+    const twoLanguages = { languages: ['en', 'de'] };
+    const { fetcher, asked } = fakeApi({
+      '/v1/storefront/cafe?lang=de': catalog([card('soup', 'Suppe', 'Suppen', '1', false)], {
+        ...twoLanguages,
+        lang: 'de',
+      }),
+    });
+    localStorage.setItem(langKey('cafe'), 'de');
+    const box = await render(`/s/cafe?lang=${encodeURIComponent('de"><')}`, fetcher);
+    await settle(() => text(box).includes('Suppe'));
+    expect(asked).toEqual(['/v1/storefront/cafe?lang=de']);
+  });
+
+  it('the loading line speaks the asked language before the store answers', async () => {
+    const late = deferred();
+    const { fetcher } = fakeApi({
+      '/v1/storefront/cafe?lang=de': async () => {
+        await late.wait;
+        return catalog([card('soup', 'Suppe', 'Suppen', '1', false)], { lang: 'de' })();
+      },
+    });
+    const box = await render('/s/cafe?lang=de', fetcher);
+    const loading = storefrontStrings('de').loading;
+    expect(loading).not.toBe(EN.loading);
+    expect(text(box)).toContain(loading);
+    expect(document.documentElement.lang).toBe('de');
+    await act(async () => {
+      late.release();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  });
+
+  it('a product read that fails says so, not that the product does not exist (F4)', async () => {
+    const { fetcher } = fakeApi({
+      '/v1/storefront/cafe': catalog([card('soup', 'Soup', 'Soups', '1', false)]),
+      '/v1/storefront/cafe/p/latte': () => respond(500, {}),
+    });
+    const box = await render('/s/cafe/p/latte', fetcher);
+    await settle(() => text(box).includes(EN.error));
+    expect(text(box)).not.toContain(EN.productMissing);
   });
 
   it('a late answer for a language the visitor left changes nothing', async () => {

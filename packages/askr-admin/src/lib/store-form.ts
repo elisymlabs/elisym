@@ -167,15 +167,15 @@ export function withHttps(value: string): string {
   return !SCHEME_RE.test(value) && BARE_HOST_RE.test(value) ? `https://${value}` : value;
 }
 
-/**
- * Origins from free text: one per line or comma separated, each reduced to its origin. A bare
- * host (`shop.example`) is read as `https://shop.example`.
- */
 /** The entries of an origins field as `parseOrigins` reads them, empty ones left out. */
 export function originEntries(text: string): string[] {
   return text.split(/[\s,]+/u).filter((entry) => entry !== '');
 }
 
+/**
+ * Origins from free text: one per line or comma separated, each reduced to its origin. A bare
+ * host (`shop.example`) is read as `https://shop.example`.
+ */
 export function parseOrigins(text: string, label: string): string[] {
   const origins: string[] = [];
   for (const entry of originEntries(text)) {

@@ -1,5 +1,5 @@
 import { LlmError } from '@elisym/askr-agent';
-import type Decimal from 'decimal.js-light';
+import Decimal from 'decimal.js-light';
 
 /** How often a running job (an import, a translation) renews its lease (5.3, 7). */
 export const JOB_RENEW_MS = 30_000;
@@ -32,8 +32,10 @@ export function keepLease(
 
 /**
  * What one paid model call charges (5.8): its own price, or, when it failed, the price the error
- * carries; the whole reservation when the price is not known (the provider may have billed it).
- * Never more than the reservation.
+ * carries; nothing when the provider answered with an HTTP error status and no price (it refused
+ * the request before generating: a 401, 429 or 529 is not billed); the whole reservation when the
+ * price is not known (a network error or a timeout after the request was sent: the provider may
+ * have billed it). Never more than the reservation.
  */
 export function chargeOf(
   outcome: { cost: Decimal } | { error: unknown },
@@ -44,6 +46,8 @@ export function chargeOf(
     cost = outcome.cost;
   } else if (outcome.error instanceof LlmError && outcome.error.cost !== undefined) {
     cost = outcome.error.cost;
+  } else if (outcome.error instanceof LlmError && outcome.error.status !== undefined) {
+    cost = new Decimal(0);
   }
   return cost.lessThan(reserved) ? cost : reserved;
 }

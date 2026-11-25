@@ -628,6 +628,14 @@ create table translation_overrides (
 alter table slug_history add column slug_set_at bigint;
 `,
   },
+  {
+    id: '0015_import_apply_sync',
+    sql: `
+-- The catalog sync the last Apply of a draft started (5.4): the admin reads from that sync's state
+-- whether the Apply still runs or failed, an interrupted one included.
+alter table imports add column apply_sync_id text;
+`,
+  },
 ];
 
 const LOCK_ID = 7_301_995;

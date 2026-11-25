@@ -353,18 +353,18 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     return queue.subscribe(() => look(true));
   }, [queue]);
 
-  const storeActive = view.status === 'active';
+  const active = view.status === 'active';
   /**
    * The store's fields, for the editor's strict controls (4.3). Until they are read, no editor
    * opens: without them a strict field would show as plain attributes, and a save could cut its
    * values past the 30th tag (R2).
    */
-  const [schema, setSchema] = useState<{ fields: FieldDefinition[]; hash: string }>();
+  const [schema, setSchema] = useState<{ fields: FieldDefinition[] }>();
   const [schemaFailed, setSchemaFailed] = useState(false);
   const [schemaTry, setSchemaTry] = useState(0);
   const storefrontApi = deps.storefront;
   useEffect(() => {
-    if (storefrontApi === undefined || !storeActive || !isAdminSource) {
+    if (storefrontApi === undefined || !active || !isAdminSource) {
       return;
     }
     let live = true;
@@ -372,7 +372,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     storefrontApi.schema().then(
       (read) => {
         if (live) {
-          setSchema({ fields: read.schema.fields, hash: read.hash });
+          setSchema({ fields: read.schema.fields });
         }
       },
       () => {
@@ -384,10 +384,12 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     return () => {
       live = false;
     };
-  }, [storefrontApi, storeActive, isAdminSource, schemaTry]);
+  }, [storefrontApi, active, isAdminSource, schemaTry]);
   const schemaFields = schema?.fields;
   /** Editing waits for the schema; a session without the storefront API never reads one. */
   const schemaReady = storefrontApi === undefined || schema !== undefined;
+  const onImportApplied = useCallback(() => void read(), [read]);
+  const readSync = useCallback(async () => (await deps.api.store()).catalogSync, [deps]);
 
   if (!isAdminSource) {
     return (
@@ -401,7 +403,6 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     );
   }
 
-  const active = view.status === 'active';
   const canWrite = queue !== undefined && active && products !== undefined;
   const pendingEntries = entries.filter((entry) => entry.outcome === undefined);
   const lockedIds = new Set(pendingEntries.flatMap((entry) => idsOf(entry.op)));
@@ -837,12 +838,13 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
           store={view.owner}
           products={products}
           schemaFields={schemaFields}
-          onApplied={() => void read()}
+          onApplied={onImportApplied}
+          readSync={readSync}
         />
       )}
       {products === undefined || editing === undefined || !active || !schemaReady ? null : (
         <ProductEditor
-          key={`${editing.mode === 'edit' ? editing.item.d : 'new'}:${schema?.hash ?? ''}`}
+          key={editing.mode === 'edit' ? editing.item.d : 'new'}
           initial={editing.mode === 'edit' ? editing.item : undefined}
           {...(editing.mode === 'new' && editing.draft !== undefined
             ? { draft: editing.draft }
@@ -916,7 +918,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
         )}
       </Section>
 
-      {products === undefined || !active ? null : (
+      {products === undefined || !active || !schemaReady ? null : (
         <Section
           title="Import from a CSV file"
           info={HELP.csvImport}

@@ -49,10 +49,18 @@ export function ProductView({ product, strictNote, strings, onBack, onAdd }: Pro
           ...(frequency === undefined ? {} : { frequency }),
         };
   const page = product.page === undefined ? undefined : shownLink(product.page);
-  const links = product.links
-    .filter((link) => link !== product.page)
-    .map(shownLink)
-    .filter((link) => link !== undefined);
+  // Compared as the browser will open them: `https://Shop.example/a` is the page's own link.
+  const links: ShownLink[] = [];
+  for (const raw of product.links) {
+    const link = shownLink(raw);
+    if (
+      link !== undefined &&
+      link.url !== page?.url &&
+      !links.some((shown) => shown.url === link.url)
+    ) {
+      links.push(link);
+    }
+  }
   const choose = (name: string, value: string) =>
     setPick((current) => {
       const rest = Object.fromEntries(Object.entries(current).filter(([key]) => key !== name));

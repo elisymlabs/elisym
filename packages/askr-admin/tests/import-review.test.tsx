@@ -254,6 +254,18 @@ describe('what a draft row becomes (5.4, F13)', () => {
     expect(plain.container.textContent).not.toContain('has variants');
   });
 
+  it('says nothing about the variant price when the import reads the same amount (F6)', async () => {
+    const latte = product('latte', 'Latte', {
+      variants: [{ id: '1', price: '4', available: true, values: [] }],
+    });
+    const { container } = await row({
+      row: draftRow({ price: '4.00' }),
+      plan: UPDATE_LATTE,
+      products: [latte],
+    });
+    expect(container.textContent).not.toContain('has variants');
+  });
+
   it('flags a low-confidence read and shows the evidence (F14)', async () => {
     const { container } = await row({ row: draftRow({ confidence: 0.5 }) });
     expect(container.textContent).toContain('check this one');

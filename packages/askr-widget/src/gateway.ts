@@ -1,10 +1,4 @@
-import {
-  ASKR_API_BASE,
-  type EffectiveFieldSchema,
-  FIELD_SCHEMA_D_TAG,
-  KIND_FIELD_SCHEMA,
-  parseFieldSchema,
-} from '@elisym/askr';
+import { ASKR_API_BASE, type EffectiveFieldSchema, readFieldSchemaJson } from '@elisym/askr';
 import { HEX_PUBKEY_RE, isEventShaped } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 
@@ -55,8 +49,9 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const STOREFRONT_PAGES = 'https://askr.elisym.network/s/';
 
 /**
- * The schema the server answers, read through the event parser: one bad field is dropped alone,
- * as everywhere else, and sticky strict names without a definition stay unknown (4.1).
+ * The schema the server answers, read field by field as the event parser reads one: one bad
+ * field is dropped alone, as everywhere else, and sticky strict names without a definition stay
+ * unknown (4.1). No event byte cap: the effective schema (placeholders included) may outgrow it.
  */
 export function readSchema(body: unknown): EffectiveFieldSchema | undefined {
   const schema: unknown =
@@ -64,11 +59,7 @@ export function readSchema(body: unknown): EffectiveFieldSchema | undefined {
   if (typeof schema !== 'object' || schema === null) {
     return undefined;
   }
-  const parsed = parseFieldSchema({
-    kind: KIND_FIELD_SCHEMA,
-    tags: [['d', FIELD_SCHEMA_D_TAG]],
-    content: JSON.stringify({ v: 1, fields: Reflect.get(schema, 'fields') }),
-  });
+  const parsed = readFieldSchemaJson({ v: 1, fields: Reflect.get(schema, 'fields') });
   const undefinedStrict: unknown = Reflect.get(schema, 'undefinedStrict');
   if (parsed === undefined) {
     return undefined;

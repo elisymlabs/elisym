@@ -395,3 +395,55 @@ describe('photo upload (5.6)', () => {
     expect(input.disabled).toBe(false);
   });
 });
+
+describe('the CSV import waits for the store fields (F2)', () => {
+  async function chooseCsv(container: HTMLElement, contents: string) {
+    const input = [...container.querySelectorAll('input[type="file"]')].find(
+      (candidate) => candidate.getAttribute('aria-label') !== 'Files to import',
+    );
+    if (!(input instanceof HTMLInputElement)) {
+      throw new Error('no CSV input');
+    }
+    Object.defineProperty(input, 'files', {
+      value: [new File([contents], 'products.csv', { type: 'text/csv' })],
+      configurable: true,
+    });
+    await act(async () => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }
+
+  it('shows no CSV import until the schema is read, then splits its multi-value fields', async () => {
+    const { schema, answer } = controlledSchema();
+    const api = fakeApi();
+    const { container } = await mountProducts({ storefront: storefrontOf({ schema }), api });
+    await settle(() => text(container).includes('Mug') && schema.mock.calls.length === 1);
+    expect(text(container)).not.toContain('Import from a CSV file');
+    await answer(0, SCHEMA);
+    await settle(() => text(container).includes('Import from a CSV file'));
+    await chooseCsv(container, 'd,title,price,attr:allergens\ncup,Cup,5,milk|nuts\n');
+    await settle(() => text(container).includes('1 product read'));
+    await click(buttonNamed(container, 'Import 1 product'));
+    await settle(() => vi.mocked(api.catalog).mock.calls.length > 0);
+    const [change] = vi.mocked(api.catalog).mock.calls[0] ?? [];
+    const [sent] = change?.items ?? [];
+    expect(sent?.attrs).toEqual([
+      { name: 'allergens', value: 'milk' },
+      { name: 'allergens', value: 'nuts' },
+    ]);
+    expect(sent?.fieldNames).toEqual(['allergens']);
+  });
+
+  it('Retry swaps the schema error for the loading line (F8)', async () => {
+    const { schema, answer } = controlledSchema();
+    const { container } = await mountProducts({ storefront: storefrontOf({ schema }) });
+    await settle(() => text(container).includes('Mug') && schema.mock.calls.length === 1);
+    await answer(0, new Error('offline'));
+    await settle(() => text(container).includes('could not be read, so products cannot be edited'));
+    expect(text(container)).not.toContain("Reading your store's fields");
+    await click(buttonNamed(container, 'Retry'));
+    await settle(() => schema.mock.calls.length === 2);
+    expect(text(container)).not.toContain('could not be read, so products cannot be edited');
+    expect(text(container)).toContain("Reading your store's fields");
+  });
+});
