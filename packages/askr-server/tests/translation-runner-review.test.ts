@@ -313,14 +313,26 @@ describe('the translation runner batches (7)', () => {
 });
 
 describe('the translation runner charges what a call cost (5.8, F1)', () => {
-  it('settles at most the reservation, and stops at its cap', async () => {
+  it('a call that costs more than its estimate is charged in full and logged', async () => {
     const data = await setup(titles(45));
     const provider = translator();
+    const logs: string[] = [];
     await data.runner(provider).enqueueFor(data.owner);
-    await data.runner(provider, { maxUsd: '0.001' }).tick();
+    await data.runner(provider, { maxUsd: '0.001', log: (message) => logs.push(message) }).tick();
+    // Reserved 0.001 (what was left of the cap), charged the full 0.0011, and the cap, now
+    // overspent, stops the second batch.
     expect(provider.asked).toHaveLength(1);
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.001');
-    expect(Number((await data.job())?.cost)).toBe(0.001);
+    expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: CALL_COST, reserved: '0' });
+    const [row] = await data.seeded.db.query<{ id: string; cost: string }>(
+      'select id, cost from translation_jobs',
+    );
+    if (row === undefined) {
+      throw new Error('no job');
+    }
+    expect(new Decimal(row.cost).equals(CALL_COST)).toBe(true);
+    expect(logs).toContain(
+      `translation ${row.id}: a call cost ${CALL_COST} over its 0.001 estimate`,
+    );
   });
 
   it('an answer declined is charged its price and the job fails', async () => {
@@ -357,8 +369,8 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     if (request === undefined) {
       throw new Error('no call');
     }
-    // Worked out apart from the code: UTF-8 bytes of the prompt over 2, rounded up, plus the
-    // 8 000 answer tokens, at 1 USD a million each.
+    // Worked out apart from the code: one token for each UTF-8 byte of the prompt, plus the
+    // 8 000 answer tokens, at 1 USD a million each (input and cache write cost the same here).
     const encoder = new TextEncoder();
     const bytes = [
       ...request.system.map((block) => block.text),
@@ -366,7 +378,7 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
         message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
       ),
     ].reduce((total, part) => total + encoder.encode(part).length, 0);
-    const estimate = new Decimal(Math.ceil(bytes / 2)).plus(8_000).div(1_000_000).toString();
+    const estimate = new Decimal(bytes).plus(8_000).div(1_000_000).toString();
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe(estimate);
     expect(new Decimal(estimate).lessThan('0.2')).toBe(true);
     expect((await data.job())?.status).toBe('failed');

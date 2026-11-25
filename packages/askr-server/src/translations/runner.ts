@@ -283,8 +283,13 @@ export class TranslationRunner {
         throw error;
       }
     } finally {
-      // The call's own price (a failed one's too), never more than its reservation.
+      // The call's own price (a failed one's too), in full even above its estimate.
       const charged = chargeOf(outcome, reserved);
+      if (charged.greaterThan(reserved)) {
+        this.log(
+          `translation ${attempt.jobId}: a call cost ${charged} over its ${reserved} estimate`,
+        );
+      }
       await this.deps.jobs.settle(attempt, charged.toString());
       spending.spent = spending.spent.plus(charged);
     }

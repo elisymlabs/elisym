@@ -56,9 +56,10 @@ const USAGE = {
 };
 
 /**
- * What one extraction call reserves (5.8), worked out apart from the code under test: the UTF-8
- * bytes of its system prompt and text blocks over 2, rounded up, 6 000 tokens an image, at 1 USD a
- * million; plus its 16 000 answer tokens at 1 USD a million.
+ * What one extraction call reserves (5.8), worked out apart from the code under test: one token
+ * for each UTF-8 byte of its system prompt and text blocks, 6 000 tokens an image, at 1 USD a
+ * million (input and cache write cost the same here); plus its 16 000 answer tokens at 1 USD a
+ * million.
  */
 function oneCallEstimate(request: TurnRequest): Decimal {
   const encoder = new TextEncoder();
@@ -68,7 +69,7 @@ function oneCallEstimate(request: TurnRequest): Decimal {
     ...blocks.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
   ].reduce((total, part) => total + encoder.encode(part).length, 0);
   const images = blocks.filter((block) => block.type === 'image').length;
-  const input = Math.ceil(bytes / 2) + images * 6_000;
+  const input = bytes + images * 6_000;
   expect(request.maxTokens).toBe(16_000);
   return new Decimal(input).plus(request.maxTokens).div(1_000_000);
 }
@@ -284,21 +285,32 @@ describe('the import runner charges what a call cost (5.8, F1)', () => {
     expect(charged(new LlmError('unreadable', undefined, new Decimal('0.02')))).toBe('0.02');
     expect(charged(new LlmError('timeout'))).toBe('0.3');
     expect(charged(new Error('socket hang up'))).toBe('0.3');
-    expect(charged(new LlmError('over', undefined, new Decimal('1')))).toBe('0.3');
+    expect(charged(new LlmError('over', undefined, new Decimal('1')))).toBe('1');
     expect(chargeOf({ cost: new Decimal('0.05') }, reserved).toString()).toBe('0.05');
+    expect(chargeOf({ cost: new Decimal('0.75') }, reserved).toString()).toBe('0.75');
   });
 
-  it('a call is charged at most what was reserved for it', async () => {
+  it('a call that costs more than its estimate is charged in full and logged', async () => {
     const data = await setup();
-    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
-    await data
-      .runner(
-        model(() => ({})),
-        { maxUsd: '0.005' },
-      )
-      .tick();
-    expect(await data.view(id)).toMatchObject({ status: 'ready', cost: '0.005' });
-    expect((await data.jobs.used(data.store.owner, NOW)).spent).toBe('0.005');
+    // 151 lines: two calls of at most 150 units; the cap (0.005) is under one call's price.
+    const lines = Array.from({ length: 151 }, (_unused, index) => `Dish ${index}`).join('\n');
+    const { id } = await data.queue({ bytes: text(lines), type: 'text/plain' });
+    const provider = model(() => ({}));
+    const logs: string[] = [];
+    await data.runner(provider, { maxUsd: '0.005', log: (message) => logs.push(message) }).tick();
+    // Reserved 0.005 (what was left of the cap), charged the full 0.011, and the cap, now
+    // overspent, stops the second call.
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({
+      status: 'failed',
+      error: 'budget',
+      cost: CALL_COST,
+    });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({
+      spent: CALL_COST,
+      reserved: '0',
+    });
+    expect(logs).toContain(`import ${id}: a call cost ${CALL_COST} over its 0.005 estimate`);
   });
 
   it('stops at the per-job cap: no call past it', async () => {

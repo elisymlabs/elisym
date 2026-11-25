@@ -35,7 +35,8 @@ export function keepLease(
  * carries; nothing when the provider answered with an HTTP error status and no price (it refused
  * the request before generating: a 401, 429 or 529 is not billed); the whole reservation when the
  * price is not known (a network error or a timeout after the request was sent: the provider may
- * have billed it). Never more than the reservation.
+ * have billed it). A known price is charged in full even when it is above the reservation (the
+ * reservation is an estimate; the budget must hold what was really paid), and the caller logs it.
  */
 export function chargeOf(
   outcome: { cost: Decimal } | { error: unknown },
@@ -49,5 +50,5 @@ export function chargeOf(
   } else if (outcome.error instanceof LlmError && outcome.error.status !== undefined) {
     cost = new Decimal(0);
   }
-  return cost.lessThan(reserved) ? cost : reserved;
+  return cost;
 }

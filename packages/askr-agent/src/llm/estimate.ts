@@ -7,8 +7,11 @@ import type { ContentBlock, ModelPrice, TurnRequest } from './types';
  * (2048 * 2048 / 750 = 5 593): rounded up, so an image never costs more than its estimate.
  */
 export const IMAGE_INPUT_TOKENS = 6_000;
-/** Bytes of prompt text counted as one input token (5.8). */
-const BYTES_PER_TOKEN = 2;
+/**
+ * Bytes of prompt text counted as one input token (5.8): one, a true upper bound (no token is
+ * shorter than a byte), so the estimate never falls below what a provider can bill.
+ */
+const BYTES_PER_TOKEN = 1;
 const MILLION = new Decimal(1_000_000);
 
 function blockText(block: ContentBlock): string {
@@ -29,10 +32,9 @@ function blockText(block: ContentBlock): string {
 }
 
 /**
- * The most input tokens a request can be billed (5.8): every character of its system prompt,
- * messages and tool specs counted as its UTF-8 bytes, 2 bytes a token, rounded up (a token is
- * never shorter than 2 bytes in practice: an ASCII token holds 2 or more letters, a Cyrillic letter
- * is 2 bytes, a CJK one 3), plus `IMAGE_INPUT_TOKENS` for each image.
+ * The most input tokens a request can be billed (5.8): every UTF-8 byte of its system prompt,
+ * messages and tool specs counted as a token (an upper bound for any tokenizer), plus
+ * `IMAGE_INPUT_TOKENS` for each image.
  */
 export function maxInputTokens(
   request: Pick<TurnRequest, 'system' | 'messages' | 'tools'>,
@@ -53,15 +55,19 @@ export function maxInputTokens(
 }
 
 /**
- * What one call can cost at most, in USD, exact (5.8): its most input tokens at the input price
- * plus its `maxTokens` at the output price. A job reserves this per call, not its whole cap.
+ * What one call can cost at most, in USD, exact (5.8): its most input tokens at the dearer of the
+ * input and cache-write prices, plus its `maxTokens` at the output price. A job reserves this per
+ * call, not its whole cap.
  */
 export function estimateTurnCost(
   request: Pick<TurnRequest, 'system' | 'messages' | 'tools' | 'maxTokens'>,
   price: ModelPrice,
 ): Decimal {
+  const input = new Decimal(price.input);
+  const cacheWrite = new Decimal(price.cacheWrite);
+  const inputPrice = cacheWrite.greaterThan(input) ? cacheWrite : input;
   return new Decimal(maxInputTokens(request))
-    .times(price.input)
+    .times(inputPrice)
     .plus(new Decimal(request.maxTokens).times(price.output))
     .div(MILLION);
 }

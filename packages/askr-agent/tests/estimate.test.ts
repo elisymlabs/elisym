@@ -1,4 +1,5 @@
 import { FieldSchemaInputSchema, effectiveFieldSchema } from '@elisym/askr';
+import Decimal from 'decimal.js-light';
 import { describe, expect, it } from 'vitest';
 import { estimateExtractionCost } from '../src/extract';
 import { IMAGE_INPUT_TOKENS, estimateTurnCost, maxInputTokens } from '../src/llm/estimate';
@@ -8,7 +9,7 @@ const PRICE = { input: '3', cachedInput: '0.3', cacheWrite: '3.75', output: '15'
 const SCHEMA = effectiveFieldSchema(FieldSchemaInputSchema.parse({ fields: [] }));
 
 describe('one call estimate (5.8)', () => {
-  it('counts UTF-8 bytes over 2, rounded up, and a fixed amount an image', () => {
+  it('counts every UTF-8 byte as a token, and a fixed amount an image', () => {
     const request = {
       system: [{ text: 'abc' }],
       messages: [
@@ -23,14 +24,29 @@ describe('one call estimate (5.8)', () => {
       ],
       tools: [],
     };
-    // 3 + 6 bytes = 9, over 2 rounded up = 5; the image's base64 is not text.
-    expect(maxInputTokens(request)).toBe(5 + IMAGE_INPUT_TOKENS);
+    // 'abc' is 3 bytes, the three Cyrillic letters 2 bytes each: 9 tokens; the image's base64 is
+    // not text.
+    expect(maxInputTokens(request)).toBe(9 + IMAGE_INPUT_TOKENS);
   });
 
-  it('prices the most input tokens and max_tokens, exactly', () => {
+  it('prices the most input tokens at the cache-write price when it is dearer, and max_tokens', () => {
     const request = { system: [{ text: 'ab' }], messages: [], tools: [], maxTokens: 1_000 };
-    // 1 token at 3 USD a million plus 1 000 at 15.
-    expect(estimateTurnCost(request, PRICE).toString()).toBe('0.015003');
+    // 2 tokens at 3.75 USD a million (cache write, dearer than input 3) plus 1 000 at 15.
+    const expected = new Decimal(2)
+      .times('3.75')
+      .plus(new Decimal(1_000).times('15'))
+      .div(1_000_000);
+    expect(expected.toString()).toBe('0.0150075');
+    expect(estimateTurnCost(request, PRICE).toString()).toBe(expected.toString());
+  });
+
+  it('prices the most input tokens at the input price when cache write is cheaper', () => {
+    const request = { system: [{ text: 'ab' }], messages: [], tools: [], maxTokens: 1_000 };
+    const price = { input: '3', cachedInput: '0.3', cacheWrite: '2', output: '15' };
+    // 2 tokens at 3 USD a million plus 1 000 at 15.
+    const expected = new Decimal(2).times('3').plus(new Decimal(1_000).times('15')).div(1_000_000);
+    expect(expected.toString()).toBe('0.015006');
+    expect(estimateTurnCost(request, price).toString()).toBe(expected.toString());
   });
 
   it('an extraction reserves its 16 000 answer tokens, and an image more than its text', () => {

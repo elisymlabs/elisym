@@ -252,7 +252,7 @@ export class ImportRunner {
    * One model call within the job's cap and the store's job budget (5.8): it reserves what this
    * one call can cost at most (`estimateExtractionCost`), capped by what is left of the job's cap,
    * and is refused only when that does not fit the store's job budget. Its items; what it charged
-   * (its price, at most the reservation) is added to `tally.spent`, a failed call's too.
+   * (its price, in full even above the reservation) is added to `tally.spent`, a failed call's too.
    */
   private async extractOne(
     model: ImportModel,
@@ -304,6 +304,9 @@ export class ImportRunner {
       throw error;
     } finally {
       const charged = chargeOf(outcome, reserved);
+      if (charged.greaterThan(reserved)) {
+        this.log(`import ${attempt.jobId}: a call cost ${charged} over its ${reserved} estimate`);
+      }
       await this.deps.jobs.settle(attempt, charged.toString());
       tally.spent = tally.spent.plus(charged);
     }
