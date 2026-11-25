@@ -1314,19 +1314,22 @@ export function createAdminApi(
       }
       let action: ImportAction | undefined = planned[index];
       const manualD = manualIds[index];
-      if (choice?.match === null && row.item.d === undefined) {
-        // A row made new by hand always takes this import row's own id, whatever the plan says:
-        // listed already, it is this row's earlier write (a retried Apply) and is updated in
-        // place; not listed, it is created under it. Never the plan's id: on a retry the plan
-        // could pair the row with the product its first Apply created, and a new one would
-        // follow. A row that states its own id keeps it, as planned: null changes nothing there.
-        if (manualD !== undefined) {
-          action = listings.items.has(manualD)
-            ? { kind: 'update', d: manualD }
-            : { kind: 'new', d: manualD };
-        }
-      } else if (typeof choice?.match === 'string') {
+      if (typeof choice?.match === 'string') {
+        // Only an explicit match picks another product.
         action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;
+      } else if (row.item.d === undefined && manualD !== undefined) {
+        // This import row's own id, listed already, is the row's earlier write (an Apply made it
+        // new by hand): the row always updates it, whether the merchant chose new again (null)
+        // or the choice was lost (undefined, a reload during publishing then a failed sync).
+        // Never the plan's id: the plan could pair the row with another product, which would be
+        // overwritten while a second copy of the row's data stays listed. Made new by hand and
+        // not listed, it is created under that id. A row that states its own id keeps it, as
+        // planned: null changes nothing there.
+        if (listings.items.has(manualD)) {
+          action = { kind: 'update', d: manualD };
+        } else if (choice?.match === null) {
+          action = { kind: 'new', d: manualD };
+        }
       }
       if (action === undefined) {
         problems.push({ index, error: 'no_such_product' });

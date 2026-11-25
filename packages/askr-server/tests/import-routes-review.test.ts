@@ -447,9 +447,10 @@ describe('reviewing and applying an import (5.4)', () => {
     expect((await apply([{ index: 0, match: null }])).body).toEqual({
       diff: { created: [planned], updated: [fresh], hidden: [], unchanged: [] },
     });
-    // As planned, without row 0 made new again: row 0 updates latte, row 1 is new.
+    // With the default choice too (the choice lost to a reload), row 0 updates its own product,
+    // never latte; row 1 is new (round 9).
     expect((await apply([])).body).toEqual({
-      diff: { created: [planned], updated: ['latte'], hidden: [], unchanged: [] },
+      diff: { created: [planned], updated: [fresh], hidden: [], unchanged: [] },
     });
     // Another row matched by hand to row 0's product writes it twice.
     expect(
@@ -613,6 +614,34 @@ describe('reviewing and applying an import (5.4)', () => {
     listing({ d: 'x-1', title: 'Latte' });
     expect(await apply()).toEqual({
       diff: { created: [], updated: ['x-1'], hidden: [], unchanged: [] },
+    });
+  });
+
+  it('a row whose earlier write is listed updates it with the default choice too: a reload during publishing, then a failed sync (round 9)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte', createdAt: NOW - 40 });
+    const id = await ready([row('Latte')]);
+    const fresh = await manualImportItemD(id, 0);
+    const apply = async (rows: unknown[]) =>
+      (await call('POST', `/v1/admin/imports/${id}/apply`, { rows, dryRun: true })).body;
+    // The merchant made the row new; the Apply published it, then the page was reloaded while
+    // it published (the choice is lost) and the sync failed.
+    expect(await apply([{ index: 0, match: null }])).toEqual({
+      diff: { created: [fresh], updated: [], hidden: [], unchanged: [] },
+    });
+    listing({ d: fresh, title: 'Latte', createdAt: NOW - 10 });
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
+      { kind: 'update', d: 'latte', manual: fresh },
+    ]);
+    // Apply with the default choice, the row named or not: the row's own product, never latte.
+    for (const rows of [[], [{ index: 0 }], [{ index: 0, match: null }]]) {
+      expect(await apply(rows), JSON.stringify(rows)).toEqual({
+        diff: { created: [], updated: [fresh], hidden: [], unchanged: [] },
+      });
+    }
+    // Only a match picked by hand updates another product.
+    expect(await apply([{ index: 0, match: 'latte' }])).toEqual({
+      diff: { created: [], updated: ['latte'], hidden: [], unchanged: [] },
     });
   });
 

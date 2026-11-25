@@ -121,21 +121,28 @@ function rowProblemsOf(failure: unknown): Record<number, string> {
 }
 
 /**
- * The product a row not skipped writes, as the server's Apply decides it: the one picked, or the
- * plan's. A row made new by hand always takes an id of its own: the product an earlier Apply of
- * this import wrote under it (`manual`, listed), or a new one made from the import and the row's
- * place in it, that no other row can name (undefined here). A row stating its own id keeps it,
- * made new by hand or not.
+ * The product a row not skipped writes, as the server's Apply decides it: the one picked by hand,
+ * else the product an earlier Apply of this import wrote for the row (`manual`, listed), made new
+ * by hand or with the choice lost (a reload during publishing), else the plan's. A row made new
+ * by hand with no such product takes a new id made from the import and the row's place in it,
+ * that no other row can name (undefined here). A row stating its own id keeps it, made new by
+ * hand or not.
  */
 function writtenBy(
   choice: RowChoice,
   planned: ImportPlanRow | undefined,
   stated: boolean,
 ): string | undefined {
-  if (choice.match !== null || stated) {
-    return choice.match ?? planned?.d;
+  if (typeof choice.match === 'string') {
+    return choice.match;
   }
-  return planned?.manual;
+  if (stated) {
+    return planned?.d;
+  }
+  if (planned?.manual !== undefined) {
+    return planned.manual;
+  }
+  return choice.match === null ? undefined : planned?.d;
 }
 
 /**
@@ -166,6 +173,24 @@ export function rowsTwice(
     }
   }
   return twice;
+}
+
+/**
+ * The products Apply writes (`writtenBy`, rows not skipped), so a replace does not count them as
+ * hidden: a row made new by hand writes only the product an earlier Apply of this import wrote
+ * for it, and a row stating its own id writes that one.
+ */
+export function productsWritten(
+  choices: readonly RowChoice[],
+  plan: readonly ImportPlanRow[],
+  rows: readonly DraftRow[],
+): Set<string> {
+  return new Set(
+    choices.flatMap((choice, index) => {
+      const target = writtenBy(choice, plan[index], rows[index]?.item.d !== undefined);
+      return choice.skip || target === undefined ? [] : [target];
+    }),
+  );
 }
 
 function isGone(failure: unknown): boolean {
@@ -475,14 +500,7 @@ export function ImportPanel({
   };
   const waiting = view?.status === 'queued' || view?.status === 'running';
   const draft = view?.status === 'ready' ? view.draft : null;
-  // The products Apply writes, so a replace does not hide them: a row made new by hand writes
-  // only the product an earlier Apply of this import wrote for it.
-  const updates = new Set(
-    choices.flatMap((choice, index) => {
-      const target = writtenBy(choice, view?.plan[index], draftRows[index]?.item.d !== undefined);
-      return choice.skip || target === undefined ? [] : [target];
-    }),
-  );
+  const updates = productsWritten(choices, view?.plan ?? [], draftRows);
   const hidden = products.filter(
     (product) => product.visibility !== 'hidden' && !updates.has(product.d),
   ).length;

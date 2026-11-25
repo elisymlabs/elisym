@@ -2,6 +2,7 @@ import {
   type LlmProvider,
   type ModelPrice,
   type StoreCatalog,
+  maskNumbers,
   translateStrings,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
@@ -14,7 +15,7 @@ import {
 } from '../state/translations';
 import { catalogStrings } from './strings';
 
-/** Strings and characters per translation call. */
+/** Strings and characters per translation call: characters as sent, numbers as placeholders. */
 const STRINGS_PER_CALL = 40;
 const CHARS_PER_CALL = 12_000;
 const POLL_MS = 5_000;
@@ -155,14 +156,15 @@ export class TranslationRunner {
         const batch: { id: string; text: string }[] = [];
         let chars = 0;
         for (const [hash, text] of missing) {
+          const sent = maskNumbers(text).text.length;
           if (
             batch.length >= STRINGS_PER_CALL ||
-            (batch.length > 0 && chars + text.length > CHARS_PER_CALL)
+            (batch.length > 0 && chars + sent > CHARS_PER_CALL)
           ) {
             break;
           }
           batch.push({ id: hash, text });
-          chars += text.length;
+          chars += sent;
         }
         const room = new Decimal(model.maxUsd).minus(spent);
         const now = this.now();
@@ -193,7 +195,7 @@ export class TranslationRunner {
           for (const [hash, text] of result.texts) {
             texts.set(hash, text);
           }
-          // A string whose answer changed a number keeps its source text in this language: it is
+          // A string whose answer lost or invented a number keeps its source text in this language: it is
           // recorded as its own translation, so it is never asked (and paid for) again (7).
           for (const hash of result.keptSource) {
             const source = batch.find((entry) => entry.id === hash);

@@ -96,8 +96,11 @@ export function ImportReviewRow({
   const planned = plan?.kind === 'update' ? plan.d : undefined;
   // A row stating its own id keeps it: Apply never makes it new by hand (5.4).
   const stated = item.d !== undefined;
-  // Made new by hand, a row updates only the product an earlier Apply of this import wrote for it.
-  const madeNew = choice.match === null && !stated;
+  // Made new by hand, a row updates only the product an earlier Apply of this import wrote for it;
+  // so does a row whose choice was lost (a reload during publishing) once that product is listed.
+  const madeNew =
+    !stated &&
+    (choice.match === null || (choice.match === undefined && plan?.manual !== undefined));
   const target = madeNew ? plan?.manual : (choice.match ?? planned);
   // "Make it new" goes back to the plan where the plan already makes the row new (and no earlier
   // Apply made it new by hand), or keeps the row's stated id: the plan's id is kept, and a retry

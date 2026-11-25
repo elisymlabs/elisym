@@ -2,7 +2,7 @@
 import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ImportPanel, rowsTwice } from '../src/components/ImportPanel';
+import { ImportPanel, productsWritten, rowsTwice } from '../src/components/ImportPanel';
 import type { RowChoice } from '../src/components/ImportReviewRow';
 import { ApiError } from '../src/lib/api';
 import {
@@ -860,6 +860,43 @@ describe('the import panel after a reload and around Apply (round 3)', () => {
     expect(applied[0]?.rows[1]).not.toHaveProperty('match');
   });
 
+  it('a reload during publishing, then a failed sync: a row whose earlier write is listed updates it, not the plan product (round 9)', async () => {
+    // Read during publishing, the plan names no earlier write yet: row 0's choice stays as
+    // planned. The sync then fails having published row 0's product made new (Tea stands for
+    // it): the plan read again names it, and pairs the row with Latte by title.
+    let reads = 0;
+    const { api, applied } = fake([importView()], {
+      import: async () => {
+        reads += 1;
+        return reads === 1
+          ? importView({ lastApply: 'running' })
+          : importView({
+              lastApply: 'failed',
+              plan: [
+                { kind: 'update', d: 'latte', manual: 'tea' },
+                { kind: 'new', d: 'imp-scone' },
+              ],
+            });
+      },
+      applyImport: async (_id: string, rows: ApplyRow[], replace: boolean) => {
+        applied.push({ rows, replace });
+        return { started: true, syncId: SYNC_ID };
+      },
+    });
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api, { readSync: async () => syncOf('failed', 'any-sync') });
+    await settle(() => textOf(container).includes('Publishing failed: apply again.'));
+    expect(textOf(container)).toContain('Updates Tea');
+    expect(textOf(container)).not.toContain('Updates Latte');
+    expect(textOf(container)).not.toContain('Make it new');
+    // Tea is written, Latte is not: a replace would hide Latte.
+    expect(textOf(container)).toContain('hides 1 product not in this import');
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => applied.length > 0);
+    // The default choice goes as it is: the server updates Tea for it (round 9).
+    expect(applied[0]?.rows[0]).not.toHaveProperty('match');
+  });
+
   it('a ready read with no Apply shows neither (F2)', async () => {
     const { api } = fake([importView()]);
     const container = await readyPanel(api);
@@ -1119,8 +1156,10 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
     expect([
       ...rowsTwice([choice({ match: 'imp-m' }), choice({ match: null })], later, rowsOf(2)),
     ]).toEqual([1]);
-    // Not made new, the row writes the plan's product: no clash.
-    expect([...rowsTwice([choice(), choice({ match: 'imp-m' })], planned, rowsOf(2))]).toEqual([]);
+    // With its choice lost (a reload during publishing), the row still writes its earlier
+    // product, never the plan's: a clash (round 9).
+    expect([...rowsTwice([choice(), choice({ match: 'imp-m' })], planned, rowsOf(2))]).toEqual([1]);
+    expect([...rowsTwice([choice(), choice({ match: 'latte' })], planned, rowsOf(2))]).toEqual([]);
   });
 
   it('a row made new by hand never clashes with a row matched to the product it was paired with', () => {
@@ -1131,6 +1170,38 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
     expect([
       ...rowsTwice([choice({ match: null }), choice({ match: 'latte' })], planned, rowsOf(2)),
     ]).toEqual([]);
+  });
+});
+
+describe('the products Apply writes, so a replace does not hide them (T-b)', () => {
+  const rows: DraftRow[] = [LATTE_ROW, { ...SCONE_ROW, item: { ...SCONE_ROW.item, d: 'tea' } }];
+  const plan: ImportPlanRow[] = [
+    { kind: 'update', d: 'latte' },
+    { kind: 'update', d: 'tea' },
+  ];
+
+  it('a row stating its own id writes it, made new by hand or not', () => {
+    expect([...productsWritten([choice(), choice({ match: null })], plan, rows)]).toEqual([
+      'latte',
+      'tea',
+    ]);
+    // Made new by hand, a row stating no id writes a new product: no listed one.
+    expect([...productsWritten([choice({ match: null }), choice()], plan, rows)]).toEqual(['tea']);
+    expect([...productsWritten([choice({ skip: true }), choice()], plan, rows)]).toEqual(['tea']);
+  });
+
+  it('a row whose earlier write is listed writes it, its choice made new or lost (round 9)', () => {
+    const manual: ImportPlanRow[] = [
+      { kind: 'update', d: 'latte', manual: 'imp-m' },
+      { kind: 'update', d: 'tea' },
+    ];
+    for (const lost of [choice(), choice({ match: null })]) {
+      expect([...productsWritten([lost, choice()], manual, rows)]).toEqual(['imp-m', 'tea']);
+    }
+    expect([...productsWritten([choice({ match: 'latte' }), choice()], manual, rows)]).toEqual([
+      'latte',
+      'tea',
+    ]);
   });
 });
 

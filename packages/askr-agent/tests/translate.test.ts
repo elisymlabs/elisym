@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
-import { translateStrings } from '../src/translate';
+import { maskNumbers, translateStrings, unmaskNumbers } from '../src/translate';
 
 const PRICE = { input: '1', cachedInput: '0.1', cacheWrite: '1', output: '2' };
 
@@ -43,19 +43,17 @@ describe('translateStrings (7)', () => {
     expect(result.cost.toString()).toBe('0.002');
     const asked = JSON.stringify(provider.requests[0]?.messages);
     expect(asked).toContain('From en to de');
-    expect(provider.requests[0]?.system[0]?.text).toContain('Never change numbers, prices');
+    expect(provider.requests[0]?.system[0]?.text).toContain('Never change prices');
   });
 
-  it('drops a translation whose numbers differ from the source: they stay as written', async () => {
+  it('sends each number as a placeholder and puts it back verbatim', async () => {
     const provider = stub(
       JSON.stringify({
         translations: {
-          sugar: '50 g Zucker',
-          tea: '2 Tees, 0,5 l',
-          swap: '3 x 2',
-          kept: '5 g Zucker',
+          sugar: '⟦1⟧ g Zucker',
+          tea: '⟦1⟧ Tees, ⟦2⟧ l',
+          bake: 'Bei ⟦2⟧ °C ⟦1⟧ Min. backen',
           none: 'Suppe',
-          lost: 'Zwei Tees',
         },
       }),
     );
@@ -65,159 +63,167 @@ describe('translateStrings (7)', () => {
       sources: [
         { id: 'sugar', text: '5 g sugar' },
         { id: 'tea', text: '2 teas, 0.5 l' },
-        { id: 'swap', text: '2 x 3' },
-        { id: 'kept', text: '5 g sugar' },
+        { id: 'bake', text: 'Bake 20 min at 180 °C' },
         { id: 'none', text: 'Soup' },
-        { id: 'lost', text: '2 teas' },
       ],
       from: 'en',
       to: 'de',
     });
-    // Order is free: "2 x 3" may become "3 x 2".
+    const asked = provider.requests[0]?.messages[0]?.content[0];
+    const prompt = asked?.type === 'text' ? asked.text : '';
+    expect(JSON.parse(prompt.slice(prompt.indexOf('{')))).toEqual({
+      sugar: '⟦1⟧ g sugar',
+      tea: '⟦1⟧ teas, ⟦2⟧ l',
+      bake: 'Bake ⟦1⟧ min at ⟦2⟧ °C',
+      none: 'Soup',
+    });
+    expect(provider.requests[0]?.system[0]?.text).toContain(
+      'Copy each placeholder exactly as written, each exactly once',
+    );
+    // The numbers come back as the source wrote them ("0.5", not "0,5"), in the order the
+    // translation put them.
     expect([...result.texts]).toEqual([
-      ['tea', '2 Tees, 0,5 l'],
-      ['swap', '3 x 2'],
-      ['kept', '5 g Zucker'],
+      ['sugar', '5 g Zucker'],
+      ['tea', '2 Tees, 0.5 l'],
+      ['bake', 'Bei 180 °C 20 Min. backen'],
       ['none', 'Suppe'],
     ]);
+    expect([...result.keptSource]).toEqual([]);
   });
 
-  it('compares numbers as a multiset of values in any script, units unchecked', async () => {
-    /** Source, translation, whether it is kept, and the target language (de unless named). */
-    const cases: [string, string, boolean, string?][] = [
-      ['5 g sugar', '５ g Zucker', true],
-      ['5 g sugar', '٥ g سكر', true],
-      ['250 ml', '۲۵۰ ml', true],
-      ['250 ml', '٢٥١ ml', false],
-      ['5', '6', false],
-      ['5', '5 5', false],
-      ['5 5', '5', false],
-      ['20 g', '20 g, 20 g', false],
-      // Whole numbers are compared, never their digits.
-      ['12', '21', false],
-      ['12 items', '1 2 Artikel', false],
-      ['१२ items', '12 Artikel', true],
-      ['05 x', '5 x', true],
-      ['Serves 2 to 4', 'Para 2 a 4', true],
-      ['2 for $5', '2 por $5', true],
-      ['7 días', '7 days', true],
-      // Units are written as the target language writes them (round 6 B).
-      ['50% off', '%50 indirim', true, 'tr'],
-      ['50% off', '%50 deskontua', true, 'eu'],
-      ['250 ml bottle', '250-ml-Flasche', true],
-      ['2 lbs', '2 lb', true],
-      ['20°C', '20° C', true],
-      ['20 cm x 30 cm', '20 x 30 cm', true],
-      ['250 g flour', '250 г муки', true, 'ru'],
-      ['5 oz', '5 オンス', true, 'ja'],
-      // Numbers may move (round 6 B).
-      ['Bake 20 min at 180 °C', 'Bei 180 °C 20 Min. backen', true],
-      ['Bake 20 min at 180 °C', '180 °Cで20分焼きます', true, 'ja'],
-      ['Bake 20 min at 180 °C', 'Bei 180 °C 25 Min. backen', false],
-      // Thousands groups are one number.
-      ['1,000 pieces', '1000 Stück', true],
-      ['1,000 pieces', '1.000 Stück', true],
-      ['1,000', '1.000', true],
-      ['1,000', '1000', true],
-      ['1,000 pieces', '1 000 Stück', true],
-      ['1,000,000', '1.000.000', true],
-      ["1'000", '1000', true],
-      ['1,000 pieces', '1,001 Stück', false],
-      ['1’000', "1'000", true],
-      ['1,250 items', '١٬٢٥٠ عنصر', true, 'ar'],
-      // A decimal number is one token: integer part and fraction (round 7 F1, F2).
-      ['2.5 kg', '2,5 kg', true],
-      ['2.50', '2.5', true],
-      ['2.5 kg', '2,6 kg', false],
-      ['$1.05', '$1.5', false],
-      ['0.05%', '0.5%', false],
-      ['2.05 m', '2.5 m', false],
-      ['0.125 kg', '125 kg', false],
-      // A thousands group follows at most three digits: "1234.567" is a decimal number.
-      ['1234.567 g', '1234567 g', false],
-      ['1234.567 g', '1234,567 g', true],
-      ['1.5 kg', '5.1 kg', false],
-      ['0.5 l', '5.0 l', false],
-      ['1.5 kg for 3 €', '3.5 kg for 1 €', false],
-      ['1.5 kg for 3 €', 'für 3 € 1,5 kg', true],
-      ['11/25/2026', '25.11.2026', true],
-      ['11/25/2026', '25.11.2027', false],
-      // NFKC: a vulgar fraction is its ASCII digits.
-      ['½ l', '1/2 l', true],
-      // A superscript digit right after a letter is a unit's power, not a number (round 8 F6).
-      ['20 m²', '20 кв. м', true, 'ru'],
-      ['500 cm³', '500 куб. см', true, 'ru'],
-      ['20 m²', '21 кв. м', false, 'ru'],
-      // A known limit: "m2" written in ASCII reads as the number 2.
-      ['20 m²', '20 m2', false],
-      // A superscript digit after a space or a digit is still a number.
-      ['x ²', 'x 2', true],
-      // A known limit: a number written another way is refused, and the string stays as written.
-      ['½ l', '0,5 l', false],
-      // NFKC: a mathematical digit is its ASCII value.
-      ['\u{1D7D3} oz', '5 oz', true],
-      // Pao and Eastern Pwo Karen digits run on with no gap: each still counts 0 to 9.
-      ['\u{116D1} kg', '1 kg', true],
-      ['\u{116DB} kg', '1 kg', true],
-      ['\u{116DB} kg', '11 kg', false],
-      // The Arabic decimal separator (round 8 F3).
-      ['12.5 kg', '١٢٫٥ كغ', true, 'ar'],
-      ['12.5 kg', '۱۲٫۵ کیلوگرم', true, 'fa'],
-      ['12.5 kg', '١٢٫٦ كغ', false, 'ar'],
-      ['12.5 kg', '١٢٥ كغ', false, 'ar'],
-      ['1,234.5', '١٬٢٣٤٫٥', true, 'ar'],
-      ['3.5%', '٪٣٫٥', true, 'ar'],
-      // A space in the source parts two numbers; the translation may group by a space or
-      // not, but never merges two of the source's numbers into one (round 8 F4).
-      ['Pack of 24 330 ml cans', '24 Dosen à 330 ml', true],
-      ['Box of 12 250 ml bottles', 'Karton mit 12 Flaschen à 250 ml', true],
-      ['6 100 g bars', '6 Riegel à 100 g', true],
-      ['6 330 ml', '6 330 ml', true],
-      ['6 330 ml', '6330 ml', false],
-      ['6 330 ml', '6,330 ml', false],
-      ['6330 ml', '6 330 ml', true, 'fr'],
-      ['6,330 ml', '6 330 ml', true, 'fr'],
-      ['6 330 ml', '6 331 ml', false],
-      // A known limit: a source grouping thousands by a space, a no-break one too, keeps only a translation
-      // that does so too.
-      ['1 000 pièces', '1 000 Stück', true],
-      ['1 000 pièces', '1000 Stück', false],
-      ['1\u202f000 pièces', '1000 Stück', false],
-      // A leading decimal separator after the start, a space or a currency sign (round 8 F5).
-      ['$.99', '$99', false],
-      ['.5 oz', '5 oz', false],
-      ['$.99', '0,99 $', true],
-      ['.75 l', '0,75 l', true],
-      ['Only ,5 l', 'Nur 0,5 l', true],
-      ['No.5', 'Nr. 5', true],
-      ['No.5', 'Nr. 0,5', false],
-      // A thousands group is exactly three digits, no fourth (round 8 T4).
-      ['1,0005', '1.0005', true],
-      ['1.2345 kg', '1234 5 kg', false],
-      // Dotted parts are whole numbers, leading zeros dropped (round 8 T11).
-      ['01.12.2026', '12/1/2026', true],
-      // Native digits with a fraction or more parts (round 8 T19, T20).
-      ['12.5 kg', '१२.५ किग्रा', true, 'hi'],
-      ['12.5 kg', '๑๒.๕ กก.', true, 'th'],
-      ['12.5 kg', '๑๒.๖ กก.', false, 'th'],
-      ['25.11.2026', '२५.११.२०२६', true, 'hi'],
-      ['25.11.2026', '๒๕.๑๑.๒๕๖๙', false, 'th'],
-      // NFKC: full-width digits are their ASCII values (F9).
-      ['12 items', '１２ Artikel', true],
-      ['12 items', '１３ Artikel', false],
+  it('refuses a missing, repeated, invented or broken placeholder, and a stray bracket', async () => {
+    /** The translation of "Bake 20 min at 180 °C", and whether it is kept. */
+    const cases: [string, boolean][] = [
+      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen', true],
+      ['⟦1⟧ Min. backen', false],
+      ['Bei 180 °C 20 Min. backen', false],
+      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen, ⟦1⟧ Min.', false],
+      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen ⟦3⟧', false],
+      ['Bei ⟦2⟧ °C ⟦01⟧ Min. backen', false],
+      ['Bei ⟦2⟧ °C ⟦ 1 ⟧ Min. backen', false],
+      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen ⟦', false],
+      ['Bei ⟦2⟧ °C ⟦١⟧ Min. backen', false],
     ];
-    for (const [index, [source, translated, kept, to = 'de']] of cases.entries()) {
+    for (const [index, [translated, kept]] of cases.entries()) {
       const result = await translateStrings({
-        provider: stub(JSON.stringify({ translations: { [`t${index}`]: translated } })),
+        provider: stub(JSON.stringify({ translations: { t: translated } })),
         price: PRICE,
-        sources: [{ id: `t${index}`, text: source }],
+        sources: [{ id: 't', text: 'Bake 20 min at 180 °C' }],
         from: 'en',
-        to,
+        to: 'de',
       });
-      expect(result.texts.has(`t${index}`), `${source} -> ${translated} (${to})`).toBe(kept);
+      expect(result.texts.has('t'), `${index}: ${translated}`).toBe(kept);
+      expect(result.keptSource.has('t'), `${index}: ${translated}`).toBe(!kept);
+    }
+    // A string with no number: any placeholder in its answer is invented.
+    const plain = await translateStrings({
+      provider: stub(JSON.stringify({ translations: { t: 'Suppe ⟦1⟧' } })),
+      price: PRICE,
+      sources: [{ id: 't', text: 'Soup' }],
+      from: 'en',
+      to: 'de',
+    });
+    expect([...plain.keptSource]).toEqual(['t']);
+  });
+
+  it('never sends a source holding a placeholder bracket: it keeps its source text', async () => {
+    const provider = stub(JSON.stringify({ translations: { b: 'Suppe' } }));
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [
+        { id: 'a', text: 'Tea ⟦1⟧' },
+        { id: 'b', text: 'Soup' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    expect(JSON.stringify(provider.requests[0]?.messages)).not.toContain('Tea');
+    expect([...result.texts]).toEqual([['b', 'Suppe']]);
+    expect([...result.keptSource]).toEqual(['a']);
+    // With nothing left to send, no call is made and nothing is paid.
+    const none = stub('unused');
+    const alone = await translateStrings({
+      provider: none,
+      price: PRICE,
+      sources: [{ id: 'a', text: '⟧' }],
+      from: 'en',
+      to: 'de',
+    });
+    expect(none.requests).toHaveLength(0);
+    expect([...alone.keptSource]).toEqual(['a']);
+    expect(alone.cost.toString()).toBe('0');
+  });
+
+  it('checks the length of an answer against its source as sent', async () => {
+    // "1 2 3" is sent as "⟦1⟧ ⟦2⟧ ⟦3⟧": a translation as long as that is not too long.
+    const source = Array.from({ length: 30 }, (_unused, index) => String(index % 10)).join(' ');
+    const masked = maskNumbers(source).text;
+    const result = await translateStrings({
+      provider: stub(JSON.stringify({ translations: { t: `${masked}${'x'.repeat(100)}` } })),
+      price: PRICE,
+      sources: [{ id: 't', text: source }],
+      from: 'en',
+      to: 'de',
+    });
+    expect(result.texts.get('t')).toBe(`${source}${'x'.repeat(100)}`);
+  });
+});
+
+describe('maskNumbers (7)', () => {
+  it('replaces each number token by a placeholder, in order, keeping its text', () => {
+    /** Source, its masked text, and its number tokens. */
+    const cases: [string, string, string[]][] = [
+      ['(.5 oz)', '(⟦1⟧ oz)', ['.5']],
+      ['$.99', '$⟦1⟧', ['.99']],
+      ['Only ,5 l', 'Only ⟦1⟧ l', [',5']],
+      ['No.5', 'No.⟦1⟧', ['5']],
+      ['1,000.50 €', '⟦1⟧ €', ['1,000.50']],
+      ["1'000 and 1’000", '⟦1⟧ and ⟦2⟧', ["1'000", '1’000']],
+      ['١٢٫٥ كغ', '⟦1⟧ كغ', ['١٢٫٥']],
+      ['١٬٢٣٤٫٥', '⟦1⟧', ['١٬٢٣٤٫٥']],
+      ['24 330 ml', '⟦1⟧ ⟦2⟧ ml', ['24', '330']],
+      ['1 050 g', '⟦1⟧ ⟦2⟧ g', ['1', '050']],
+      ['25.11.2026', '⟦1⟧', ['25.11.2026']],
+      ['2 x 3', '⟦1⟧ x ⟦2⟧', ['2', '3']],
+      ['१२ items', '⟦1⟧ items', ['१२']],
+      ['１２ Artikel', '⟦1⟧ Artikel', ['１２']],
+      // A separator not followed by a digit ends the token.
+      ['2, 4 or 6.', '⟦1⟧, ⟦2⟧ or ⟦3⟧.', ['2', '4', '6']],
+      // A second separator starts a leading-point token: restored verbatim all the same.
+      ['1..5', '⟦1⟧.⟦2⟧', ['1', '.5']],
+      // Superscript digits and vulgar fractions are not decimal digits: they stay text.
+      ['20 m²', '⟦1⟧ m²', ['20']],
+      ['½ l', '½ l', []],
+      // Digits right after a cased letter are part of a word, a code.
+      ['B12, 5G, m2, XL42', 'B12, ⟦1⟧G, m2, XL42', ['5']],
+      ['Vitamin B12', 'Vitamin B12', []],
+      // Digits before a letter or after an uncased letter are a number.
+      ['20g, 500ml', '⟦1⟧g, ⟦2⟧ml', ['20', '500']],
+      ['約5個', '約⟦1⟧個', ['5']],
+      ['-18 °C', '-⟦1⟧ °C', ['18']],
+      ['Soup', 'Soup', []],
+    ];
+    for (const [source, text, numbers] of cases) {
+      expect(maskNumbers(source), source).toEqual({ text, numbers });
     }
   });
 
+  it('puts the numbers back in any order, only when each placeholder appears once', () => {
+    const { text, numbers } = maskNumbers('Bake 20 min at 180 °C');
+    expect(text).toBe('Bake ⟦1⟧ min at ⟦2⟧ °C');
+    expect(unmaskNumbers('Bei ⟦2⟧ °C ⟦1⟧ Min. backen', numbers)).toBe('Bei 180 °C 20 Min. backen');
+    expect(unmaskNumbers('⟦1⟧ Min.', numbers)).toBeUndefined();
+    expect(unmaskNumbers('⟦1⟧ ⟦1⟧ ⟦2⟧', numbers)).toBeUndefined();
+    expect(unmaskNumbers('⟦1⟧ ⟦2⟧ ⟦3⟧', numbers)).toBeUndefined();
+    expect(unmaskNumbers('⟦1⟧ ⟦2⟧ ⟧', numbers)).toBeUndefined();
+    // A leading point stays as the source wrote it: never "5 oz" for ".5 oz".
+    const point = maskNumbers('(.5 oz)');
+    expect(unmaskNumbers('(⟦1⟧ Unzen)', point.numbers)).toBe('(.5 Unzen)');
+  });
+});
+
+describe('translateStrings, kept source (7)', () => {
   it('lists answers rejected for their numbers as kept in the source language', async () => {
     const provider = stub(
       JSON.stringify({ translations: { a: '6 oz Tee', b: 'Suppe', c: 'x'.repeat(500) } }),
