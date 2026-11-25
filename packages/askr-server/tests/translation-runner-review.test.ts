@@ -407,6 +407,35 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
   });
 
+  it('a cut batch halves only the strings it sent: never-sent ones keep their source text once (round 12 F1)', async () => {
+    const heavy = Array.from({ length: 2_048 }, () => '2').join(' ');
+    const data = await setup([
+      itemFor('a', 'Endless', heavy),
+      itemFor('b', 'Box \u27e67\u27e7', ''),
+    ]);
+    const provider = translator((asked) =>
+      Object.values(asked).includes('Endless') ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    // One call: "Endless" alone was cut, so it is not asked (and charged) again as a half.
+    expect(provider.asked).toEqual([['Endless']]);
+    const hashes = [contentHash('Endless'), contentHash(heavy), contentHash('Box \u27e67\u27e7')];
+    expect(await data.translations.lookup(data.owner, 'de', hashes)).toEqual(
+      new Map([
+        [contentHash('Endless'), 'Endless'],
+        [contentHash(heavy), heavy],
+        [contentHash('Box \u27e67\u27e7'), 'Box \u27e67\u27e7'],
+      ]),
+    );
+    const listing = await data.translations.listing(data.owner, 'de');
+    expect(listing).toHaveLength(3);
+    expect(listing.every((entry) => entry.keptSource === true)).toBe(true);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect((await data.job())?.status).toBe('done');
+    expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
+  });
+
   it('a single string cut alone keeps its source text too', async () => {
     const data = await setup([itemFor('a', 'Soup', '')]);
     const provider = translator(() => ({ stopReason: 'length' }));
@@ -548,6 +577,28 @@ describe('the translation runner and its lease (7, R7, F7)', () => {
     expect(provider.asked).toHaveLength(1);
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
     expect(await data.translations.translated(data.owner, 'de')).toEqual(new Set());
+  });
+
+  it('a lease found lost during a half stops the split before its next half (round 12 F2)', async () => {
+    const data = await setup(titles(4));
+    const original = data.translations.renew.bind(data.translations);
+    const provider = translator(async (asked) => {
+      if (Object.keys(asked).length > 2) {
+        return { stopReason: 'max_tokens' };
+      }
+      // During the first half, the renewals find the lease gone; the check before a call (no
+      // onHeld) still passes, so only the runner's own check stops the second half.
+      data.translations.renew = async (job, holder, now, onHeld) =>
+        onHeld === undefined ? original(job, holder, now) : false;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { renewMs: 10 }).tick();
+    data.translations.renew = original;
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2]);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(new Set());
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0022');
   });
 
   it('a put refused (the lease fenced it out) ends the run', async () => {

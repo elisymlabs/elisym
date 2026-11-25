@@ -501,6 +501,19 @@ describe('translateStrings, round 11', () => {
     }
   });
 
+  it('refuses a glue hidden behind invisible format characters (round 12 I1)', () => {
+    const cases: [string, string, boolean][] = [
+      ['5 g, 0 sugar', '⟦1:5⟧\u200b⟦2:0⟧ g', false],
+      ['5 g, 0 sugar', '⟦1:5⟧\u00ad\u200d⟦2:0⟧ g', false],
+      ['5 g', '⟦1:5⟧\u200b0 g', false],
+      ['RM12.90', 'RM12\u2060⟦1:90⟧', false],
+      ['5 g, 0 sugar', '⟦1:5⟧ g,\u200b ⟦2:0⟧ Zucker', true],
+    ];
+    for (const [source, translated, kept] of cases) {
+      expect(unmaskNumbers(translated, maskNumbers(source)) !== undefined, translated).toBe(kept);
+    }
+  });
+
   it('masking never glues a digit or another placeholder to a placeholder (F1)', () => {
     const glued = /\p{Nd}\u27e6|\u27e7\p{Nd}|\u27e7\u27e6/u;
     const sources = [

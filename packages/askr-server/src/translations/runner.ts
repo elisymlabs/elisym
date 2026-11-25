@@ -6,7 +6,7 @@ import {
   type TranslationSource,
   TranslationCutError,
   maskNumbers,
-  tooNumberHeavy,
+  neverSent,
   translateStrings,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
@@ -210,7 +210,9 @@ export class TranslationRunner {
   /**
    * One call for a batch, each call reserved and charged. An answer cut at its token cap (F2) is
    * asked again in halves within the run; a single string still cut keeps its source text, so it
-   * is not asked (and paid for) again. `stopped`: the cap, the budget or the lease ended the run
+   * is not asked (and paid for) again. A string never sent (number-heavy, or holding a placeholder
+   * bracket) keeps its source text up front, so a half never repeats a prompt already cut and paid
+   * for (round 12 F1); with nothing left to send, no call is made. `stopped`: the cap, the budget or the lease ended the run
    * before every string was asked; what came back so far is still returned, with the error of a
    * half that failed after others answered.
    */
@@ -223,9 +225,20 @@ export class TranslationRunner {
     lease: { lost: () => boolean };
   }): Promise<BatchOutcome> {
     const { holder, model } = this.deps;
-    const { job, attempt, batch, spending } = input;
+    const { job, attempt, spending } = input;
     const texts = new Map<string, string>();
     const kept = new Set<string>();
+    const batch: TranslationSource[] = [];
+    for (const source of input.batch) {
+      if (neverSent(source.text)) {
+        keepSource(input.batch, source.id, texts, kept);
+      } else {
+        batch.push(source);
+      }
+    }
+    if (batch.length === 0) {
+      return { texts, kept, stopped: false };
+    }
     const room = new Decimal(model.maxUsd).minus(spending.spent);
     const now = this.now();
     if (
@@ -327,15 +340,15 @@ function keepSource(
 
 /**
  * The next call's strings: at most STRINGS_PER_CALL and CHARS_PER_CALL as sent (the first one
- * always), placeholders numbered across the batch as translateStrings numbers them. A
- * number-heavy string is never sent, so it counts nothing.
+ * always), placeholders numbered across the batch as translateStrings numbers them. A string
+ * never sent (number-heavy, or holding a placeholder bracket) counts nothing.
  */
 export function nextBatch(missing: readonly (readonly [string, string])[]): TranslationSource[] {
   const batch: TranslationSource[] = [];
   let chars = 0;
   let placeholders = 0;
   for (const [hash, text] of missing) {
-    const masked = tooNumberHeavy(text) ? undefined : maskNumbers(text, placeholders);
+    const masked = neverSent(text) ? undefined : maskNumbers(text, placeholders);
     const sent =
       masked === undefined
         ? 0

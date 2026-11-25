@@ -74,6 +74,7 @@ export {
   type TranslationSource,
   TranslationCutError,
   maskNumbers,
+  neverSent,
   tooNumberHeavy,
   translateStrings,
 } from './translate';

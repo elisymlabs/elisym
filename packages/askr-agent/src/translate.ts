@@ -88,6 +88,11 @@ const DIGITS_RE = /\p{Nd}+/gu;
  * number token starts only where no digit stands before it and runs to its last digit.
  */
 const GLUED_RE = /\p{Nd}\u27e6|\u27e7\p{Nd}|\u27e7\u27e6/u;
+/**
+ * Invisible format characters (a zero-width space, a soft hyphen, a direction mark): removed
+ * before the glue test, so "⟦1:5⟧\u200b⟦2:0⟧", shown as "50", is glued too (I1).
+ */
+const FORMAT_RE = /\p{Cf}/gu;
 
 /** A translation call cut at its answer's token cap: the batch may be asked again in halves (F2). */
 export class TranslationCutError extends LlmError {
@@ -132,6 +137,14 @@ export function tooNumberHeavy(text: string): boolean {
   );
 }
 
+/**
+ * Whether a source is never sent to the model (F3): it holds a placeholder bracket itself (its
+ * numbers could not be told apart) or is too number-heavy. It keeps its source text, at no cost.
+ */
+export function neverSent(text: string): boolean {
+  return BRACKET_RE.test(text) || tooNumberHeavy(text);
+}
+
 /** The digit runs outside placeholders, sorted: the ones the model was asked to keep as text. */
 function looseDigits(text: string): string[] {
   return (text.replace(BRACKETED_RE, ' ').match(DIGITS_RE) ?? []).sort();
@@ -142,7 +155,8 @@ function looseDigits(text: string): string[] {
  * the source's placeholders exactly once (in any order: "Bake ⟦1:20⟧ min at ⟦2:180⟧ °C" may say
  * ⟦2:180⟧ first) with its id and token unchanged, holds another bracket, or changes, drops or
  * adds a digit outside the placeholders ("Ø30cm" stays "Ø30cm", no "2 servings" is invented),
- * or glues a digit or another placeholder to a placeholder (F1).
+ * or glues a digit or another placeholder to a placeholder, invisible format characters between
+ * them or not (F1, I1).
  */
 export function unmaskNumbers(translated: string, source: MaskedText): string | undefined {
   const seen = new Set<number>();
@@ -169,7 +183,7 @@ export function unmaskNumbers(translated: string, source: MaskedText): string | 
     !valid ||
     seen.size !== source.numbers.length ||
     BRACKET_RE.test(restored) ||
-    GLUED_RE.test(translated)
+    GLUED_RE.test(translated.replace(FORMAT_RE, ''))
   ) {
     return undefined;
   }
@@ -216,7 +230,7 @@ export async function translateStrings(input: {
   const asked = new Map<string, MaskedText>();
   let offset = 0;
   for (const source of input.sources) {
-    if (BRACKET_RE.test(source.text) || tooNumberHeavy(source.text)) {
+    if (neverSent(source.text)) {
       keptSource.add(source.id);
     } else {
       const masked = maskNumbers(source.text, offset);
