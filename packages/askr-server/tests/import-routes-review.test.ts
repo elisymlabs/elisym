@@ -388,6 +388,81 @@ describe('reviewing and applying an import (5.4)', () => {
     });
   });
 
+  it('a retry updates the product a row made new wrote even once the plan makes the row new, and creates nothing (round 7 F3)', async () => {
+    for (const change of ['renamed', 'deleted'] as const) {
+      const { listing, ready, call, relay, store } = await admin();
+      listing({ d: 'latte', title: 'Latte', createdAt: NOW - 40 });
+      const id = await ready([row('Latte')]);
+      const apply = async () =>
+        call('POST', `/v1/admin/imports/${id}/apply`, {
+          rows: [{ index: 0, match: null }],
+          dryRun: true,
+        });
+      const fresh = await manualImportItemD(id, 0);
+      expect((await apply()).body).toEqual({
+        diff: { created: [fresh], updated: [], hidden: [], unchanged: [] },
+      });
+      // The first Apply published its new product, then the sync failed; then latte changed.
+      listing({ d: fresh, title: 'Latte', createdAt: NOW - 30 });
+      if (change === 'renamed') {
+        listing({ d: 'latte', title: 'Mocha', createdAt: NOW - 10 });
+      } else {
+        relay.events.splice(
+          relay.events.findIndex(
+            (event) =>
+              event.pubkey === store.catalogKey &&
+              event.tags.some((tag) => tag[0] === 'd' && tag[1] === 'latte'),
+          ),
+          1,
+        );
+      }
+      // The plan now makes the row new, under an id of its own: the row still updates its product.
+      expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan, change).toEqual([
+        { kind: 'new', d: expect.stringMatching(/^imp-/), manual: fresh },
+      ]);
+      expect((await apply()).body, change).toEqual({
+        diff: { created: [], updated: [fresh], hidden: [], unchanged: [] },
+      });
+    }
+  });
+
+  it('the GET plan leaves out what rows made new wrote, as Apply does; a second row of the title is never paired with it (round 7 F4, S1)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte', createdAt: NOW - 40 });
+    const id = await ready([row('Latte', { price: '5' }), row('Latte', { price: '6' })]);
+    const fresh = await manualImportItemD(id, 0);
+    const planned = await importItemD('Latte', '', 1);
+    const apply = async (rows: Record<string, unknown>[]) =>
+      call('POST', `/v1/admin/imports/${id}/apply`, { rows, dryRun: true });
+    expect((await apply([{ index: 0, match: null }])).body).toEqual({
+      diff: { created: [fresh, planned], updated: [], hidden: [], unchanged: [] },
+    });
+    // The first Apply published row 0's product, newer than latte, then the sync failed. Paired
+    // by title, row 1 would now update it (or row 0 would, and row 1 latte).
+    listing({ d: fresh, title: 'Latte', createdAt: NOW - 10 });
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
+      { kind: 'update', d: 'latte', manual: fresh },
+      { kind: 'new', d: planned },
+    ]);
+    expect((await apply([{ index: 0, match: null }])).body).toEqual({
+      diff: { created: [planned], updated: [fresh], hidden: [], unchanged: [] },
+    });
+    // As planned, without row 0 made new again: row 0 updates latte, row 1 is new.
+    expect((await apply([])).body).toEqual({
+      diff: { created: [planned], updated: ['latte'], hidden: [], unchanged: [] },
+    });
+    // Another row matched by hand to row 0's product writes it twice.
+    expect(
+      await apply([
+        { index: 0, match: null },
+        { index: 1, match: fresh },
+      ]),
+    ).toEqual({
+      status: 400,
+      body: { error: 'import_rows', problems: [{ index: 1, error: 'same_product_twice' }] },
+    });
+  });
+
   it('several rows of one title made new by hand get ids of their own, also on a retry (round 6 A)', async () => {
     const { listing, ready, call } = await admin();
     listing({ d: 'latte-a', title: 'Latte', createdAt: NOW - 40 });

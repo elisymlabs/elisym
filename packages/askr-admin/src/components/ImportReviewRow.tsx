@@ -3,11 +3,10 @@ import {
   FIELD_VALUE_ALL_LISTED,
   FIELD_VALUE_NONE,
   type FieldDefinition,
-  type ImportAction,
 } from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import { useState } from 'react';
-import type { DraftRow } from '../lib/storefront';
+import type { DraftRow, ImportPlanRow } from '../lib/storefront';
 
 /** The merchant's choices for one row (5.4, 5.5). */
 export interface RowChoice {
@@ -23,7 +22,7 @@ interface Props {
   /** The row's place in the draft: Apply names rows by it. */
   index: number;
   row: DraftRow;
-  plan: ImportAction | undefined;
+  plan: ImportPlanRow | undefined;
   choice: RowChoice;
   products: readonly CatalogItemInput[];
   strictFields: readonly FieldDefinition[];
@@ -95,7 +94,9 @@ export function ImportReviewRow({
   const { item } = row;
   const [query, setQuery] = useState('');
   const planned = plan?.kind === 'update' ? plan.d : undefined;
-  const target = choice.match === null ? undefined : (choice.match ?? planned);
+  // Made new by hand, a row updates only the product an earlier Apply of this import wrote for it.
+  const madeNew = choice.match === null;
+  const target = madeNew ? plan?.manual : (choice.match ?? planned);
   const existing = products.find((product) => product.d === target);
   const low = item.confidence !== undefined && item.confidence < LOW_CONFIDENCE;
   const found = matchesOf(products, query);
@@ -136,7 +137,7 @@ export function ImportReviewRow({
       <fieldset disabled={choice.skip} className="text-13 flex flex-col gap-6">
         <div className="flex flex-wrap items-center gap-8">
           <span className="font-medium">{becomes}</span>
-          {target === undefined ? null : (
+          {target === undefined || madeNew ? null : (
             <button
               type="button"
               className="btn btn-sm"

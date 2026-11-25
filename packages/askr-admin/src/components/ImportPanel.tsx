@@ -1,4 +1,4 @@
-import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
+import type { CatalogItemInput, FieldDefinition } from '@elisym/askr';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../lib/api';
 import { errorMessage } from '../lib/errors';
@@ -8,7 +8,7 @@ import {
   MAX_IMPORT_FILES,
   importBytes,
 } from '../lib/import-files';
-import type { ApplyRow, ImportView, StorefrontApi } from '../lib/storefront';
+import type { ApplyRow, ImportPlanRow, ImportView, StorefrontApi } from '../lib/storefront';
 import { keepImportId, keptImportId } from '../lib/tab-session';
 import type { CatalogSyncStatus } from '../lib/types';
 import { ImportReviewRow, type RowChoice } from './ImportReviewRow';
@@ -115,15 +115,31 @@ function rowProblemsOf(failure: unknown): Record<number, string> {
 }
 
 /**
+ * The product a row not skipped writes, as the server's Apply decides it: the one picked, or the
+ * plan's. A row made new by hand writes the product an earlier Apply of this import wrote for it
+ * (`manual`, listed); with none, a row the plan updates gets an id of its own, made from the
+ * import and the row's place in it, that no other row can name (undefined here), and a row the
+ * plan already makes new keeps the plan's id.
+ */
+function writtenBy(choice: RowChoice, planned: ImportPlanRow | undefined): string | undefined {
+  if (choice.match !== null) {
+    return choice.match ?? planned?.d;
+  }
+  if (planned?.manual !== undefined) {
+    return planned.manual;
+  }
+  return planned?.kind === 'new' ? planned.d : undefined;
+}
+
+/**
  * The rows Apply will refuse as `same_product_twice`, as the server walks them: in order, each
- * row not skipped writes the product it targets (the one picked, or the plan's), and a later row
- * targeting a product already written is refused. A row the plan updates but the merchant made
- * new gets an id of its own, made from the import and the row's place in it: it never clashes. A
- * row the plan already makes new keeps the plan's id.
+ * row not skipped writes its product (`writtenBy`), and a later row writing a product already
+ * written is refused. A row made new by hand that writes its own earlier product clashes with a
+ * row matched by hand to that product.
  */
 export function rowsTwice(
   choices: readonly RowChoice[],
-  plan: readonly ImportAction[],
+  plan: readonly ImportPlanRow[],
 ): Set<number> {
   const written = new Set<string>();
   const twice = new Set<number>();
@@ -131,11 +147,7 @@ export function rowsTwice(
     if (choice.skip) {
       continue;
     }
-    const planned = plan[index];
-    if (choice.match === null && planned?.kind !== 'new') {
-      continue;
-    }
-    const target = typeof choice.match === 'string' ? choice.match : planned?.d;
+    const target = writtenBy(choice, plan[index]);
     if (target === undefined) {
       continue;
     }
@@ -447,12 +459,12 @@ export function ImportPanel({
   };
   const waiting = view?.status === 'queued' || view?.status === 'running';
   const draft = view?.status === 'ready' ? view.draft : null;
-  // The products Apply updates: a row made new by hand updates none.
+  // The products Apply writes, so a replace does not hide them: a row made new by hand writes
+  // only the product an earlier Apply of this import wrote for it.
   const updates = new Set(
     choices.flatMap((choice, index) => {
-      const planned = view?.plan[index];
-      const target = choice.match ?? (planned?.kind === 'update' ? planned.d : undefined);
-      return choice.skip || target === undefined || choice.match === null ? [] : [target];
+      const target = writtenBy(choice, view?.plan[index]);
+      return choice.skip || target === undefined ? [] : [target];
     }),
   );
   const hidden = products.filter(

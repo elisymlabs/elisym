@@ -63,6 +63,13 @@ export interface DraftRow {
   source?: string;
 }
 
+/**
+ * What Apply does with one draft row (5.4). `manual`: the product an earlier Apply of this import
+ * wrote for the row when it was made new by hand, listed now; made new by hand again, the row
+ * updates it, and no other row is paired with it by title.
+ */
+export type ImportPlanRow = ImportAction & { manual?: string };
+
 export interface ImportView {
   id: string;
   status: 'queued' | 'running' | 'ready' | 'failed' | 'applied' | 'discarded' | 'expired';
@@ -81,7 +88,7 @@ export interface ImportView {
     dropped: number;
     files: { index: number; units: number; images: number; error?: string }[];
   } | null;
-  plan: ImportAction[];
+  plan: ImportPlanRow[];
 }
 
 /** One row of Apply (5.4): skipped, matched by hand, and the merchant's strict choices. */

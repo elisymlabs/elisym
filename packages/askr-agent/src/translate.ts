@@ -41,14 +41,16 @@ const MAX_GROWTH = 4;
 
 /** A decimal digit in any script, as Unicode lists it (its ten digits run 0 to 9). */
 const DIGIT_RE = /^\p{Nd}$/u;
+/** A run of digits in any script: where a number starts. */
+const DIGIT_RUN_RE = /\p{Nd}+/gu;
 /**
- * A number in any script, its thousands groups merged: a run of digits, then any number of
- * groups of exactly three digits each after a comma, a dot, an apostrophe or a space ("1,000",
- * "1.000", "1'000", "1 000" are all 1000). A decimal number stays two runs ("2.5" and "2,5" are
- * 2 and 5 either way), and so does a date ("11/25/2026", "25.11.2026").
+ * A thousands group right after the digits read so far: a comma, a dot, an apostrophe (straight
+ * or curly), the Arabic thousands separator or a space, then exactly three digits and no fourth
+ * ("1,000", "1.000", "1'000", "1’000", "١٬٠٠٠", "1 000" are all 1000).
  */
-const NUMBER_RE = /\p{Nd}+(?:[,.' \u00a0\u202f]\p{Nd}{3}(?!\p{Nd}))*/gu;
-const GROUP_SEPARATOR_RE = /[,.' \u00a0\u202f]/gu;
+const GROUP_RE = /[,.'\u2019\u066c \u00a0\u202f](\p{Nd}{3})(?!\p{Nd})/uy;
+/** A decimal separator and the digits after it ("2.5", "2,5"). */
+const FRACTION_RE = /[,.](\p{Nd}+)/uy;
 
 /**
  * A digit's value: Unicode places each script's digits 0 to 9 in a row, so it is how many
@@ -65,17 +67,79 @@ function digitValue(digit: string): number {
   return steps % 10;
 }
 
+function asciiDigits(run: string): string {
+  return Array.from(run, (digit) => String(digitValue(digit))).join('');
+}
+
+/** A number written without leading zeros, trailing zeros of its fraction, or an empty fraction. */
+function valueOf(integer: string, fraction: string): string {
+  const whole = integer.replace(/^0+(?=\d)/u, '');
+  const decimals = fraction.replace(/0+$/u, '');
+  return decimals === '' ? whole : `${whole}.${decimals}`;
+}
+
+function matchAt(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+interface NumberRead {
+  values: string[];
+  end: number;
+}
+
 /**
- * The numbers of a text by value, sorted, whatever script their digits are in: each written in
- * ASCII without leading zeros.
+ * The number that starts with a run of digits: its thousands groups merged into the integer
+ * part, only when that part has at most three digits and does not start with 0 (a grouped
+ * number never does: "0.125" is not 125), then an optional fraction after a dot or a comma.
+ * A run of three or more parts joined by dots or commas ("25.11.2026", "1.2.3") is a date or a
+ * code, not a decimal number: each part is its own whole number. A known ambiguity: "1.250"
+ * reads as 1250, a thousands group.
+ */
+function readNumber(text: string, run: RegExpExecArray): NumberRead {
+  let integer = asciiDigits(run[0]);
+  let end = run.index + run[0].length;
+  if (integer.length <= 3 && !integer.startsWith('0')) {
+    for (let group = matchAt(GROUP_RE, text, end); group; group = matchAt(GROUP_RE, text, end)) {
+      integer += asciiDigits(group[1] ?? '');
+      end += group[0].length;
+    }
+  }
+  const fraction = matchAt(FRACTION_RE, text, end);
+  if (!fraction) {
+    return { values: [valueOf(integer, '')], end };
+  }
+  end += fraction[0].length;
+  const fractionDigits = asciiDigits(fraction[1] ?? '');
+  const moreParts: string[] = [];
+  for (let part = matchAt(FRACTION_RE, text, end); part; part = matchAt(FRACTION_RE, text, end)) {
+    moreParts.push(asciiDigits(part[1] ?? ''));
+    end += part[0].length;
+  }
+  if (moreParts.length === 0) {
+    return { values: [valueOf(integer, fractionDigits)], end };
+  }
+  const parts = [integer, fractionDigits, ...moreParts];
+  return { values: parts.map((part) => valueOf(part, '')), end };
+}
+
+/**
+ * The numbers of a text by value, sorted, whatever script their digits are in: each one token,
+ * its integer part and its fraction, written in ASCII ("2.50", "2,5" and "02.5" are all 2.5;
+ * "1.05" is not 1.5). The sign is not read: "-18" and "18" are the same number, a known limit.
  */
 function numbersOf(text: string): string[] {
+  const normalized = text.normalize('NFKC');
   const numbers: string[] = [];
-  for (const match of text.normalize('NFKC').matchAll(NUMBER_RE)) {
-    const digits = Array.from(match[0].replace(GROUP_SEPARATOR_RE, ''), (digit) =>
-      String(digitValue(digit)),
-    ).join('');
-    numbers.push(digits.replace(/^0+(?=\d)/u, ''));
+  let position = 0;
+  for (
+    let run = matchAt(DIGIT_RUN_RE, normalized, position);
+    run;
+    run = matchAt(DIGIT_RUN_RE, normalized, position)
+  ) {
+    const read = readNumber(normalized, run);
+    numbers.push(...read.values);
+    position = read.end;
   }
   return numbers.sort();
 }

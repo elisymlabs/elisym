@@ -1,6 +1,7 @@
 import {
   ASKR_RELAYS,
   CONNECTOR_PLATFORMS,
+  type CatalogItem,
   type CatalogItemInput,
   type CatalogAttr,
   CatalogItemInputSchema,
@@ -44,7 +45,7 @@ import type { Queryable } from '../db/db';
 import type { GatewayRequest } from '../gateway/gateway';
 import { BINARY_PATHS } from '../gateway/http';
 import { WindowLimiter, ipKey } from '../gateway/limits';
-import { catalogListings } from '../imports/listings';
+import { type CatalogListings, catalogListings } from '../imports/listings';
 import type { EncodedMedia, MediaDirectory } from '../media/media';
 import { MAX_PENDING_UPLOAD_BYTES, sniffUpload } from '../media/uploads';
 import { ParserBusyError } from '../parser/pool';
@@ -356,6 +357,27 @@ function parseJson(text: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The id each draft row of an import takes when made new by hand (5.4), by row index. A product
+ * listed under one is that row's earlier write, never another product.
+ */
+async function manualIdsOf(importId: string, rows: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (let index = 0; index < rows; index += 1) {
+    ids.push(await manualImportItemD(importId, index));
+  }
+  return ids;
+}
+
+/** The listed products an import plans against: never one a row made new by hand wrote. */
+function withoutManual(
+  items: CatalogListings['items'],
+  manualIds: readonly string[],
+): CatalogItem[] {
+  const manual = new Set(manualIds);
+  return [...items.values()].filter((item) => !manual.has(item.d));
 }
 
 function errorText(error: unknown): string {
@@ -1207,19 +1229,27 @@ export function createAdminApi(
         }
       }
       const draft = DraftSchema.safeParse(view.draft);
-      let plan: ImportAction[] = [];
-      if (draft.success && catalogNow !== undefined) {
-        // Planned against every product K lists, hidden ones included, as Apply merges (5.4).
-        const listings = await catalogListings(deps.syncClient, store.catalogKey).catch(
-          () => undefined,
+      let plan: (ImportAction & { manual?: string })[] = [];
+      // Planned against every product K lists, hidden ones included, as Apply merges (5.4).
+      const listings =
+        draft.success && catalogNow !== undefined
+          ? await catalogListings(deps.syncClient, store.catalogKey).catch(() => undefined)
+          : undefined;
+      if (draft.success && listings !== undefined) {
+        // As Apply plans: a product an earlier Apply wrote for a row made new by hand is that
+        // row's alone, never paired by title. `manual` names it, listed, for the row that wrote
+        // it: made new by hand again, that row updates it.
+        const manualIds = await manualIdsOf(id, draft.data.rows.length);
+        const planned = await planImport(
+          draft.data.rows.map((row) => row.item),
+          withoutManual(listings.items, manualIds),
         );
-        plan =
-          listings === undefined
-            ? []
-            : await planImport(
-                draft.data.rows.map((row) => row.item),
-                [...listings.items.values()],
-              );
+        plan = planned.map((action, index) => {
+          const manual = manualIds[index];
+          return manual !== undefined && listings.items.has(manual)
+            ? { ...action, manual }
+            : action;
+        });
       }
       return json(
         {
@@ -1269,20 +1299,11 @@ export function createAdminApi(
     }
     const draftItems = draft.data.rows.map((row) => row.item);
     const chosen = new Map(parsed.data.rows.map((row) => [row.index, row]));
-    // The id each row made new by hand takes unless the plan already makes it new.
-    const manual = new Map<number, string>();
-    for (const [index, choice] of chosen) {
-      if (choice.match === null && choice.skip !== true && index < draftItems.length) {
-        manual.set(index, await manualImportItemD(id, index));
-      }
-    }
-    // A product an earlier Apply of this import wrote for a row made new by hand is that row's
-    // alone: never paired by title with another row on a retry.
-    const manualIds = new Set(manual.values());
-    const planned = await planImport(
-      draftItems,
-      [...listings.items.values()].filter((item) => !manualIds.has(item.d)),
-    );
+    // The id each row takes when made new by hand, unless the plan already makes it new. A
+    // product an earlier Apply of this import wrote under one of them is that row's alone: never
+    // paired by title with another row on a retry (the GET plan leaves out the same ids).
+    const manualIds = await manualIdsOf(id, draftItems.length);
+    const planned = await planImport(draftItems, withoutManual(listings.items, manualIds));
     const items: CatalogItemInput[] = [];
     const problems: { index: number; error: string; names?: string[] }[] = [];
     const written = new Set<string>();
@@ -1292,15 +1313,16 @@ export function createAdminApi(
         continue;
       }
       let action: ImportAction | undefined = planned[index];
-      const manualD = manual.get(index);
+      const manualD = manualIds[index];
       if (choice?.match === null) {
-        // An update made new by hand takes this import row's own id: listed already, it is this
-        // row's earlier write (a retried Apply) and is updated in place, never created twice. A
+        // A row made new by hand takes this import row's own id. Listed already, it is this
+        // row's earlier write (a retried Apply) and is updated in place, never created twice,
+        // whatever the plan now says. Not listed, an update made new is created under it, and a
         // row the plan already makes new keeps the plan's id.
-        if (action?.kind !== 'new' && manualD !== undefined) {
-          action = listings.items.has(manualD)
-            ? { kind: 'update', d: manualD }
-            : { kind: 'new', d: manualD };
+        if (manualD !== undefined && listings.items.has(manualD)) {
+          action = { kind: 'update', d: manualD };
+        } else if (manualD !== undefined && action?.kind !== 'new') {
+          action = { kind: 'new', d: manualD };
         }
       } else if (choice?.match !== undefined) {
         action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;

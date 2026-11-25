@@ -11,7 +11,13 @@ import {
   MAX_IMPORT_FILES,
   importBytes,
 } from '../src/lib/import-files';
-import type { ApplyRow, DraftRow, ImportView, StorefrontApi } from '../src/lib/storefront';
+import type {
+  ApplyRow,
+  DraftRow,
+  ImportPlanRow,
+  ImportView,
+  StorefrontApi,
+} from '../src/lib/storefront';
 import {
   clearTabSignedIn,
   keepImportId,
@@ -405,6 +411,24 @@ describe('the import panel (5)', () => {
     );
     expect(applied[0]?.rows[1]).not.toHaveProperty('skip');
     expect(applied[0]?.rows[1]).not.toHaveProperty('match');
+  });
+
+  it('a row made new again counts the product it wrote on an earlier Apply as updated (round 7 F4)', async () => {
+    // Tea stands for the product an earlier Apply of this import wrote for row 0 made new.
+    const { api } = fake([
+      importView({
+        plan: [
+          { kind: 'update', d: 'latte', manual: 'tea' },
+          { kind: 'new', d: 'imp-scone' },
+        ],
+      }),
+    ]);
+    const container = await readyPanel(api);
+    expect(textOf(container)).toContain('hides 1 product not in this import');
+    await click(buttonNamed(container, 'Make it new'));
+    // Row 0 now updates Tea: a replace hides Latte alone.
+    expect(textOf(container)).toContain('Updates Tea');
+    expect(textOf(container)).toContain('hides 1 product not in this import');
   });
 
   it('a new import after Apply starts with Replace off', async () => {
@@ -1027,6 +1051,25 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
     expect([
       ...rowsTwice([choice(), choice({ match: null }), choice({ match: null })], planned),
     ]).toEqual([]);
+  });
+
+  it('a row made new again writes its earlier product: a row matched to it is flagged (round 7 F4)', () => {
+    const planned: ImportPlanRow[] = [
+      { kind: 'update', d: 'latte', manual: 'imp-m' },
+      { kind: 'update', d: 'tea' },
+    ];
+    expect([...rowsTwice([choice({ match: null }), choice({ match: 'imp-m' })], planned)]).toEqual([
+      1,
+    ]);
+    const later: ImportPlanRow[] = [
+      { kind: 'update', d: 'tea' },
+      { kind: 'update', d: 'latte', manual: 'imp-m' },
+    ];
+    expect([...rowsTwice([choice({ match: 'imp-m' }), choice({ match: null })], later)]).toEqual([
+      1,
+    ]);
+    // Not made new, the row writes the plan's product: no clash.
+    expect([...rowsTwice([choice(), choice({ match: 'imp-m' })], planned)]).toEqual([]);
   });
 
   it('a row made new by hand never clashes with a row matched to the product it was paired with', () => {

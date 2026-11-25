@@ -114,17 +114,37 @@ describe('translateStrings (7)', () => {
       ['Bake 20 min at 180 °C', 'Bei 180 °C 20 Min. backen', true],
       ['Bake 20 min at 180 °C', '180 °Cで20分焼きます', true, 'ja'],
       ['Bake 20 min at 180 °C', 'Bei 180 °C 25 Min. backen', false],
-      // Thousands groups are one number; a decimal number is two either way.
+      // Thousands groups are one number.
       ['1,000 pieces', '1000 Stück', true],
       ['1,000 pieces', '1.000 Stück', true],
+      ['1,000', '1.000', true],
+      ['1,000', '1000', true],
       ['1,000 pieces', '1 000 Stück', true],
       ['1,000,000', '1.000.000', true],
       ["1'000", '1000', true],
       ['1,000 pieces', '1,001 Stück', false],
+      ['1’000', "1'000", true],
+      ['1,250 items', '١٬٢٥٠ عنصر', true, 'ar'],
+      // A decimal number is one token: integer part and fraction (round 7 F1, F2).
       ['2.5 kg', '2,5 kg', true],
+      ['2.50', '2.5', true],
       ['2.5 kg', '2,6 kg', false],
+      ['$1.05', '$1.5', false],
+      ['0.05%', '0.5%', false],
+      ['2.05 m', '2.5 m', false],
+      ['0.125 kg', '125 kg', false],
+      // A thousands group follows at most three digits: "1234.567" is a decimal number.
+      ['1234.567 g', '1234567 g', false],
+      ['1234.567 g', '1234,567 g', true],
+      ['1.5 kg', '5.1 kg', false],
+      ['0.5 l', '5.0 l', false],
+      ['1.5 kg for 3 €', '3.5 kg for 1 €', false],
+      ['1.5 kg for 3 €', 'für 3 € 1,5 kg', true],
       ['11/25/2026', '25.11.2026', true],
       ['11/25/2026', '25.11.2027', false],
+      // NFKC: a superscript digit and a vulgar fraction are their ASCII digits.
+      ['20 m²', '20 m2', true],
+      ['½ l', '1/2 l', true],
       // A known limit: a number written another way is refused, and the string stays as written.
       ['½ l', '0,5 l', false],
       // NFKC: a mathematical digit is its ASCII value.
