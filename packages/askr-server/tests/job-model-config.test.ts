@@ -109,7 +109,7 @@ describe('the job model from the environment (5.3, 5.8)', () => {
     ).toMatchObject({ importMaxUsd: atImport, translationMaxUsd: atTranslation });
     const below = (value: Decimal) => value.minus('0.000000001').toString();
     expect(() => jobModelFromEnv({ ...env, ASKR_IMPORT_MAX_USD: below(extraction) })).toThrow(
-      /ASKR_IMPORT_MAX_USD .* is below an import call's estimate at its full answer cap/,
+      /ASKR_IMPORT_MAX_USD .* is below the smallest import call's estimate at its full answer cap/,
     );
     expect(() => jobModelFromEnv({ ...env, ASKR_TRANSLATION_MAX_USD: below(translation) })).toThrow(
       /ASKR_TRANSLATION_MAX_USD .* is below the smallest translation call's estimate/,
@@ -128,7 +128,7 @@ describe('the job model from the environment (5.3, 5.8)', () => {
     ).toThrow(/ASKR_TRANSLATION_MAX_USD/);
     // At 50 the default import cap no longer holds a photo read at the full answer cap.
     expect(() => jobModelFromEnv({ ...env, ASKR_IMPORT_PRICE_OUTPUT: '50' })).toThrow(
-      /ASKR_IMPORT_MAX_USD \(0\.5\) is below an import call's estimate at its full answer cap/,
+      /ASKR_IMPORT_MAX_USD \(0\.5\) is below the smallest import call's estimate at its full answer cap/,
     );
   });
 

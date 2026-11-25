@@ -29,6 +29,8 @@ import { CONFIG_FOR_TESTS, itemFor } from './translation-fixtures';
 const PRICE = { input: '1', cachedInput: '0.1', cacheWrite: '1', output: '1' };
 /** 1 000 input and 100 output tokens at 1 USD a million each. */
 const CALL_COST = '0.0011';
+/** What the progress rule logs for the string it keeps (5.8). */
+const PROGRESS_LOG = 'a fresh run could not translate it within its cap';
 
 type Answer = (
   asked: Record<string, string>,
@@ -590,7 +592,7 @@ describe("a string above the run's whole cap keeps its source text (5.8, G4)", (
     expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
   });
 
-  it('a string that fits the whole cap but not what is left of it is not kept: it waits', async () => {
+  it('a string that fits the whole cap but not what is left of a run that stored nothing keeps its source (the progress rule); the next one waits', async () => {
     const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
     // The first call is cut and billed 0.0035 of a 0.005 cap: neither half (about 0.002 each)
     // fits what is left, though each fits the whole cap.
@@ -601,16 +603,28 @@ describe("a string above the run's whole cap keeps its source text (5.8, G4)", (
       outputTokens: 0,
     };
     const provider = translator(() => ({ stopReason: 'max_tokens', usage }));
+    const logs: string[] = [];
     await data.runner(provider).enqueueFor(data.owner);
-    await data.runner(provider, { maxUsd: '0.005' }).tick();
+    await data.runner(provider, { maxUsd: '0.005', log: (line) => logs.push(line) }).tick();
     expect(provider.asked).toEqual([['Soup', 'Tea']]);
-    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
-    // The next run, its cap whole again, asks them again.
+    // The run stored nothing: the first string of the call it stopped at (the first half's) is
+    // kept in its source language; Tea, never reached, waits.
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(
+      new Set([contentHash('Soup')]),
+    );
+    expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).toBe(true);
+    const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
+      `translation ${row?.id}: ${contentHash('Soup')} kept in its source language: ${PROGRESS_LOG}`,
+    ]);
+    // The next run, its cap whole again, asks only Tea.
     const next = translator();
     await data.runner(next).enqueueFor(data.owner);
     await data.runner(next, { maxUsd: '0.005' }).tick();
-    expect(next.asked).toEqual([['Soup', 'Tea']]);
-    expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
+    expect(next.asked).toEqual([['Tea']]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Tea')])).toEqual(
+      new Map([[contentHash('Tea'), 'DE Tea']]),
+    );
   });
 });
 
@@ -767,7 +781,7 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).toBeUndefined();
   });
 
-  it('a single string cut whose retry does not fit what is left of the run keeps its source now, so it is never paid for again', async () => {
+  it('a single string cut whose retry does not fit what is left of a run that stored nothing keeps its source (the progress rule), never paid for again', async () => {
     const cut = (_asked: Record<string, string>, request: TurnRequest) =>
       request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
     // The cut call's and the retry's estimates, from a run with room for both.
@@ -796,18 +810,18 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
       new Map([[contentHash('Soup'), 'Soup']]),
     );
-    expect(
-      logs.some((line) =>
-        line.includes('kept in its source language: its full-answer retry did not fit'),
+    expect(logs).toEqual([
+      expect.stringContaining(
+        `${contentHash('Soup')} kept in its source language: ${PROGRESS_LOG}`,
       ),
-    ).toBe(true);
+    ]);
     // Never asked again.
     await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
     await data.runner(provider, { maxUsd: cap }).tick();
     expect(provider.asked).toEqual([['Soup']]);
   });
 
-  it("a single string cut whose retry the store's budget refuses keeps its source now, the run stopped", async () => {
+  it("a single string cut whose retry the store's budget refuses keeps nothing: it waits, and the next run translates it", async () => {
     const cut = (_asked: Record<string, string>, request: TurnRequest) =>
       request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
     const uncapped = await setup([itemFor('a', 'Soup', '')]);
@@ -829,20 +843,23 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     };
     const provider = translator(cut);
     const cap = new Decimal(first).plus(retry).plus('0.001').toString();
+    const logs: string[] = [];
+    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup']]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
+    // The next run asks it again and its retry answers.
     await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
     await data.runner(provider, { maxUsd: cap }).tick();
-    expect(provider.asked).toEqual([['Soup']]);
+    expect(provider.asked).toEqual([['Soup'], ['Soup'], ['Soup']]);
     expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
-      new Map([[contentHash('Soup'), 'Soup']]),
+      new Map([[contentHash('Soup'), 'DE Soup']]),
     );
-    expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).toBe(true);
-    // Not asked (or paid for) again on the next run.
-    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
-    await data.runner(provider, { maxUsd: cap }).tick();
-    expect(provider.asked).toEqual([['Soup']]);
+    expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).toBeUndefined();
   });
 
-  it('a string whose retry never fits after its cut cascade keeps its source: the strings after it are translated and spend stops growing', async () => {
+  it('a string whose retry never fits after its cut cascade is kept by the first run that stores nothing: the strings after it are translated and spend stops growing', async () => {
     const usageOf = (request: TurnRequest) => ({
       inputTokens: 1_000,
       cachedInputTokens: 0,
@@ -871,7 +888,7 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     const logs: string[] = [];
     const spentAfter: string[] = [];
     const askedAfter: number[] = [];
-    for (let run = 0; run < 3; run += 1) {
+    for (let run = 0; run < 4; run += 1) {
       await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
       await data.runner(provider, { maxUsd: cap, log: (line: string) => logs.push(line) }).tick();
       spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
@@ -885,20 +902,25 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
         [contentHash('Tea'), 'DE Tea'],
       ]),
     );
-    expect(spentAfter[2]).toBe(spentAfter[1]);
-    expect(logs.filter((line) => line.includes('its full-answer retry did not fit'))).toHaveLength(
-      1,
-    );
-    // The first run stops at the kept string (its cut cascade paid), the second asks only Tea,
-    // the third asks nothing.
+    expect(spentAfter[3]).toBe(spentAfter[2]);
+    expect(logs).toEqual([
+      expect.stringContaining(
+        `${contentHash('Endless')} kept in its source language: ${PROGRESS_LOG}`,
+      ),
+    ]);
+    // The first run stores Soup, so Endless (its retry unfit) is not kept and waits; the second
+    // run stores nothing and stops at the same retry, so Endless keeps its source; the third asks
+    // only Tea, the fourth nothing.
     expect(provider.asked).toEqual([
       ['Soup', 'Endless', 'Tea'],
       ['Soup', 'Endless'],
       ['Soup'],
       ['Endless'],
+      ['Endless', 'Tea'],
+      ['Endless'],
       ['Tea'],
     ]);
-    expect(askedAfter).toEqual([4, 5, 5]);
+    expect(askedAfter).toEqual([4, 6, 7, 7]);
   });
 
   it('stops at its cap between halves, storing what came back', async () => {
@@ -973,6 +995,231 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     );
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.0044');
     expect((await data.job())?.status).toBe('failed');
+  });
+});
+
+describe('the progress rule: a run that stores nothing at its cap keeps one string (5.8)', () => {
+  /** A cut answer billed its whole answer cap. */
+  const billedCap = (request: TurnRequest) => ({
+    stopReason: 'max_tokens' as const,
+    usage: {
+      inputTokens: 1_000,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: request.maxTokens,
+    },
+  });
+
+  it('a cap holding one two-string call that is always cut: a string is resolved in each of the first two runs, then spend stops growing (F1)', async () => {
+    const cut = (asked: Record<string, string>, request: TurnRequest) =>
+      Object.keys(asked).length > 1 ? billedCap(request) : {};
+    const items = [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')];
+    const uncapped = await setup(items);
+    const granted = recordReservations(uncapped.jobs);
+    const all = translator(cut);
+    await uncapped.runner(all).enqueueFor(uncapped.owner);
+    await uncapped.runner(all).tick();
+    const [pair] = granted;
+    if (pair === undefined) {
+      throw new Error('nothing reserved');
+    }
+    const cap = new Decimal(pair).plus('0.0001').toString();
+    const data = await setup(items);
+    const provider = translator(cut);
+    const logs: string[] = [];
+    const spentAfter: string[] = [];
+    const resolvedAfter: number[] = [];
+    for (let run = 0; run < 4; run += 1) {
+      await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+      await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+      spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+      resolvedAfter.push((await data.translations.translated(data.owner, 'de')).size);
+    }
+    // Run 1: the pair is cut and leaves too little for Soup alone, nothing stored: Soup, the first
+    // string of the call it stopped at, keeps its source. Run 2: Tea alone answers.
+    expect(provider.asked).toEqual([['Soup', 'Tea'], ['Tea']]);
+    expect(resolvedAfter).toEqual([1, 2, 2, 2]);
+    expect(spentAfter[3]).toBe(spentAfter[1]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [contentHash('Soup'), contentHash('Tea')]),
+    ).toEqual(
+      new Map([
+        [contentHash('Soup'), 'Soup'],
+        [contentHash('Tea'), 'DE Tea'],
+      ]),
+    );
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
+      expect.stringContaining(`${contentHash('Soup')} kept in its source language`),
+    ]);
+  });
+
+  it('a string cut late in a run, after others drained the cap, is not kept: the next run translates it (F2a)', async () => {
+    const cut = (asked: Record<string, string>, request: TurnRequest) =>
+      Object.values(asked).includes('Soup') && request.maxTokens < 8_000
+        ? { stopReason: 'max_tokens' as const }
+        : {};
+    const items = [itemFor('a', 'Tea', ''), itemFor('b', 'Soup', '')];
+    // The retry's estimate, from a run with room for it: the largest reservation granted.
+    const uncapped = await setup(items);
+    const granted = recordReservations(uncapped.jobs);
+    const all = translator(cut);
+    await uncapped.runner(all).enqueueFor(uncapped.owner);
+    await uncapped.runner(all).tick();
+    const retryEstimate = granted.reduce(
+      (largest, amount) => (largest.greaterThan(amount) ? largest : new Decimal(amount)),
+      new Decimal(0),
+    );
+    // A fresh run holds Soup's cut call and its retry; after the cut pair and Tea, it does not.
+    const cap = new Decimal(CALL_COST).plus(retryEstimate).plus('0.0005').toString();
+    const data = await setup(items);
+    const provider = translator(cut);
+    const logs: string[] = [];
+    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Tea', 'Soup'], ['Tea'], ['Soup']]);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(
+      new Set([contentHash('Tea')]),
+    );
+    expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
+    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked.slice(3)).toEqual([['Soup'], ['Soup']]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
+      new Map([[contentHash('Soup'), 'DE Soup']]),
+    );
+    expect(
+      (await data.translations.listing(data.owner, 'de')).every(
+        (entry) => entry.keptSource === undefined,
+      ),
+    ).toBe(true);
+    expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
+  });
+
+  it('a string cut in a later batch of a run that stored an earlier one is not kept: the next run translates it (F2a)', async () => {
+    const cut = (asked: Record<string, string>, request: TurnRequest) =>
+      Object.values(asked).includes('Soup') && request.maxTokens < 8_000
+        ? { stopReason: 'max_tokens' as const }
+        : {};
+    const items = [...titles(40), itemFor('s', 'Soup', '')];
+    const uncapped = await setup(items);
+    const granted = recordReservations(uncapped.jobs);
+    const all = translator(cut);
+    await uncapped.runner(all).enqueueFor(uncapped.owner);
+    await uncapped.runner(all).tick();
+    const retryEstimate = granted.reduce(
+      (largest, amount) => (largest.greaterThan(amount) ? largest : new Decimal(amount)),
+      new Decimal(0),
+    );
+    const cap = new Decimal(CALL_COST).plus(retryEstimate).plus('0.0005').toString();
+    const data = await setup(items);
+    const provider = translator(cut);
+    const logs: string[] = [];
+    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap, log: (line) => logs.push(line) }).tick();
+    // The forty titles are stored by the first batch; Soup, cut in the second, cannot be retried.
+    expect(provider.asked.map((batch) => batch.length)).toEqual([40, 1]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(40);
+    expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
+    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: cap }).tick();
+    expect(provider.asked.slice(2)).toEqual([['Soup'], ['Soup']]);
+    expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
+      new Map([[contentHash('Soup'), 'DE Soup']]),
+    );
+  });
+
+  it('a retry that finds no cap left stops the run at its cap: a run that stored nothing keeps the string (M1)', async () => {
+    const uncapped = await setup([itemFor('a', 'Soup', '')]);
+    const granted = recordReservations(uncapped.jobs);
+    const plain = translator();
+    await uncapped.runner(plain).enqueueFor(uncapped.owner);
+    await uncapped.runner(plain).tick();
+    const [first] = granted;
+    if (first === undefined) {
+      throw new Error('nothing reserved');
+    }
+    // The cut call is billed at least the whole cap: its retry finds nothing left.
+    const capTokens = new Decimal(first)
+      .times(1_000_000)
+      .toDecimalPlaces(0, Decimal.ROUND_UP)
+      .toNumber();
+    const cut = (_asked: Record<string, string>, request: TurnRequest) =>
+      request.maxTokens < 8_000
+        ? {
+            stopReason: 'max_tokens' as const,
+            usage: {
+              inputTokens: capTokens,
+              cachedInputTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 0,
+            },
+          }
+        : {};
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const provider = translator(cut);
+    const logs: string[] = [];
+    await data.runner(provider, { maxUsd: first }).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: first, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup']]);
+    expect(
+      new Decimal((await data.jobs.used(data.owner, NOW)).spent).greaterThanOrEqualTo(first),
+    ).toBe(true);
+    expect((await data.translations.listing(data.owner, 'de'))[0]).toEqual({
+      hash: contentHash('Soup'),
+      machine: 'Soup',
+      keptSource: true,
+    });
+    expect(logs.filter((line) => line.includes('kept in its source language'))).toEqual([
+      expect.stringContaining(PROGRESS_LOG),
+    ]);
+  });
+
+  it('a renewal refused before the retry is no stop at the cap: nothing is kept (M4)', async () => {
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const provider = translator((_asked, request) =>
+      request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {},
+    );
+    await data.runner(provider).enqueueFor(data.owner);
+    // The check before the first call passes, the one before the retry is refused; the lease
+    // itself (its renewals with onHeld) is kept.
+    const original = data.translations.renew.bind(data.translations);
+    let checks = 0;
+    data.translations.renew = async (job, holder, now, onHeld) => {
+      if (onHeld !== undefined) {
+        return original(job, holder, now, onHeld);
+      }
+      checks += 1;
+      return checks === 1 ? original(job, holder, now) : false;
+    };
+    const logs: string[] = [];
+    await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+    data.translations.renew = original;
+    expect(checks).toBe(2);
+    expect(provider.asked).toEqual([['Soup']]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('a lease lost during the cut call is no stop at the cap: nothing is kept (M4)', async () => {
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const original = data.translations.renew.bind(data.translations);
+    const provider = translator(async (_asked, request) => {
+      if (request.maxTokens >= 8_000) {
+        return {};
+      }
+      data.translations.renew = async (job, holder, now, onHeld) =>
+        onHeld === undefined ? original(job, holder, now) : false;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return { stopReason: 'max_tokens' };
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    const logs: string[] = [];
+    await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+    data.translations.renew = original;
+    expect(provider.asked).toEqual([['Soup']]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
   });
 });
 

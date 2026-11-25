@@ -9,9 +9,7 @@ import {
   createAnthropicProvider,
   createCascadeProvider,
   createOpenAiCompatibleProvider,
-  smallestExtractionEstimate,
   smallestFullAnswerExtractionEstimate,
-  smallestImageExtractionEstimate,
   smallestTranslationEstimate,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
@@ -650,8 +648,8 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
     importMaxUsd: capHoldingOneCall(
       'ASKR_IMPORT_MAX_USD',
       env.ASKR_IMPORT_MAX_USD ?? DEFAULT_IMPORT_MAX_USD,
-      smallestImportEstimate(price),
-      "an import call's estimate at its full answer cap",
+      smallestFullAnswerExtractionEstimate(price),
+      "the smallest import call's estimate at its full answer cap",
     ),
     translationMaxUsd: capHoldingOneCall(
       'ASKR_TRANSLATION_MAX_USD',
@@ -663,21 +661,11 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
 }
 
 /**
- * What an import's cap must hold (5.8): the largest of the smallest text and image calls, each at
- * its first answer cap and at its full answer cap (EXTRACT_MAX_TOKENS), so a single unit or a
- * photo whose answer was cut can always be read again within the cap.
- */
-function smallestImportEstimate(price: ModelPrice): Decimal {
-  return [
-    smallestExtractionEstimate(price),
-    smallestImageExtractionEstimate(price),
-    smallestFullAnswerExtractionEstimate(price),
-  ].reduce((largest, estimate) => (estimate.greaterThan(largest) ? estimate : largest));
-}
-
-/**
- * A per-job cap, refused when it cannot hold the call it must (5.8): for an import, a text unit
- * and a photo read at the full answer cap; for a translation, its smallest call.
+ * A per-job cap, refused when it cannot hold the call it must (5.8): for an import, the smallest
+ * text unit and photo read at the full answer cap (EXTRACT_MAX_TOKENS), so the smallest cut unit
+ * or photo can be read again within the cap (a larger one may not: it stops with `cap_too_low`;
+ * the full-answer floor is above the first-answer ones, so it covers them); for a translation,
+ * its smallest call.
  */
 function capHoldingOneCall(name: string, value: string, smallest: Decimal, what: string): string {
   const cap = positiveUsd(name, value);

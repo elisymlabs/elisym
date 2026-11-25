@@ -772,7 +772,7 @@ describe('translations (7, m7, F12)', () => {
     const { container } = mounted;
     await settle(() => text(container).includes('5 oz'));
     const row = container.querySelectorAll('li')[0];
-    expect(row?.textContent).toContain('kept in the source language (a number differed)');
+    expect(row?.textContent).toContain('kept in the source language: type your own translation');
     expect(row?.textContent).not.toContain('machine translated');
     const button = row?.querySelector('button');
     expect(button?.textContent).toBe('Save');

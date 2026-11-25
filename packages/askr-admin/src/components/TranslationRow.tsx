@@ -27,7 +27,7 @@ export function TranslationRow({ entry, typed, onType, onSave }: Props) {
   const approve = machineOnly && !keptSource && typed === shown;
   let note: string | undefined;
   if (keptSource) {
-    note = 'kept in the source language (a number differed)';
+    note = 'kept in the source language: type your own translation';
   } else if (machineOnly) {
     note = 'machine translated';
   }
