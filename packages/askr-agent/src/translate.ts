@@ -7,6 +7,7 @@ import {
   type TurnRequest,
   type Usage,
   ANSWER_STOP_REASONS,
+  DECLINED_STOP_REASONS,
   LlmError,
   TRUNCATED_STOP_REASONS,
   costOf,
@@ -129,6 +130,21 @@ export class TranslationCutError extends LlmError {
   constructor(stopReason: string, cost: Decimal) {
     super(`translation stopped: ${stopReason}`, undefined, cost);
     this.name = 'TranslationCutError';
+  }
+}
+
+/**
+ * The model's own answer that cannot be used (F3): it answered (an answer stop reason) but not
+ * with the JSON asked for, or it declined (a refusal or a content filter), and in both cases it
+ * wrote output tokens, so the call was really paid for and the same strings would come back the
+ * same on every run. A provider glitch (no output tokens, a stop reason not known yet, 'unknown',
+ * OpenRouter's 'error') is a plain LlmError instead: the run fails and the strings are asked
+ * again.
+ */
+export class TranslationUnusableError extends LlmError {
+  constructor(message: string, cost: Decimal) {
+    super(message, undefined, cost);
+    this.name = 'TranslationUnusableError';
   }
 }
 
@@ -351,9 +367,12 @@ export function smallestTranslationEstimate(price: ModelPrice): Decimal {
  * `keptSource`, as is a source holding a placeholder bracket itself (never sent: its numbers
  * could not be told apart), too number-heavy to send (F3), or masking to numbers glued across an
  * invisible character (round 13 F1). With nothing left to send, no call is made. An answer cut
- * at its token cap throws a TranslationCutError, other unusable answers (not the JSON asked for,
- * another stop reason) an LlmError with no status, both carrying the call's cost; the runner
- * treats the latter as an answer that dropped every string.
+ * at its token cap throws a TranslationCutError; the model's own unusable answer (an answer stop
+ * reason with text that is not the JSON asked for, or a refusal or content filter, with output
+ * tokens written) a TranslationUnusableError, which the runner treats as an answer that dropped
+ * every string; any other stop reason ('unknown', 'error', one not known yet) or an answer with no
+ * output tokens is a provider glitch, a plain LlmError that fails the run. Each carries the call's
+ * cost.
  */
 export async function translateStrings(input: {
   call: TranslationCall;
@@ -374,12 +393,20 @@ export async function translateStrings(input: {
   if (TRUNCATED_STOP_REASONS.includes(response.stopReason)) {
     throw new TranslationCutError(response.stopReason, cost);
   }
+  const wrote = response.usage.outputTokens > 0;
+  if (DECLINED_STOP_REASONS.includes(response.stopReason) && wrote) {
+    throw new TranslationUnusableError(`translation declined: ${response.stopReason}`, cost);
+  }
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
     throw new LlmError(`translation stopped: ${response.stopReason}`, undefined, cost);
   }
   const answer = AnswerSchema.safeParse(answerJson(response.text));
   if (!answer.success) {
-    throw new LlmError('translation answer is not the JSON asked for', undefined, cost);
+    const message = 'translation answer is not the JSON asked for';
+    if (wrote) {
+      throw new TranslationUnusableError(message, cost);
+    }
+    throw new LlmError(message, undefined, cost);
   }
   for (const [id, text] of Object.entries(answer.data.translations)) {
     const source = asked.get(id);

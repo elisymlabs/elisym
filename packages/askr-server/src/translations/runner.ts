@@ -1,5 +1,4 @@
 import {
-  LlmError,
   type LlmProvider,
   type ModelPrice,
   type StoreCatalog,
@@ -7,6 +6,7 @@ import {
   type TranslationSource,
   TRANSLATE_MAX_TOKENS,
   TranslationCutError,
+  TranslationUnusableError,
   buildTranslationCall,
   maskNumbers,
   neverSent,
@@ -217,7 +217,8 @@ export class TranslationRunner {
    * its cap (`unfit` 'cap') records the first sendable string of the call it stopped at in its
    * source language, logged. Paid progress is what a paid call brought: a translation, or a
    * string kept in its source language because its answer changed a number, was still cut at
-   * TRANSLATE_MAX_TOKENS, was dropped (F2), or came back not in the form asked for (F3), and a
+   * TRANSLATE_MAX_TOKENS, was dropped (F2), or was the model's own unusable answer with output
+   * tokens written (F3), and a
    * string whose full-answer retry is above the run's whole cap (its cut call was paid). Records
    * made for free do not count: a never-sent string, and one whose first call's estimate is above
    * the run's whole cap. Every run so makes progress, and what one string can cost is bounded by
@@ -263,10 +264,12 @@ export class TranslationRunner {
    * reservation. An answer that drops a string (its id missing, empty, or implausibly long) is
    * asked again later, but a single string dropped keeps its source text, logged, so it is not
    * paid for on every run, and a batch whose every string was dropped is asked in halves, down to
-   * single strings (F2). An answer the model could not give in the form asked for (not the JSON
-   * asked for, or another stop reason: paid, and the same on every run) is treated as one whose
-   * every string was dropped (F3); a provider status, a network error or an abort still fails
-   * the run, keeping nothing of that call. `stopped`: the cap, the budget or the lease ended the
+   * single strings (F2). The model's own unusable answer (`TranslationUnusableError`: an answer
+   * that is not the JSON asked for, or a refusal, with output tokens written, so paid and the same
+   * on every run) is asked in halves under the breaker (`inHalves`) and a single string keeps its
+   * source text (F3); a provider glitch (no output tokens, an unknown or 'error' stop reason), a
+   * provider status, a network error or an abort fails the run, keeping nothing of that call, and
+   * the strings are asked again by a later run. `stopped`: the cap, the budget or the lease ended the
    * run before every string was asked; what came back so far is still returned, with the error of
    * a half that failed after others answered.
    */
@@ -336,14 +339,15 @@ export class TranslationRunner {
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
-    let unusable = false;
+    let unusable: TranslationUnusableError | undefined;
     try {
       result = await translateStrings({ call, provider: model.provider });
       outcome = { cost: result.cost };
     } catch (error) {
       outcome = { error };
-      unusable = unusableAnswer(error);
-      if (!unusable && !(error instanceof TranslationCutError)) {
+      if (error instanceof TranslationUnusableError) {
+        unusable = error;
+      } else if (!(error instanceof TranslationCutError)) {
         throw error;
       }
     } finally {
@@ -375,14 +379,22 @@ export class TranslationRunner {
         return { texts, kept, stopped: false, paid: true };
       }
     }
-    if (result !== undefined || unusable) {
+    if (unusable !== undefined) {
+      if (input.probe === true) {
+        // Half of a batch that came back unusable: its sibling is asked before it is halved, so a
+        // systemic failure stops at the breaker (`inHalves`).
+        return { texts, kept, stopped: false, paid: false, unusable: { batch, error: unusable } };
+      }
+      return this.afterUnusable(input, batch, texts, kept);
+    }
+    if (result !== undefined) {
       if (batch.length > 1) {
-        // Every string dropped, or an answer not in the form asked for: halved down to single
-        // strings, so the rule below applies (F2, F3).
+        // Every string dropped: halved down to single strings, so the rule below applies (F2).
         return this.inHalves(input, batch, texts, kept);
       }
-      const why = unusable ? 'whose answer was not in the form asked for' : 'the answer dropped';
-      this.log(`translation ${attempt.jobId}: a string ${why} is kept in its source language`);
+      this.log(
+        `translation ${attempt.jobId}: a string the answer dropped is kept in its source language`,
+      );
       keepSource(batch, first.id, texts, kept);
       return { texts, kept, stopped: false, paid: true };
     }
@@ -408,22 +420,55 @@ export class TranslationRunner {
   }
 
   /**
+   * A batch the model answered unusably (F3, `TranslationUnusableError`, paid: it wrote output
+   * tokens): a single string keeps its source text, logged, so it is not paid for on every run;
+   * a larger batch is asked in halves under the breaker (`inHalves`).
+   */
+  private async afterUnusable(
+    input: BatchInput,
+    batch: readonly TranslationSource[],
+    texts: Map<string, string>,
+    kept: Set<string>,
+  ): Promise<BatchOutcome> {
+    const [first] = batch;
+    if (batch.length > 1 || first === undefined) {
+      return this.inHalves(input, batch, texts, kept, true);
+    }
+    this.log(
+      `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for is kept in its source language`,
+    );
+    keepSource(batch, first.id, texts, kept);
+    return { texts, kept, stopped: false, paid: true };
+  }
+
+  /**
    * Ask a batch again in two halves, one after the other, adding what each brings to `texts` and
    * `kept`; stops at the first half that stops (its error, if any, carried after what came back).
    * `paid` when either half brought paid progress.
+   *
+   * After an unusable answer (`afterUnusable`), the breaker: each half is asked once without
+   * halving it on its own unusable answer, and only once the other half answered is an unusable
+   * half halved (or, alone, kept). Both unusable means the failure is systemic (the model or the provider answers nothing usable,
+   * whatever is asked): the run fails with the second half's error after at most 3 calls, keeping
+   * nothing from this cascade, and the strings are asked again by a later run. One deterministic
+   * bad string sits in one half, so the other half still answers and the unusable half is then
+   * halved down to that single string, which keeps its source text. The trade-off: two bad strings
+   * split across the halves fail the run visibly, as every unusable answer did before F3.
    */
   private async inHalves(
     input: BatchInput,
     batch: readonly TranslationSource[],
     texts: Map<string, string>,
     kept: Set<string>,
+    afterUnusable = false,
   ): Promise<BatchOutcome> {
     const middle = Math.ceil(batch.length / 2);
     let paid = false;
+    let pending: readonly TranslationSource[] | undefined;
     for (const half of [batch.slice(0, middle), batch.slice(middle)]) {
       let part: BatchOutcome;
       try {
-        part = await this.translateBatch({ ...input, batch: half });
+        part = await this.translateBatch({ ...input, batch: half, probe: afterUnusable });
       } catch (error) {
         // The halves already answered were paid for: they are still stored before the job fails.
         return { texts, kept, stopped: true, paid, error };
@@ -439,6 +484,26 @@ export class TranslationRunner {
         // The half's `unfit` and `stalled` (the call it stopped at) and its error are carried up.
         return { ...part, texts, kept, stopped: true, paid };
       }
+      if (part.unusable !== undefined) {
+        if (pending !== undefined) {
+          this.log(
+            `translation ${input.attempt.jobId}: both halves of an unusable batch came back unusable, failing the run`,
+          );
+          throw part.unusable.error;
+        }
+        pending = part.unusable.batch;
+      }
+    }
+    if (pending !== undefined) {
+      // The other half answered: this half's unusable answer is its own, halved from here.
+      let part: BatchOutcome;
+      try {
+        part = await this.afterUnusable(input, pending, texts, kept);
+      } catch (error) {
+        // The other half was paid for and answered: it is still stored before the job fails.
+        return { texts, kept, stopped: true, paid, error };
+      }
+      return { ...part, paid: paid || part.paid };
     }
     return { texts, kept, stopped: false, paid };
   }
@@ -453,6 +518,11 @@ interface BatchInput {
   lease: { lost: () => boolean };
   /** A single string cut once, asked again at TRANSLATE_MAX_TOKENS (F2). */
   fullAnswer?: boolean;
+  /**
+   * A half asked under the breaker (`inHalves`): an unusable answer comes back as `unusable`,
+   * neither halved nor kept.
+   */
+  probe?: boolean;
 }
 
 /**
@@ -469,9 +539,10 @@ interface BatchOutcome {
   /**
    * A paid call brought progress (the progress rule, 5.8): a translation, or a string kept in its
    * source language because its answer changed a number, was still cut at TRANSLATE_MAX_TOKENS,
-   * was dropped or was not in the form asked for, or because its full-answer retry (after a paid
-   * cut call) is above the run's whole cap. Never-sent strings and strings whose first call is
-   * above the run's whole cap are recorded for free: they do not count.
+   * was dropped or was the model's own unusable answer (`TranslationUnusableError`, which requires
+   * output tokens, so the call was really paid for), or because its full-answer retry (after a
+   * paid cut call) is above the run's whole cap. Never-sent strings and strings whose first call
+   * is above the run's whole cap are recorded for free: they do not count.
    */
   paid: boolean;
   /**
@@ -487,21 +558,11 @@ interface BatchOutcome {
   stalled?: TranslationSource;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
   error?: unknown;
-}
-
-/**
- * A paid answer the model could not give in the form asked for (F3): not the JSON asked for, or a
- * stop reason that is neither an answer nor a cut. `translateStrings` throws it with the call's
- * cost and no status; a cut (`TranslationCutError`), a provider status (no cost), a network error
- * or an abort (not an LlmError) is not one.
- */
-function unusableAnswer(error: unknown): boolean {
-  return (
-    error instanceof LlmError &&
-    !(error instanceof TranslationCutError) &&
-    error.status === undefined &&
-    error.cost !== undefined
-  );
+  /**
+   * A half asked under the breaker (`probe`) came back unusable: its sendable strings, neither
+   * halved nor kept yet, and the error to fail the run with when its sibling does too.
+   */
+  unusable?: { batch: readonly TranslationSource[]; error: TranslationUnusableError };
 }
 
 /** Record a batch string as its own translation, kept in the source language (7). */

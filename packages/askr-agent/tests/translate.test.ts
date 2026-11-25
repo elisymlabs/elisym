@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
 import {
   TranslationCutError,
+  TranslationUnusableError,
   buildTranslationCall,
   maskNumbers,
   neverSent,
@@ -12,7 +13,11 @@ import {
 
 const PRICE = { input: '1', cachedInput: '0.1', cacheWrite: '1', output: '2' };
 
-function stub(text: string, stopReason = 'end_turn'): LlmProvider & { requests: TurnRequest[] } {
+function stub(
+  text: string,
+  stopReason = 'end_turn',
+  outputTokens = 500,
+): LlmProvider & { requests: TurnRequest[] } {
   const requests: TurnRequest[] = [];
   return {
     model: 'stub',
@@ -22,7 +27,7 @@ function stub(text: string, stopReason = 'end_turn'): LlmProvider & { requests: 
       return {
         text,
         toolCalls: [],
-        usage: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 500 },
+        usage: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens },
         stopReason,
       };
     },
@@ -681,5 +686,57 @@ describe('translateStrings, round 13', () => {
   it('keeps the invisible characters of an answer it restores (F6)', () => {
     const source = maskNumbers('5 g, 0 sugar');
     expect(unmaskNumbers('⟦1:5⟧ g,\u200b ⟦2:0⟧ Zucker', source)).toBe('5 g,\u200b 0 Zucker');
+  });
+});
+
+describe('translateStrings, unusable answers (F1)', () => {
+  const run = (text: string, stop: string, outputTokens: number) =>
+    translate({
+      provider: stub(text, stop, outputTokens),
+      price: PRICE,
+      sources: [{ id: 'a', text: 'Soup' }],
+      from: 'en',
+      to: 'de',
+    }).then(
+      () => 'answered',
+      (error: unknown) => error,
+    );
+
+  it("throws a TranslationUnusableError only for the model's own paid answer", async () => {
+    const cases: [string, string, number][] = [
+      ['no json', 'end_turn', 1],
+      ['no json', 'stop', 500],
+      ['', 'refusal', 1],
+      ['I cannot help', 'content_filter', 500],
+    ];
+    for (const [text, stop, outputTokens] of cases) {
+      const error = await run(text, stop, outputTokens);
+      expect(error, `${stop} ${outputTokens}`).toBeInstanceOf(TranslationUnusableError);
+      expect(error instanceof LlmError ? error.status : 'other').toBeUndefined();
+      expect(error instanceof LlmError ? error.cost?.toString() : undefined).toBeDefined();
+    }
+  });
+
+  it('throws a plain LlmError for a provider glitch: no output tokens or a stop reason not an answer', async () => {
+    const cases: [string, string, number][] = [
+      ['no json', 'end_turn', 0],
+      ['', 'refusal', 0],
+      ['', 'content_filter', 0],
+      ['', 'unknown', 0],
+      ['no json', 'unknown', 500],
+      ['', 'error', 500],
+      ['{"translations": {"a": "Suppe"}}', 'pause_turn', 500],
+    ];
+    for (const [text, stop, outputTokens] of cases) {
+      const error = await run(text, stop, outputTokens);
+      expect(error, `${stop} ${outputTokens}`).toBeInstanceOf(LlmError);
+      expect(error, `${stop} ${outputTokens}`).not.toBeInstanceOf(TranslationUnusableError);
+      expect(error, `${stop} ${outputTokens}`).not.toBeInstanceOf(TranslationCutError);
+    }
+  });
+
+  it('a cut answer stays a TranslationCutError, and the JSON asked for is an answer', async () => {
+    expect(await run('{"translations": {', 'max_tokens', 500)).toBeInstanceOf(TranslationCutError);
+    expect(await run('{"translations": {"a": "Suppe"}}', 'end_turn', 1)).toBe('answered');
   });
 });

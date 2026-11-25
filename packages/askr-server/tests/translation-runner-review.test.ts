@@ -390,41 +390,90 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     expect(logs).toEqual([]);
   });
 
-  it('an answer declined or not the JSON asked for is charged its price, asked in halves, each string kept, and spend stops growing (F3)', async () => {
+  it('a string the model declined or did not answer as JSON is charged its price, kept alone, the rest translated, and spend stops growing (F3)', async () => {
     const UNUSABLE_LOG =
       'a string whose answer was not in the form asked for is kept in its source language';
     for (const [name, answer] of [
       ['declined', { stopReason: 'refusal' }],
+      ['filtered', { stopReason: 'content_filter' }],
       ['not JSON', { text: 'Sorry, here you go: Suppe' }],
-      ['an unknown stop reason', { stopReason: 'unknown' }],
+    ] as const) {
+      for (const bad of ['Soup', 'Tea']) {
+        const label = `${name}, ${bad}`;
+        const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+        const provider = translator((asked) => (Object.values(asked).includes(bad) ? answer : {}));
+        const logs: string[] = [];
+        const spentAfter: string[] = [];
+        for (let run = 0; run < 3; run += 1) {
+          await data.runner(provider).enqueueFor(data.owner);
+          await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+          spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+        }
+        expect(
+          provider.asked.map((batch) => batch.length),
+          label,
+        ).toEqual([2, 1, 1]);
+        expect(spentAfter, label).toEqual(['0.0033', '0.0033', '0.0033']);
+        const listing = await data.translations.listing(data.owner, 'de');
+        const good = bad === 'Soup' ? 'Tea' : 'Soup';
+        expect(
+          listing.map((entry) => [entry.machine, entry.keptSource === true]).sort(),
+          label,
+        ).toEqual(
+          [
+            [bad, true],
+            [`DE ${good}`, false],
+          ].sort(),
+        );
+        const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
+        expect(logs, label).toEqual([`translation ${row?.id}: ${UNUSABLE_LOG}`]);
+        const job = await data.job();
+        expect([job?.status, Number(job?.cost)], label).toEqual(['done', 0.0033]);
+      }
+    }
+  });
+
+  it('a provider glitch (no output tokens, an unknown or an error stop reason) fails every run, keeping nothing, and the next run asks again (F1, G3)', async () => {
+    const zero = { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+    for (const [name, answer, spent] of [
+      ['no usage at all', { text: '', usage: zero }, '0'],
+      [
+        'not JSON with no output tokens',
+        { text: 'Sorry', usage: { ...zero, inputTokens: 1_000 } },
+        '0.003',
+      ],
+      ['declined with no output tokens', { stopReason: 'refusal', usage: zero }, '0'],
+      ['an unknown stop reason', { text: '', stopReason: 'unknown' }, '0.0033'],
+      ['an unknown stop reason with an answer', { stopReason: 'unknown' }, '0.0033'],
+      ['an OpenRouter error', { text: '', stopReason: 'error' }, '0.0033'],
+      ['a stop reason not known yet', { stopReason: 'pause_turn' }, '0.0033'],
     ] as const) {
       const data = await setup(titles(2));
       const provider = translator(() => answer);
-      const logs: string[] = [];
-      const spentAfter: string[] = [];
       for (let run = 0; run < 3; run += 1) {
         await data.runner(provider).enqueueFor(data.owner);
-        await data.runner(provider, { log: (line) => logs.push(line) }).tick();
-        spentAfter.push((await data.jobs.used(data.owner, NOW)).spent);
+        await data.runner(provider).tick();
+        expect((await data.job())?.status, name).toBe('failed');
+        await data.seeded.db.query('delete from translation_jobs');
       }
       expect(
         provider.asked.map((batch) => batch.length),
         name,
-      ).toEqual([2, 1, 1]);
-      expect(spentAfter, name).toEqual(['0.0033', '0.0033', '0.0033']);
-      const listing = await data.translations.listing(data.owner, 'de');
-      expect(listing.map((entry) => [entry.machine, entry.keptSource]).sort(), name).toEqual([
-        ['Dish 0', true],
-        ['Dish 1', true],
-      ]);
-      const [row] = await data.seeded.db.query<{ id: string }>('select id from translation_jobs');
-      expect(logs, name).toEqual([
-        `translation ${row?.id}: ${UNUSABLE_LOG}`,
-        `translation ${row?.id}: ${UNUSABLE_LOG}`,
-      ]);
-      const job = await data.job();
-      expect([job?.status, Number(job?.cost)], name).toEqual(['done', 0.0033]);
+      ).toEqual([2, 2, 2]);
+      expect(await data.translations.listing(data.owner, 'de'), name).toEqual([]);
+      expect((await data.jobs.used(data.owner, NOW)).spent, name).toBe(spent);
     }
+  });
+
+  it("the reviewer's 45 titles answered empty with an unknown stop reason and no usage: one call, nothing kept, the job failed (F1)", async () => {
+    const zero = { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+    const data = await setup(titles(45));
+    const provider = translator(() => ({ text: '', stopReason: 'unknown', usage: zero }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([40]);
+    expect(await data.translations.listing(data.owner, 'de')).toEqual([]);
+    expect((await data.job())?.status).toBe('failed');
   });
 
   it('a provider status, a network error, an abort or a failure with no price fails the run on every attempt, keeping nothing (F3)', async () => {
@@ -1806,6 +1855,17 @@ describe('only paid progress puts the progress rule off (5.8, second confirming 
         kept: false,
       },
       {
+        name: 'a single string kept because the model did not answer it as JSON, paid (after the pair was dropped, G1)',
+        items: [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')],
+        answer: (asked) =>
+          Object.keys(asked).length > 1
+            ? { ...dropAll(), usage: tiny }
+            : { text: 'Sorry', usage: { ...drained, outputTokens: 1 } },
+        cap: '0.005',
+        resolved: ['Soup'],
+        kept: true,
+      },
+      {
         name: 'a single string kept because its answer dropped it (after the pair was dropped)',
         items: [itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')],
         answer: (asked) => ({
@@ -1967,5 +2027,154 @@ describe('a string an answer dropped is not paid for on every run (5.8, second c
         [contentHash('Tea'), 'Tea'],
       ]),
     );
+  });
+});
+
+describe('the breaker: a batch unusable in both halves fails the run (5.8, F1)', () => {
+  const BREAKER_LOG = 'both halves of an unusable batch came back unusable, failing the run';
+  const DISHES = ['Soup', 'Tea', 'Cake', 'Bread'];
+  const dishes = () => DISHES.map((dish, index) => itemFor(`w${index}`, dish, ''));
+  /** The model declines every call that holds one of `bad`. */
+  const declining = (bad: readonly string[]) =>
+    translator((asked) =>
+      Object.values(asked).some((value) => bad.includes(value)) ? { stopReason: 'refusal' } : {},
+    );
+
+  it('a batch always unusable fails after 3 calls on every run, keeping nothing', async () => {
+    for (const count of [2, 3, 4]) {
+      const data = await setup(titles(count));
+      const provider = translator(() => ({ stopReason: 'refusal' }));
+      const logs: string[] = [];
+      for (let run = 0; run < 2; run += 1) {
+        await data.runner(provider).enqueueFor(data.owner);
+        await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+        expect((await data.job())?.status, `${count}`).toBe('failed');
+        await data.seeded.db.query('delete from translation_jobs');
+      }
+      const middle = Math.ceil(count / 2);
+      const run = [count, middle, count - middle];
+      expect(
+        provider.asked.map((batch) => batch.length),
+        `${count}`,
+      ).toEqual([...run, ...run]);
+      expect(await data.translations.listing(data.owner, 'de'), `${count}`).toEqual([]);
+      expect(
+        logs.filter((line) => line.includes(BREAKER_LOG)),
+        `${count}`,
+      ).toHaveLength(2);
+      expect((await data.jobs.used(data.owner, NOW)).spent, `${count}`).toBe('0.0066');
+    }
+  });
+
+  it('one bad string in a batch is kept alone and the rest are translated, wherever it sits', async () => {
+    for (const bad of DISHES) {
+      const data = await setup(dishes());
+      const provider = declining([bad]);
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+      expect(
+        provider.asked.map((batch) => batch.length),
+        bad,
+      ).toEqual([4, 2, 2, 1, 1]);
+      const listing = await data.translations.listing(data.owner, 'de');
+      expect(
+        listing.map((entry) => [entry.machine, entry.keptSource === true]).sort(),
+        bad,
+      ).toEqual(DISHES.map((dish) => (dish === bad ? [bad, true] : [`DE ${dish}`, false])).sort());
+      expect(
+        logs.filter((line) => line.includes(BREAKER_LOG)),
+        bad,
+      ).toEqual([]);
+      expect((await data.job())?.status, bad).toBe('done');
+    }
+  });
+
+  it('two bad strings in one half: the other half is stored, then the breaker fails the run', async () => {
+    const data = await setup(dishes());
+    const provider = declining(['Soup', 'Tea']);
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([DISHES, ['Soup', 'Tea'], ['Cake', 'Bread'], ['Soup'], ['Tea']]);
+    const listing = await data.translations.listing(data.owner, 'de');
+    expect(listing.map((entry) => entry.machine).sort()).toEqual(['DE Bread', 'DE Cake']);
+    expect(logs.filter((line) => line.includes(BREAKER_LOG))).toHaveLength(1);
+    expect((await data.job())?.status).toBe('failed');
+  });
+
+  it('two bad strings split across the halves fail the run visibly after 3 calls (the trade-off)', async () => {
+    const data = await setup(dishes());
+    const provider = declining(['Soup', 'Cake']);
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2, 2]);
+    expect(await data.translations.listing(data.owner, 'de')).toEqual([]);
+    expect((await data.job())?.status).toBe('failed');
+  });
+
+  /** Billed almost nothing, output written: an unusable answer. */
+  const tiny = { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 };
+  /** Billed about 0.0035, so a 0.005 cap has no room left for another call (about 0.002). */
+  const drained = {
+    inputTokens: 3_500,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 1,
+  };
+
+  it('a half the breaker found unusable is no paid progress: the string its other half stalled at is kept by the progress rule', async () => {
+    // A never-sent string is recorded for free beside them, so the run writes something either way.
+    const heavy = `${'1 '.repeat(20)}9`;
+    const data = await setup([
+      itemFor('a', 'Soup', ''),
+      itemFor('b', 'Tea', ''),
+      itemFor('c', heavy, ''),
+    ]);
+    const provider = translator((asked) => {
+      const values = Object.values(asked);
+      if (!values.includes('Soup')) {
+        return {};
+      }
+      return { stopReason: 'refusal', usage: values.length > 1 ? tiny : drained };
+    });
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.005', log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup', 'Tea'], ['Soup']]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [
+        contentHash('Soup'),
+        contentHash('Tea'),
+        contentHash(heavy),
+      ]),
+    ).toEqual(
+      new Map([
+        [contentHash(heavy), heavy],
+        [contentHash('Tea'), 'Tea'],
+      ]),
+    );
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([
+      expect.stringContaining(`${contentHash('Tea')} kept in its source language`),
+    ]);
+  });
+
+  it('the other half translated is paid progress: an unusable half stalled at the cap afterwards waits', async () => {
+    const data = await setup(dishes());
+    const provider = translator((asked) => {
+      const values = Object.values(asked);
+      if (values.includes('Soup') || values.includes('Tea')) {
+        return { stopReason: 'refusal', usage: tiny };
+      }
+      return { usage: drained };
+    });
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.005', log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([DISHES, ['Soup', 'Tea'], ['Cake', 'Bread']]);
+    const translated = await data.translations.translated(data.owner, 'de');
+    expect(translated).toEqual(new Set([contentHash('Cake'), contentHash('Bread')]));
+    expect(logs.filter((line) => line.includes(PROGRESS_LOG))).toEqual([]);
+    expect((await data.job())?.status).toBe('done');
   });
 });

@@ -93,6 +93,7 @@ export {
   TRANSLATE_MAX_TOKENS,
   TRANSLATE_MIN_TOKENS,
   TranslationCutError,
+  TranslationUnusableError,
   buildTranslationCall,
   maskNumbers,
   neverSent,
