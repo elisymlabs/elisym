@@ -5,6 +5,7 @@
  */
 import type { Command } from 'commander';
 import type { EmbedOptions } from './embed';
+import type { FieldsOptions } from './fields';
 import type { InitOptions } from './init';
 import type { PlanOptions } from './plan';
 import type { PolicyOptions } from './policy';
@@ -115,6 +116,23 @@ export function registerAskr(
     .option(PROFILE_FLAG, PROFILE_HELP)
     .action((options: PolicyOptions & ProfileOption) =>
       run({ command: 'policy', options }, context(options)),
+    );
+
+  askr
+    .command('fields')
+    .description(
+      "Show the store's product fields (allergens, sizes, ...), or publish them from a JSON file",
+    )
+    .option('--file <path>', 'a JSON file: { "fields": [...] }, replacing every field')
+    .option(
+      '--unstrict <name>',
+      'stop holding a strict field strict (it stays strict until listed); repeat for each',
+      collect,
+      [],
+    )
+    .option(PROFILE_FLAG, PROFILE_HELP)
+    .action((options: FieldsOptions & ProfileOption) =>
+      run({ command: 'fields', options }, context(options)),
     );
 
   askr

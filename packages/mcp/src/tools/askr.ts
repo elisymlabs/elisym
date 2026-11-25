@@ -9,12 +9,17 @@ import {
   ASKR_RELAYS,
   CONFIG_D_TAG,
   CatalogItemFieldsSchema,
+  FieldSchemaInputSchema,
+  FieldValueError,
   KIND_CONFIG,
   LIMITS,
   type SyncDiff,
   type SyncRelayClient,
   connectSyncClient,
+  type StoreSchema,
   parseConfig,
+  readStoreSchema,
+  setFieldSchema,
   setPolicy,
   syncCatalog,
 } from '@elisym/askr';
@@ -47,14 +52,23 @@ const NO_KEY =
  * product inside `syncCatalog`.
  */
 // Preserved attrs are for writers republishing a listing they read; the agent writes whole products.
-// Without field names every attr is a free one, so the agent sees the free cap.
+// Field names come from the store's schema, read on each call: at most 30 attrs outside it, and up
+// to 90 attr tags in all (a multi-enum value is one tag each).
 const ProductSchema = CatalogItemFieldsSchema.omit({
   createdAt: true,
   preservedAttrs: true,
   preservedSource: true,
   fieldNames: true,
 }).extend({
-  attrs: CatalogItemFieldsSchema.shape.attrs.unwrap().max(LIMITS.MAX_ATTRS).default([]),
+  attrs: CatalogItemFieldsSchema.shape.attrs
+    .unwrap()
+    .max(LIMITS.MAX_ATTR_TAGS)
+    .default([])
+    .describe(
+      `{name, value} pairs. A field of the store's schema (askr_set_fields) takes its own value ids ` +
+        '(one pair per value of a multi-enum; "none" for none; "all-listed" when the list is ' +
+        `complete); at most ${LIMITS.MAX_ATTRS} other attrs.`,
+    ),
 });
 
 const ProductsSchema = z
@@ -95,6 +109,24 @@ const PreviewSchema = z.object({
     ),
 });
 
+const SetFieldsSchema = z.object({
+  fields: FieldSchemaInputSchema.shape.fields.describe(
+    'The whole field schema, replacing the last one. Each field: name (the attr name products ' +
+      'use), label, type (enum, multi-enum, bool, number, date, text), values [{id, label, ' +
+      'aliases}] for enum types, retired (ids once used, never valid again), unit (numbers), ' +
+      'facet (a filter on the storefront), onCard, strict (a wrong answer is costly, such as ' +
+      'allergens: the assistant never reads unknown as "no").',
+  ),
+  unstrict: z
+    .array(z.string().min(1).max(32))
+    .max(LIMITS.MAX_RETIRED_VALUES)
+    .default([])
+    .describe(
+      'Names to stop holding strict. A name once strict stays strict even if the schema drops ' +
+        'it or marks it non-strict, until it is listed here.',
+    ),
+});
+
 const PolicySchema = z.object({
   slug: z.string().min(1).describe('Policy id, such as "returns" or "shipping".'),
   title: z.string().min(1).describe('Policy title shown to visitors.'),
@@ -104,6 +136,9 @@ const PolicySchema = z.object({
 export interface AskrToolDeps {
   /** A relay client for one call; closed after it. */
   connect: () => Promise<SyncRelayClient & { close: () => void }>;
+  /** The Askr server and its fetch, for the field schema; tests pass their own. */
+  apiBase?: string;
+  fetcher?: typeof fetch;
 }
 
 const DEFAULT_DEPS: AskrToolDeps = {
@@ -121,6 +156,9 @@ function messageOf(error: unknown): string {
     return error.issues
       .map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`)
       .join('; ');
+  }
+  if (error instanceof FieldValueError) {
+    return `${error.message}\nUse the value ids of the store's field schema, or change the schema with askr_set_fields.`;
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -180,6 +218,21 @@ function diffText(
   );
 }
 
+/** The store's field schema for a write to be checked against; none when the store has none. */
+function storeSchema(
+  key: NonNullable<AgentInstance['askr']>,
+  client: SyncRelayClient,
+  deps: AskrToolDeps,
+): Promise<StoreSchema | undefined> {
+  return readStoreSchema({
+    signer: key.secretKey,
+    store: key.store,
+    client,
+    ...(deps.apiBase === undefined ? {} : { apiBase: deps.apiBase }),
+    ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }),
+  });
+}
+
 function publicKeyOf(key: NonNullable<AgentInstance['askr']>): string {
   return getPublicKey(key.secretKey);
 }
@@ -224,6 +277,7 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
       async handler(ctx, input) {
         ctx.toolRateLimiter.check();
         return withCatalogKey(ctx.active(), deps, async (key, client) => {
+          const schema = await storeSchema(key, client, deps);
           const diff = await syncCatalog({
             signer: key.secretKey,
             store: key.store,
@@ -231,6 +285,7 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
             mode: 'upsert',
             client,
             dryRun: input.dry_run,
+            ...(schema === undefined ? {} : { schema: schema.schema }),
           });
           const warning = await configWarning(client, key.store, publicKeyOf(key), 'products');
           return diffText(key.store, diff, input.dry_run, warning);
@@ -269,6 +324,7 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
       async handler(ctx, input) {
         ctx.toolRateLimiter.check();
         return withCatalogKey(ctx.active(), deps, async (key, client) => {
+          const schema = await storeSchema(key, client, deps);
           const diff = await syncCatalog({
             signer: key.secretKey,
             store: key.store,
@@ -276,9 +332,56 @@ export function createAskrTools(deps: AskrToolDeps = DEFAULT_DEPS): ToolDefiniti
             mode: input.replace ? 'replace' : 'upsert',
             client,
             dryRun: true,
+            ...(schema === undefined ? {} : { schema: schema.schema }),
           });
           const warning = await configWarning(client, key.store, publicKeyOf(key), 'products');
           return diffText(key.store, diff, true, warning);
+        });
+      },
+    }),
+    defineTool({
+      name: 'askr_set_fields',
+      description:
+        "Publish the Askr store's field schema: the product fields visitors filter by and the " +
+        'assistant answers from, such as allergens or size. Strict fields are never guessed: a ' +
+        'product without a value reads as "not specified". Replaces the whole schema. Returns ' +
+        'any strict name the store still holds that the schema leaves undefined.',
+      schema: SetFieldsSchema,
+      async handler(ctx, input) {
+        ctx.toolRateLimiter.check();
+        return withCatalogKey(ctx.active(), deps, async (key, client) => {
+          const result = await setFieldSchema({
+            signer: key.secretKey,
+            store: key.store,
+            client,
+            schema: { fields: input.fields },
+            unstrict: input.unstrict,
+            ...(deps.apiBase === undefined ? {} : { apiBase: deps.apiBase }),
+            ...(deps.fetcher === undefined ? {} : { fetcher: deps.fetcher }),
+          });
+          const warning = await configWarning(client, key.store, publicKeyOf(key), 'products');
+          return JSON.stringify(
+            {
+              store: nip19.npubEncode(key.store),
+              event_id: result.event.id,
+              fields: input.fields.length,
+              unstricted: result.unstricted,
+              ...(result.undefinedStrict.length === 0
+                ? {}
+                : {
+                    strict_without_definition: result.undefinedStrict,
+                    note: 'Every value of these reads as "not specified" until they are defined again or listed in unstrict.',
+                  }),
+              ...(result.serverWarning === undefined
+                ? {}
+                : {
+                    server_warning: `Published, but the Askr server could not be asked: ${result.serverWarning}`,
+                  }),
+              ...(warning === undefined ? {} : { warning }),
+            },
+            null,
+            2,
+          );
         });
       },
     }),

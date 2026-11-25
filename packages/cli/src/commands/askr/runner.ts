@@ -8,6 +8,7 @@ import type * as AskrModule from '@elisym/askr';
 import { CommanderError } from 'commander';
 import type { EmbedOptions } from './embed';
 import { AskrExit, type CommandOutcome, EXIT, type ExitCode, outcomeOfExit } from './errors';
+import type { FieldsOptions } from './fields';
 import type { InitOptions } from './init';
 import { profileOf } from './owner-key';
 import type { PlanOptions } from './plan';
@@ -23,6 +24,7 @@ export type AskrInvocation =
   | { command: 'plan'; plan: string; options?: PlanOptions }
   | { command: 'products'; options: ProductsOptions }
   | { command: 'policy'; options: PolicyOptions }
+  | { command: 'fields'; options: FieldsOptions }
   | { command: 'connector' }
   | { command: 'status'; options: StatusOptions }
   | { command: 'embed'; options?: EmbedOptions }
@@ -95,6 +97,10 @@ async function dispatch(session: Session, invocation: AskrInvocation): Promise<C
     case 'policy': {
       const { runPolicy } = await import('./policy');
       return runPolicy(session, invocation.options);
+    }
+    case 'fields': {
+      const { runFields } = await import('./fields');
+      return runFields(session, invocation.options);
     }
     case 'connector': {
       const { runConnector } = await import('./connector');

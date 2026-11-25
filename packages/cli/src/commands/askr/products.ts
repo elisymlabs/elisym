@@ -386,6 +386,15 @@ class CatalogFlow {
               : [],
           },
         });
+      case 'invalid_values':
+        return new AskrExit(EXIT.BAD_INPUT, 'invalid_values', {
+          hint: "use the value ids of the store's fields (askr fields shows them), or change the fields",
+          fields: {
+            problems: Array.isArray(result.detail.problems)
+              ? result.detail.problems.slice(0, MAX_ISSUES)
+              : [],
+          },
+        });
       case 'inactive':
         return inactiveExit(this.view, this.session.adminUrl);
       case 'bad_request':

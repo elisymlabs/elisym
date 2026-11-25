@@ -100,8 +100,15 @@ function world(
   return { ctx, relay, owner, catalog, agent };
 }
 
-function tools(relay: MemoryRelay) {
-  const list = createAskrTools({ connect: async () => relay });
+/** No Askr server: every schema read falls back to the relay. */
+const NO_SERVER = (async () => new Response('', { status: 404 })) as typeof fetch;
+
+function tools(relay: MemoryRelay, fetcher: typeof fetch = NO_SERVER) {
+  const list = createAskrTools({
+    connect: async () => relay,
+    apiBase: 'https://api.test',
+    fetcher,
+  });
   return (name: string) => {
     const found = list.find((tool) => tool.name === name);
     if (found === undefined) {
@@ -260,7 +267,7 @@ describe('Askr catalog tools', () => {
 
   it('a product input the protocol refuses is an error, not a publish', async () => {
     const run = world();
-    const [tool] = createAskrTools({ connect: async () => run.relay }).filter(
+    const [tool] = createAskrTools({ connect: async () => run.relay, fetcher: NO_SERVER }).filter(
       (candidate) => candidate.name === 'askr_upsert_products',
     );
     const parsed = tool?.schema.safeParse({
@@ -397,5 +404,89 @@ describe('Askr catalog tools', () => {
     expect(result.isError).toBe(true);
     expect(text(result)).toMatch(/^Askr: restricted: not authorized/);
     expect(text(result)).not.toMatch(/Authorize it in the Askr admin/);
+  });
+
+  it('askr_set_fields publishes the schema as K and reports strict names left undefined', async () => {
+    const run = world();
+    const asked: string[] = [];
+    const server = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      asked.push(`${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`);
+      if (String(input).includes('/unstrict')) {
+        return Response.json({ removed: ['kosher'] });
+      }
+      return Response.json({
+        schema: { fields: [] },
+        hash: 'h',
+        stickyStrictNames: ['allergens', 'halal'],
+        undefinedStrict: ['allergens', 'halal'],
+      });
+    }) as typeof fetch;
+    const result = await tools(
+      run.relay,
+      server,
+    )('askr_set_fields').handler(run.ctx, {
+      fields: [
+        {
+          name: 'allergens',
+          label: 'Allergens',
+          type: 'multi-enum',
+          values: [{ id: 'milk', label: 'Milk' }],
+          strict: true,
+        },
+      ],
+      unstrict: ['kosher'],
+    });
+    expect(result.isError).toBeUndefined();
+    const body = JSON.parse(text(result));
+    expect(body).toMatchObject({
+      fields: 1,
+      unstricted: ['kosher'],
+      strict_without_definition: ['halal'],
+    });
+    expect(asked).toEqual(['POST /v1/admin/schema/unstrict', 'GET /v1/admin/schema']);
+    const [schemaEvent] = run.relay.published;
+    expect(schemaEvent?.kind).toBe(30498);
+    expect(schemaEvent?.pubkey).toBe(getPublicKey(run.catalog));
+    const refused = tools(run.relay)('askr_set_fields').schema.safeParse({
+      fields: [{ name: 'size', label: 'Size', type: 'enum', values: [] }],
+    });
+    expect(refused.success).toBe(false);
+  });
+
+  it('upserts check values against the store schema and refuse a bad one', async () => {
+    const run = world();
+    const tool = tools(run.relay);
+    await tool('askr_set_fields').handler(run.ctx, {
+      fields: [
+        {
+          name: 'allergens',
+          label: 'Allergens',
+          type: 'multi-enum',
+          values: [{ id: 'milk', label: 'Milk' }],
+          strict: true,
+        },
+      ],
+      unstrict: [],
+    });
+    const before = run.relay.published.length;
+    const bad = await tool('askr_upsert_products').handler(run.ctx, {
+      products: [{ ...SOCKS, attrs: [{ name: 'allergens', value: 'nuts' }] }],
+      dry_run: false,
+    });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain('socks: Allergens (allergens): "nuts" is not one of milk');
+    expect(text(bad)).toContain('askr_set_fields');
+    expect(run.relay.published.length).toBe(before);
+    // Past the 30 free attrs, schema values still go through.
+    const free = Array.from({ length: 30 }, (_unused, index) => ({
+      name: `f${index}`,
+      value: 'x',
+    }));
+    const good = await tool('askr_upsert_products').handler(run.ctx, {
+      products: [{ ...SOCKS, attrs: [...free, { name: 'allergens', value: 'milk' }] }],
+      dry_run: false,
+    });
+    expect(good.isError).toBeUndefined();
+    expect(JSON.parse(text(good))).toMatchObject({ created: ['socks'] });
   });
 });

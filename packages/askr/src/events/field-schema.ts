@@ -612,3 +612,74 @@ function withinDecimal(value: string, min: string | undefined, max: string | und
   }
   return true;
 }
+
+/**
+ * Why a writer's attrs would not read back as stated under `schema` (4.2): a value outside an
+ * enum, two values for a one-value field, `none` beside values, an invalid number, date or
+ * yes/no, or any value for a strict name with no definition. Empty when every field reads as
+ * given. A writer refuses to publish on any problem, so a strict field never turns unknown by a
+ * typo; names outside the schema are free attrs and are not checked here.
+ */
+export function attrProblems(
+  schema: EffectiveFieldSchema | FieldSchema,
+  attrs: readonly CatalogAttr[],
+): string[] {
+  const undefinedStrict = new Set('undefinedStrict' in schema ? schema.undefinedStrict : []);
+  const problems: string[] = [];
+  for (const field of schema.fields) {
+    const values = [
+      ...new Set(attrs.filter((attr) => attr.name === field.name).map((attr) => attr.value)),
+    ];
+    if (values.length === 0) {
+      continue;
+    }
+    const where = `${field.label} (${field.name})`;
+    if (undefinedStrict.has(field.name)) {
+      problems.push(
+        `${where} is strict but has no definition: define it in the field schema or unstrict it`,
+      );
+      continue;
+    }
+    const known = (id: string) => field.values.some((value) => value.id === id);
+    const allowed = field.values.map((value) => value.id).join(', ');
+    switch (field.type) {
+      case 'multi-enum': {
+        const ids = values.filter((value) => !RESERVED_FIELD_VALUE_IDS.includes(value));
+        for (const id of ids.filter((value) => !known(value))) {
+          problems.push(`${where}: "${id}" is not one of ${allowed}`);
+        }
+        if (values.includes(FIELD_VALUE_NONE) && values.length > 1) {
+          problems.push(`${where}: "${FIELD_VALUE_NONE}" stands alone`);
+        }
+        if (values.includes(FIELD_VALUE_ALL_LISTED) && ids.length === 0) {
+          problems.push(`${where}: "${FIELD_VALUE_ALL_LISTED}" needs at least one value`);
+        }
+        break;
+      }
+      case 'enum': {
+        if (values.length > 1) {
+          problems.push(`${where} takes one value, not ${values.join(', ')}`);
+        } else if (values[0] !== FIELD_VALUE_NONE && !known(values[0] ?? '')) {
+          problems.push(`${where}: "${values[0] ?? ''}" is not one of ${allowed}`);
+        }
+        break;
+      }
+      case 'bool':
+      case 'number':
+      case 'date': {
+        const expected = { bool: 'yes or no', number: 'a plain number', date: 'YYYY-MM-DD' }[
+          field.type
+        ];
+        if (values.length > 1) {
+          problems.push(`${where} takes one value, not ${values.join(', ')}`);
+        } else if (!isValidScalar(field.type, values[0] ?? '')) {
+          problems.push(`${where}: "${values[0] ?? ''}" is not ${expected}`);
+        }
+        break;
+      }
+      case 'text':
+        break;
+    }
+  }
+  return problems;
+}

@@ -1,4 +1,10 @@
-import { FIELD_SCHEMA_D_TAG, KIND_FIELD_SCHEMA, parseFieldSchema } from '@elisym/askr';
+import {
+  type EffectiveFieldSchema,
+  FIELD_SCHEMA_D_TAG,
+  KIND_FIELD_SCHEMA,
+  effectiveFieldSchema,
+  parseFieldSchema,
+} from '@elisym/askr';
 import type { StoreCatalog } from '@elisym/askr-agent';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import { describe, expect, it } from 'vitest';
@@ -23,7 +29,11 @@ const SCHEMA = {
   ],
 };
 
-async function setup(source: 'admin' | 'catalog', status: 'active' | 'pending' = 'active') {
+async function setup(
+  source: 'admin' | 'catalog',
+  status: 'active' | 'pending' = 'active',
+  schema?: EffectiveFieldSchema,
+) {
   const store = syntheticStore();
   const seeded = await stateWith([storeRecord(store, status)]);
   const relay = new MemoryRelay();
@@ -43,22 +53,21 @@ async function setup(source: 'admin' | 'catalog', status: 'active' | 'pending' =
     }),
     storefront: {
       directory: storefront,
-      sideFor: () => undefined,
+      sideFor: () => (schema === undefined ? undefined : { schema: { schema, hash: 'h' } }),
       reloadStore: (owner) => reloads.push(owner),
       catalogFor: () => ({ config: { source: { kind: source } } }) as unknown as StoreCatalog,
     } as never,
     now: () => NOW,
   });
-  const call = async (body: unknown) => {
+  const call = async (body: unknown, path = '/v1/admin/schema', method = 'PUT') => {
     const text = JSON.stringify(body);
-    const path = '/v1/admin/schema';
     const event = finalizeEvent(
       {
         kind: KIND_HTTP_AUTH,
         created_at: NOW,
         tags: [
           ['u', `${BASE}${path}`],
-          ['method', 'PUT'],
+          ['method', method],
           ['payload', sha256Hex(text)],
           ['nonce', Buffer.from(generateSecretKey()).toString('hex')],
         ],
@@ -68,7 +77,7 @@ async function setup(source: 'admin' | 'catalog', status: 'active' | 'pending' =
     );
     const response = await api({
       request: new Request(`http://internal${path}`, {
-        method: 'PUT',
+        method,
         headers: {
           authorization: `Nostr ${Buffer.from(JSON.stringify(event)).toString('base64')}`,
         },
@@ -111,5 +120,65 @@ describe('PUT /v1/admin/schema (4.5)', () => {
     expect((await (await setup('admin', 'pending')).call({ schema: SCHEMA })).body).toEqual({
       error: 'inactive',
     });
+  });
+});
+
+describe('POST /v1/admin/catalog against the store schema (4.2)', () => {
+  const schema = effectiveFieldSchema({
+    fields: [
+      {
+        name: 'allergens',
+        label: 'Allergens',
+        type: 'multi-enum',
+        values: [{ id: 'milk', label: 'Milk', aliases: [] }],
+        retired: [],
+        facet: false,
+        onCard: false,
+        strict: true,
+      },
+    ],
+  });
+  const item = (attrs: { name: string; value: string }[]) => ({
+    d: 'latte',
+    title: 'Latte',
+    price: { amount: '4', currency: 'USD' },
+    attrs,
+  });
+
+  it('refuses a value the schema does not take, before any sync', async () => {
+    const { call, relay } = await setup('admin', 'active', schema);
+    const result = await call(
+      { items: [item([{ name: 'allergens', value: 'nuts' }])], dryRun: true },
+      '/v1/admin/catalog',
+      'POST',
+    );
+    expect(result).toEqual({
+      status: 400,
+      body: {
+        error: 'invalid_values',
+        problems: ['latte: Allergens (allergens): "nuts" is not one of milk'],
+      },
+    });
+    expect(relay.published).toEqual([]);
+  });
+
+  it('lets schema values past the 30 free attrs through; with no schema loaded, 30 is the cap', async () => {
+    const free = Array.from({ length: 30 }, (_, index) => ({ name: `f${index}`, value: 'x' }));
+    const attrs = [...free, { name: 'allergens', value: 'milk' }];
+    const loaded = await setup('admin', 'active', schema);
+    const passed = await loaded.call(
+      { items: [item(attrs)], dryRun: true },
+      '/v1/admin/catalog',
+      'POST',
+    );
+    expect(passed.body.error).not.toBe('invalid_items');
+    expect(passed.body.error).not.toBe('invalid_values');
+    const unloaded = await setup('admin');
+    const capped = await unloaded.call(
+      { items: [item(attrs)], dryRun: true },
+      '/v1/admin/catalog',
+      'POST',
+    );
+    expect(capped.body.error).toBe('invalid_items');
   });
 });

@@ -81,6 +81,7 @@ exports[`tool input schemas are what clients have always been sent > every tool 
           "properties": {
             "attrs": {
               "default": [],
+              "description": "{name, value} pairs. A field of the store's schema (askr_set_fields) takes its own value ids (one pair per value of a multi-enum; "none" for none; "all-listed" when the list is complete); at most 30 other attrs.",
               "items": {
                 "additionalProperties": false,
                 "properties": {
@@ -101,7 +102,7 @@ exports[`tool input schemas are what clients have always been sent > every tool 
                 ],
                 "type": "object",
               },
-              "maxItems": 30,
+              "maxItems": 90,
               "type": "array",
             },
             "d": {
@@ -290,6 +291,122 @@ exports[`tool input schemas are what clients have always been sent > every tool 
     ],
     "type": "object",
   },
+  "askr_set_fields": {
+    "additionalProperties": false,
+    "properties": {
+      "fields": {
+        "description": "The whole field schema, replacing the last one. Each field: name (the attr name products use), label, type (enum, multi-enum, bool, number, date, text), values [{id, label, aliases}] for enum types, retired (ids once used, never valid again), unit (numbers), facet (a filter on the storefront), onCard, strict (a wrong answer is costly, such as allergens: the assistant never reads unknown as "no").",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "facet": {
+              "default": false,
+              "type": "boolean",
+            },
+            "label": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string",
+            },
+            "name": {
+              "pattern": "^[^\\s].{0,31}$",
+              "type": "string",
+            },
+            "onCard": {
+              "default": false,
+              "type": "boolean",
+            },
+            "retired": {
+              "default": [],
+              "items": {
+                "pattern": "^[a-z0-9-]{1,32}$",
+                "type": "string",
+              },
+              "maxItems": 200,
+              "type": "array",
+            },
+            "strict": {
+              "default": false,
+              "type": "boolean",
+            },
+            "type": {
+              "enum": [
+                "text",
+                "enum",
+                "multi-enum",
+                "number",
+                "bool",
+                "date",
+              ],
+              "type": "string",
+            },
+            "unit": {
+              "maxLength": 16,
+              "minLength": 1,
+              "type": "string",
+            },
+            "values": {
+              "default": [],
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "aliases": {
+                    "default": [],
+                    "items": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "maxItems": 5,
+                    "type": "array",
+                  },
+                  "id": {
+                    "pattern": "^[a-z0-9-]{1,32}$",
+                    "type": "string",
+                  },
+                  "label": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string",
+                  },
+                },
+                "required": [
+                  "id",
+                  "label",
+                ],
+                "type": "object",
+              },
+              "maxItems": 40,
+              "type": "array",
+            },
+          },
+          "required": [
+            "name",
+            "label",
+            "type",
+          ],
+          "type": "object",
+        },
+        "maxItems": 30,
+        "type": "array",
+      },
+      "unstrict": {
+        "default": [],
+        "description": "Names to stop holding strict. A name once strict stays strict even if the schema drops it or marks it non-strict, until it is listed here.",
+        "items": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string",
+        },
+        "maxItems": 200,
+        "type": "array",
+      },
+    },
+    "required": [
+      "fields",
+    ],
+    "type": "object",
+  },
   "askr_set_policy": {
     "additionalProperties": false,
     "properties": {
@@ -331,6 +448,7 @@ exports[`tool input schemas are what clients have always been sent > every tool 
           "properties": {
             "attrs": {
               "default": [],
+              "description": "{name, value} pairs. A field of the store's schema (askr_set_fields) takes its own value ids (one pair per value of a multi-enum; "none" for none; "all-listed" when the list is complete); at most 30 other attrs.",
               "items": {
                 "additionalProperties": false,
                 "properties": {
@@ -351,7 +469,7 @@ exports[`tool input schemas are what clients have always been sent > every tool 
                 ],
                 "type": "object",
               },
-              "maxItems": 30,
+              "maxItems": 90,
               "type": "array",
             },
             "d": {

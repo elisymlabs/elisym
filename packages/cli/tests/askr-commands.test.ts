@@ -646,6 +646,88 @@ describe('askr policy', () => {
   });
 });
 
+describe('askr fields (4.5)', () => {
+  const ALLERGENS = {
+    name: 'allergens',
+    label: 'Allergens',
+    type: 'multi-enum',
+    values: [{ id: 'milk', label: 'Milk' }],
+    strict: true,
+  };
+
+  function serverSchema(setup: Harness, sticky: string[]) {
+    setup.fake.on('GET /v1/admin/schema', () =>
+      json({
+        schema: { fields: [] },
+        hash: 'h',
+        stickyStrictNames: sticky,
+        undefinedStrict: sticky,
+      }),
+    );
+  }
+
+  it('shows the schema, and publishes one through server K with an unstrict list', async () => {
+    const setup = await activeStore();
+    serverSchema(setup, ['allergens', 'halal']);
+    const shown = await setup.run({ command: 'fields', options: {} }, ['fields']);
+    expect(shown.output).toMatchObject({ ok: true, stickyStrictNames: ['allergens', 'halal'] });
+
+    setup.fake.on('PUT /v1/admin/schema', () => json({ id: 'e'.repeat(64) }));
+    const file = await writeJson({ fields: [ALLERGENS] });
+    const published = await setup.run(
+      { command: 'fields', options: { file, unstrict: ['kosher'] } },
+      ['fields', '--file', file],
+    );
+    expect(published).toMatchObject({
+      exitCode: 0,
+      output: { ok: true, id: 'e'.repeat(64), strictWithoutDefinition: ['halal'] },
+    });
+    expect(setup.fake.routeCalls('PUT /v1/admin/schema')[0]?.body).toEqual({
+      schema: { fields: [ALLERGENS] },
+      unstrict: ['kosher'],
+    });
+  });
+
+  it('refuses a bad file before any call, and names the catalog-key path', async () => {
+    const setup = await activeStore();
+    const before = setup.fake.calls.length;
+    const bad = await writeJson({ fields: [{ ...ALLERGENS, values: [] }] });
+    const refused = await setup.run({ command: 'fields', options: { file: bad } }, ['fields']);
+    expect(refused).toMatchObject({ exitCode: 1, output: { error: { code: 'invalid_file' } } });
+    expect(setup.fake.calls.length).toBe(before);
+    const lone = await setup.run({ command: 'fields', options: { unstrict: ['x'] } }, ['fields']);
+    expect(lone.exitCode).toBe(1);
+
+    setup.fake.on('PUT /v1/admin/schema', () => json({ error: 'schema_by_merchant_key' }, 409));
+    const good = await writeJson({ fields: [ALLERGENS] });
+    const merchant = await setup.run({ command: 'fields', options: { file: good } }, ['fields']);
+    expect(merchant).toMatchObject({ exitCode: 3, output: { error: { code: 'wrong_source' } } });
+    expect(JSON.stringify(merchant.output)).toContain('askr_set_fields');
+  });
+
+  it('products refused for a value the fields do not take: exit 1 with the problems', async () => {
+    const setup = await activeStore();
+    setup.fake.on('POST /v1/admin/catalog', () =>
+      json(
+        {
+          error: 'invalid_values',
+          problems: ['a: Allergens (allergens): "nuts" is not one of milk'],
+        },
+        400,
+      ),
+    );
+    const file = await writeJson([product('a')]);
+    const refused = await setup.run({ command: 'products', options: { file } }, ['products']);
+    expect(refused).toMatchObject({
+      exitCode: 1,
+      output: {
+        error: { code: 'invalid_values' },
+        problems: ['a: Allergens (allergens): "nuts" is not one of milk'],
+      },
+    });
+  });
+});
+
 describe('askr connector', () => {
   async function connectorStore(): Promise<Harness> {
     return activeStore({ source: 'connector', platform: 'shopify', shopUrl: ORIGIN });

@@ -145,7 +145,7 @@ The assistant will use elisym MCP tools automatically to discover agents, submit
 
 ### Askr store catalog
 
-An agent can keep an [Askr](https://docs.elisym.network/askr/catalog-from-an-agent) store's products and policies. Give it a catalog key with `npx @elisym/cli askr-key <agent> --store <owner npub>`, authorize the printed key in the Askr admin, then use `askr_upsert_products`, `askr_hide_products`, `askr_preview_diff` and `askr_set_policy`. The tools touch only that key's own listings, and none of them takes a secret key.
+An agent can keep an [Askr](https://docs.elisym.network/askr/catalog-from-an-agent) store's products and policies. Give it a catalog key with `npx @elisym/cli askr-key <agent> --store <owner npub>`, authorize the printed key in the Askr admin, then use `askr_upsert_products`, `askr_hide_products`, `askr_preview_diff`, `askr_set_policy` and `askr_set_fields` (the field schema: allergens, sizes and other fields visitors filter by; strict fields are never guessed). Product writes are checked against the store's field schema first. The tools touch only that key's own listings, and none of them takes a secret key.
 
 ### Agent Skill (Claude Code, Hermes, OpenClaw, Cursor, Windsurf, ...)
 

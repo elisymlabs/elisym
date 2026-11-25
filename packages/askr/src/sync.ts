@@ -10,7 +10,15 @@ import {
 } from '@elisym/commerce';
 import type { EventTemplate, Filter, NostrEvent } from 'nostr-tools';
 import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
-import { ASKR_RELAYS, KIND_CATALOG_AUTH, KIND_POLICY } from './constants';
+import { nip98Header } from './admin-auth';
+import {
+  ASKR_API_BASE,
+  ASKR_RELAYS,
+  FIELD_SCHEMA_D_TAG,
+  KIND_CATALOG_AUTH,
+  KIND_FIELD_SCHEMA,
+  KIND_POLICY,
+} from './constants';
 import { isCatalogKey } from './events/catalog-auth';
 import {
   type CatalogItemInput,
@@ -18,6 +26,14 @@ import {
   buildCatalogItemEvent,
   catalogAddress,
 } from './events/catalog-item';
+import {
+  type EffectiveFieldSchema,
+  type FieldSchemaInput,
+  attrProblems,
+  buildFieldSchemaEvent,
+  effectiveFieldSchema,
+  parseFieldSchema,
+} from './events/field-schema';
 import { type PolicyInput, PolicyInputSchema, buildPolicyEvent } from './events/policy';
 
 const KIND_PRODUCT = 30402;
@@ -49,6 +65,11 @@ export interface SyncCatalogOptions {
   /** `upsert` only: `d`s of K's listings to hide (one not listed is skipped). */
   hide?: readonly string[];
   client: SyncRelayClient;
+  /**
+   * The store's effective field schema (`readStoreSchema`): every item is checked against it
+   * before anything is published, and its field names do not count as free attrs (4.2).
+   */
+  schema?: EffectiveFieldSchema;
   dryRun?: boolean;
   /** Events per second while publishing. */
   pace?: number;
@@ -56,6 +77,14 @@ export interface SyncCatalogOptions {
   /** The clock events are dated by as they are published (default: `now` if given, else the time). */
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+/** Item attrs that would not read back as stated under the store's field schema (4.2). */
+export class FieldValueError extends Error {
+  constructor(readonly problems: string[]) {
+    super(`Field values the store's schema does not accept:\n${problems.join('\n')}`);
+    this.name = 'FieldValueError';
+  }
 }
 
 export interface SyncDiff {
@@ -217,12 +246,24 @@ export async function syncCatalog(options: SyncCatalogOptions): Promise<SyncDiff
   }
 
   const inputs = new Map<string, CatalogItemInput>();
-  for (const input of options.items) {
-    const { d } = CatalogItemInputSchema.parse(input);
+  const schemaNames = options.schema?.fields.map((field) => field.name);
+  const problems: string[] = [];
+  for (const given of options.items) {
+    const input =
+      schemaNames === undefined || given.fieldNames !== undefined
+        ? given
+        : { ...given, fieldNames: schemaNames };
+    const { d, attrs } = CatalogItemInputSchema.parse(input);
     if (inputs.has(d)) {
       throw new Error(`Duplicate item d: ${d}`);
     }
+    if (options.schema !== undefined) {
+      problems.push(...attrProblems(options.schema, attrs).map((problem) => `${d}: ${problem}`));
+    }
     inputs.set(d, input);
+  }
+  if (problems.length > 0) {
+    throw new FieldValueError(problems);
   }
   const toHide = new Set(options.hide ?? []);
   for (const d of toHide) {
@@ -381,4 +422,175 @@ export async function removePolicy(
   );
   await publishWithRetry(options.client, ASKR_RELAYS, event, defaultSleep);
   return event;
+}
+
+/** Where a writer's schema came from: the server's effective one, or the relay's newest. */
+export interface StoreSchema {
+  schema: EffectiveFieldSchema;
+  source: 'server' | 'relay';
+  /** Every name the store holds strict, defined or not (server only; the relay cannot tell). */
+  stickyStrictNames: string[];
+}
+
+export interface SchemaAccessOptions {
+  /** The catalog key K the store authorized; it signs the admin calls (NIP-98). */
+  signer: Uint8Array;
+  store: string;
+  client: SyncRelayClient;
+  /** The Askr server; tests pass their own. */
+  apiBase?: string;
+  fetcher?: typeof fetch;
+  now?: number;
+}
+
+async function schemaCall(
+  options: SchemaAccessOptions,
+  method: 'GET' | 'POST',
+  path: string,
+  body: string,
+): Promise<Response> {
+  const url = `${options.apiBase ?? ASKR_API_BASE}${path}?store=${options.store}`;
+  const authorization = await nip98Header({
+    signEvent: async (template) => finalizeEvent(template, options.signer),
+    url,
+    method,
+    body,
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+  return (options.fetcher ?? fetch)(url, {
+    method,
+    headers: {
+      authorization,
+      ...(body === '' ? {} : { 'content-type': 'application/json' }),
+    },
+    ...(body === '' ? {} : { body }),
+  });
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+}
+
+/**
+ * The schema the store applies, for a writer to check against (4.2): the server's effective one
+ * (sticky strict names included), or, when the server cannot be asked, K's newest 30498 on the
+ * relay. `undefined` when the store has no schema anywhere.
+ */
+export async function readStoreSchema(
+  options: SchemaAccessOptions,
+): Promise<StoreSchema | undefined> {
+  try {
+    const response = await schemaCall(options, 'GET', '/v1/admin/schema', '');
+    if (response.ok) {
+      const body: unknown = await response.json();
+      const record = typeof body === 'object' && body !== null ? body : {};
+      const schemaEvent = {
+        kind: KIND_FIELD_SCHEMA,
+        tags: [['d', FIELD_SCHEMA_D_TAG]],
+        content: JSON.stringify({ v: 1, ...Reflect.get(record, 'schema') }),
+      };
+      const sticky: unknown = Reflect.get(record, 'stickyStrictNames');
+      const stickyStrictNames = isStringArray(sticky) ? sticky : [];
+      const undefinedNames: unknown = Reflect.get(record, 'undefinedStrict');
+      const undefinedStrict = new Set(isStringArray(undefinedNames) ? undefinedNames : []);
+      const parsed = parseFieldSchema(schemaEvent);
+      if (parsed !== undefined) {
+        // The server's schema is already effective: its undefined strict names come back as
+        // placeholders, which `effectiveFieldSchema` adds again from the sticky names.
+        const defined = parsed.fields.filter((field) => !undefinedStrict.has(field.name));
+        return {
+          schema: effectiveFieldSchema({ fields: defined }, stickyStrictNames),
+          source: 'server',
+          stickyStrictNames,
+        };
+      }
+    }
+  } catch {
+    // The server is unreachable: the relay's copy below.
+  }
+  const key = getPublicKey(options.signer);
+  const events = await options.client.query(ASKR_RELAYS, {
+    kinds: [KIND_FIELD_SCHEMA],
+    authors: [key],
+    '#d': [FIELD_SCHEMA_D_TAG],
+  });
+  const newest = newestSigned(
+    events,
+    KIND_FIELD_SCHEMA,
+    key,
+    options.now ?? nowSecs(),
+    FIELD_SCHEMA_D_TAG,
+  );
+  const parsed = newest === undefined ? undefined : parseFieldSchema(newest);
+  return parsed === undefined
+    ? undefined
+    : { schema: effectiveFieldSchema(parsed), source: 'relay', stickyStrictNames: [] };
+}
+
+export interface SetFieldSchemaResult {
+  event: NostrEvent;
+  /** Names dropped from the store's strict names, as the server confirmed. */
+  unstricted: string[];
+  /**
+   * Strict names the store still holds that the published schema does not define (R9): every
+   * value of them reads as unknown until they are defined again or unstricted.
+   */
+  undefinedStrict: string[];
+  /** Why the server could not be asked; the schema is published on the relay either way. */
+  serverWarning?: string;
+}
+
+/**
+ * Publish the store's field schema (30498) signed by K, dated after every version and deletion
+ * of it (4.5), then drop `unstrict` names from the store's strict names on the server and report
+ * any strict name the schema leaves undefined.
+ */
+export async function setFieldSchema(
+  options: SchemaAccessOptions & { schema: FieldSchemaInput; unstrict?: readonly string[] },
+): Promise<SetFieldSchemaResult> {
+  const now = options.now ?? nowSecs();
+  const key = getPublicKey(options.signer);
+  await requireCatalogKey(options.client, options.store, key, now);
+  const template = buildFieldSchemaEvent(options.schema);
+  const addresses = await readOwnAddresses(options.client, key, KIND_FIELD_SCHEMA, [
+    FIELD_SCHEMA_D_TAG,
+  ]);
+  const event = finalizeEvent(
+    { ...template, created_at: floorFor(addresses, FIELD_SCHEMA_D_TAG, now) },
+    options.signer,
+  );
+  await publishWithRetry(options.client, ASKR_RELAYS, event, defaultSleep);
+  const published = new Set((parseFieldSchema(event)?.fields ?? []).map((field) => field.name));
+  let unstricted: string[] = [];
+  try {
+    if (options.unstrict !== undefined && options.unstrict.length > 0) {
+      const response = await schemaCall(
+        options,
+        'POST',
+        '/v1/admin/schema/unstrict',
+        JSON.stringify({ names: options.unstrict }),
+      );
+      if (!response.ok) {
+        throw new Error(`the server refused the unstrict list (${response.status})`);
+      }
+      const body: unknown = await response.json();
+      const removed: unknown =
+        typeof body === 'object' && body !== null ? Reflect.get(body, 'removed') : undefined;
+      unstricted = isStringArray(removed) ? removed : [];
+    }
+    const read = await readStoreSchema(options);
+    const sticky = read?.source === 'server' ? read.stickyStrictNames : [];
+    return {
+      event,
+      unstricted,
+      undefinedStrict: sticky.filter((name) => !published.has(name)),
+    };
+  } catch (error) {
+    return {
+      event,
+      unstricted,
+      undefinedStrict: [],
+      serverWarning: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

@@ -77,6 +77,8 @@ const CODES: Readonly<Record<string, string>> = {
   too_many_events:
     'Too many changes are waiting to be published. Wait until your store is active and the waiting changes are published, then retry.',
   invalid_items: 'Some products are not valid. Fix the rows shown and retry.',
+  invalid_values:
+    "Some field values are not in the store's fields. Fix the products shown, or the fields, and retry.",
   sync_running:
     'A product sync or connector preview is already running for this store. Wait for it to finish, then retry.',
   inactive:

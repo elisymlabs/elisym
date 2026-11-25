@@ -5,6 +5,7 @@ import {
   CatalogItemInputSchema,
   DraftItemSchema,
   FieldSchemaInputSchema,
+  attrProblems,
   buildFieldSchemaEvent,
   D_TAG_RE,
   KIND_CATALOG_AUTH,
@@ -678,9 +679,32 @@ export function createAdminApi(
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
     }
-    const items = z.array(CatalogItemInputSchema).safeParse(parsed.data.items);
+    // A loaded store's schema (4.2): its field names lift the free-attr cap, and every value
+    // must read back as stated. Not loaded yet: the protocol's own checks only.
+    const schema = deps.storefront?.sideFor(store.owner)?.schema.schema;
+    const fieldNames = schema?.fields.map((field) => field.name);
+    const given: unknown[] = parsed.data.items;
+    const items = z
+      .array(CatalogItemInputSchema)
+      .safeParse(
+        fieldNames === undefined
+          ? given
+          : given.map((item) =>
+              typeof item === 'object' && item !== null && !('fieldNames' in item)
+                ? { ...item, fieldNames }
+                : item,
+            ),
+      );
     if (!items.success) {
       return json({ error: 'invalid_items', issues: items.error.issues.slice(0, 20) }, 400);
+    }
+    if (schema !== undefined) {
+      const problems = items.data.flatMap((item) =>
+        attrProblems(schema, item.attrs).map((problem) => `${item.d}: ${problem}`),
+      );
+      if (problems.length > 0) {
+        return json({ error: 'invalid_values', problems: problems.slice(0, 20) }, 400);
+      }
     }
     const upsert = parsed.data.mode === 'upsert';
     if (!upsert && parsed.data.hide !== undefined) {
