@@ -53,6 +53,22 @@ export function PrivacyPolicy() {
             under a master key that is kept outside the database and its dumps.
           </li>
           <li>
+            <strong className="text-text font-medium">Your storefront</strong>, if you turn it on:
+            its address and the addresses it used before (each held for a year), the sites you
+            proved are yours, your QR codes with their names and, per day, how many times each was
+            opened and how many chats it started, and the reports visitors made about the page
+            (section 3). Also your product fields, and every field name you ever marked strict.
+          </li>
+          <li>
+            <strong className="text-text font-medium">Imports and images.</strong> Files you import
+            (menu photos, PDFs, spreadsheets, pasted text) are kept until the import ends and
+            deleted within a day after; the products read from them wait for your review for up to 7
+            days and are deleted when you apply or discard them. To read the files, and to translate
+            your storefront, we send their content and your product texts to an AI model, under the
+            same rules as chats (section 3). Images you upload for your products are stored as WebP
+            and published at media.askr.elisym.network for as long as you keep them.
+          </li>
+          <li>
             <strong className="text-text font-medium">Your connector</strong>, if you set one up:
             the platform (Shopify, WooCommerce or a Google product feed), your shop's address, the
             currency, whether policies are imported, and the result and time of the last sync. A
@@ -175,6 +191,30 @@ export function PrivacyPolicy() {
         </p>
       </LegalSection>
 
+      <LegalSection id="storefront" title="3a. Shoppers on a storefront page or QR code">
+        <p>
+          A storefront page (askr.elisym.network/s/&hellip;) is served by Vercel and reads the
+          store&apos;s products from our server. The chat on it works as in section 3. Product
+          pictures load, with no referrer, from wherever the store hosts them, which can be another
+          company&apos;s server.
+        </p>
+        <p>
+          When you scan a store&apos;s QR code, our server counts the open once per day for your
+          address, and limits how many questions chats from QR codes can ask per address. For both
+          it stores a keyed hash of your IP address, never the address itself, and deletes it within
+          two days. The store sees only daily totals per code.
+        </p>
+        <p>
+          <strong className="text-text font-medium">Report this page</strong> sends only the reason
+          you pick. We store it with the page, the time and a keyed hash of your IP address (to spot
+          repeated reports), and delete it after 90 days.
+        </p>
+        <p>
+          A list you build on a storefront (&quot;Show to staff&quot;) stays in your browser and is
+          never sent to anyone.
+        </p>
+      </LegalSection>
+
       <LegalSection id="public" title="4. What is public by design">
         <p>
           {`A store's settings, products and policies, and which keys may publish its products, are signed and published to the elisym relay (relay.elisym.network) on the open Nostr network. Anyone can read them, the way anyone can read a store's own product pages. A merchant's contact email is never published. Chats are not public: they are encrypted and expire.`}
@@ -239,7 +279,16 @@ export function PrivacyPolicy() {
             (localStorage, &quot;askr:v:&quot; and the Store ID), kept until you clear the
             site&apos;s data; product cards already shown, for 5 minutes (sessionStorage,
             &quot;askr:card:&quot;); and whether the chat is open (sessionStorage,
-            &quot;askr:open:&quot;). sessionStorage is cleared when the tab is closed.
+            &quot;askr:open:&quot;); the store&apos;s field labels (localStorage,
+            &quot;askr:schema:&quot;); and, after a QR code, which code opened the chat
+            (sessionStorage, &quot;askr:src:&quot;). sessionStorage is cleared when the tab is
+            closed.
+          </li>
+          <li>
+            On a storefront page: your list for that store and the language you picked
+            (localStorage, &quot;askr:sf:&quot; and the Store ID), kept until you clear the list or
+            the site&apos;s data; and which QR code opened the page (sessionStorage, the same
+            prefix).
           </li>
           <li>
             In the admin: if you choose to remember your key, it is kept encrypted (localStorage,

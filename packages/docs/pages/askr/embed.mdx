@@ -66,6 +66,10 @@ Each product card links to the product page. The add-to-cart button, in order of
 
 A sold-out product, or a sold-out variant, shows a label instead of the button.
 
+## Open the chat from a link
+
+Add `?askr=open` to any page address with the widget, and the chat opens as the page loads: for a "Chat with us" link in an email, or a [QR code](/askr/qr-codes) that points at your site. A QR code also adds `src=<code id>`, which the widget passes to the server so the code's chats are counted; you never need to add it yourself.
+
 ## Content Security Policy
 
 If your site sends a CSP, allow:
@@ -74,7 +78,7 @@ If your site sends a CSP, allow:
 | ------------- | -------------------------------------------------------------- | ----------------------------------------------------------------- |
 | `script-src`  | `https://app.askr.elisym.network`                              | `widget.js`, or the pinned `/widget/<id>.js`                      |
 | `connect-src` | `https://app.askr.elisym.network` `wss://relay.elisym.network` | the chat session and the chat itself                              |
-| `img-src`     | `https:`                                                       | product images, wherever you host them |
+| `img-src`     | `https:`                                                       | product images, wherever you host them; at least `https://media.askr.elisym.network` for images uploaded in the admin |
 
 The widget adds no inline scripts or styles, so a strict `script-src` and `style-src` hold.
 

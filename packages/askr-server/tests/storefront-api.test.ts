@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli';
 import { createGateway } from '../src/gateway/gateway';
 import { STOREFRONT_PAGE_BYTES, createStorefrontApi } from '../src/gateway/storefront';
-import { StorefrontDirectory } from '../src/state/storefront';
+import { REPORT_KEEP_SECS, StorefrontDirectory } from '../src/state/storefront';
 import { CatalogLoader } from '../src/worker/catalog-loader';
 import { FakePool } from './fake-pool';
 import {
@@ -344,6 +344,11 @@ describe('POST /v1/storefront/<slug>/report (2.6)', () => {
       'select ip_hash from storefront_reports',
     );
     expect(rows.every((row) => /^[0-9a-f]{32}$/.test(row.ip_hash))).toBe(true);
+    // Kept 90 days, then gone.
+    await directory.sweep(NOW + REPORT_KEEP_SECS - 1);
+    expect(await seeded.db.query('select 1 from storefront_reports')).toHaveLength(6);
+    await directory.sweep(NOW + REPORT_KEEP_SECS);
+    expect(await seeded.db.query('select 1 from storefront_reports')).toEqual([]);
   });
 });
 

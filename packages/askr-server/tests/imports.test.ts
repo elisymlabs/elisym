@@ -129,6 +129,8 @@ describe('import jobs in the database (5.3)', () => {
     const first = await make();
     expect(await imports.close(store.owner, first, 'applied')).toBe(true);
     expect(await imports.close(store.owner, first, 'discarded')).toBe(false);
+    // The text read from the merchant's files goes when the draft is closed.
+    expect(await imports.get(store.owner, first)).toMatchObject({ status: 'applied', draft: null });
     const second = await make();
     await imports.sweep(NOW + IMPORT_EXPIRES_SECS);
     expect(await imports.get(store.owner, second)).toMatchObject({

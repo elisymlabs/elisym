@@ -213,10 +213,14 @@ export class ImportDirectory {
     return row?.count ?? 0;
   }
 
-  /** A reviewed draft moves on once: applied or discarded. False when it was not `ready`. */
+  /**
+   * A reviewed draft moves on once: applied or discarded. Its text, read from the merchant's
+   * files, goes with it (privacy: import data at most a week). False when it was not `ready`.
+   */
   async close(owner: string, id: string, status: 'applied' | 'discarded'): Promise<boolean> {
     const rows = await this.db.query(
-      `update imports set status = $3 where owner = $1 and id = $2 and status = 'ready'
+      `update imports set status = $3, draft = null
+       where owner = $1 and id = $2 and status = 'ready'
        returning 1`,
       [owner, id, status],
     );

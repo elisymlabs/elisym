@@ -1,0 +1,17 @@
+# Import a menu or price list
+
+In the admin's **Products** tab, **Import** reads photos of a menu, PDFs, spreadsheets (`.xlsx`, `.csv`) or pasted text into products. Nothing is published until you review it.
+
+1. Choose up to 10 files (15 MB each, 40 MB in all), or paste text, and press **Read these**. HEIC photos are converted in the browser where it can; otherwise save them as JPEG first.
+2. The import waits its turn, then the assistant reads the files. You can leave the page: it comes back to the import.
+3. Review each product read:
+   - **A new product** or **Update** an existing one (matched where it can be; change it by hand), or **Skip**.
+   - Strict values the source states outright, next to a word like "contains", come ticked. Every other strict value is marked **(confirm)** and is written only if you tick it.
+   - **This list is complete**, for a list of several values, when the source says so.
+   - When a product already says something else, choose **Keep it** or **Use the import**.
+   - The line each product was read from is shown under it; products read with low confidence are flagged.
+4. **Apply** publishes. Only the products in the import change, unless you tick **Replace the whole catalog**, which hides every product not in it (the count is shown).
+
+Reading files is paid from your plan's monthly import and translation budget (see [Storefront limits](/askr/storefront#limits-by-plan)). Uploading an Askr CSV under **Products** does not use it. Uploaded files are deleted within a day of the import ending, and an import nobody reviews expires after 7 days.
+
+The import is for stores whose products come from the admin. Connector stores take products from their shop; stores with their own catalog key publish their own.

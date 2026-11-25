@@ -22,6 +22,8 @@ const ACTIVE_THROTTLE_SECS = 60 * 60;
 const SLUG_LOCK_ID = 7_301_996;
 /** A site proof is read again this often, and a failed read retried this often (N19). */
 export const VERIFIED_RECHECK_SECS = 7 * DAY_SECS;
+/** Reports of a page (reason and a hashed address) are kept this long (2.6, privacy). */
+export const REPORT_KEEP_SECS = 90 * DAY_SECS;
 export const VERIFIED_RETRY_SECS = DAY_SECS;
 /** Failed reads in a row that end a proof: a short outage never breaks printed codes (N19). */
 export const MAX_VERIFIED_FAILURES = 3;
@@ -506,6 +508,9 @@ export class StorefrontDirectory {
     const today = Math.floor(now / DAY_SECS);
     await this.db.query('delete from qr_code_open_ips where day < $1', [today - 1]);
     await this.db.query('delete from ip_store_days where day < $1', [today - 1]);
+    await this.db.query('delete from storefront_reports where created_at <= $1', [
+      now - REPORT_KEEP_SECS,
+    ]);
     return released;
   }
 

@@ -28,6 +28,7 @@ Restart the MCP server so it loads the key (also after `--rotate`: until then it
 | `askr_hide_products`   | Hides products by their `d` ids.                                                                                                                                |
 | `askr_preview_diff`    | Compares products with what the store lists and reports what would be created, updated and, with `replace`, hidden. Publishes nothing.                          |
 | `askr_set_policy`      | Publishes or replaces a policy (returns, shipping, warranty, FAQ) the assistant can quote.                                                                      |
+| `askr_set_fields`      | Publishes the store's [fields](/askr/fields), replacing the last ones; `unstrict` lists strict names to stop holding strict.                                     |
 
 Each product has a `d` id (unique in the store), a `title` and a `price` (`amount` as a decimal string, `currency`), and optionally `summary`, `description`, `images` and `url` (https), `topics`, `attrs`, `options`, `variants` and `visibility`. A product's `url` must be on one of the origins or link origins in the store's config: a link anywhere else is not shown. A call takes at most 200 products. The tools only ever touch listings signed by this agent's key, and report a warning when the store's config reads its products or policies from another key.
 
@@ -51,3 +52,52 @@ try {
 ```
 
 By default `items` is the whole catalog: products you no longer list are hidden. Pass `mode: 'upsert'` to change only the given products, with `hide: [...]` for the ones to hide. `dryRun: true` reports without publishing. `setPolicy` and `removePolicy` write policies the same way.
+
+## Fields
+
+A store's [fields](/askr/fields) (allergens, sizes, areas) are signed by the same catalog key. From an agent, `askr_set_fields` takes the whole list:
+
+```json
+{
+  "fields": [
+    {
+      "name": "allergens",
+      "label": "Allergens",
+      "type": "multi-enum",
+      "values": [
+        { "id": "milk", "label": "Milk" },
+        { "id": "nuts", "label": "Nuts", "aliases": ["peanuts", "hazelnuts"] }
+      ],
+      "facet": true,
+      "strict": true
+    },
+    { "name": "spice", "label": "Spice", "type": "enum", "values": [{ "id": "hot", "label": "Hot" }] }
+  ],
+  "unstrict": []
+}
+```
+
+A product then states a field with one attr per value: `{ "name": "allergens", "value": "milk" }`, plus `{ "name": "allergens", "value": "all-listed" }` when the list is complete, or `{ "name": "allergens", "value": "none" }` for none. A product may carry up to 90 attr tags; at most 30 attrs outside the fields.
+
+`askr_upsert_products` and `askr_preview_diff` read the store's fields first and refuse a value they would not read back as stated, naming each one (`socks: Allergens (allergens): "gluten" is not one of milk, nuts`); nothing is published. A field once strict stays strict until it is listed in `unstrict`, and `askr_set_fields` warns about every strict name the new list leaves out.
+
+From code, the SDK does the same:
+
+```ts
+import { readStoreSchema, setFieldSchema, syncCatalog } from '@elisym/askr';
+
+const result = await setFieldSchema({
+  signer: catalogSecretKey,
+  store: ownerPubkey,
+  client,
+  schema: { fields },
+  unstrict: [],
+});
+console.log(result.undefinedStrict); // strict names the store holds that `fields` leaves out
+
+const current = await readStoreSchema({ signer: catalogSecretKey, store: ownerPubkey, client });
+await syncCatalog({ signer: catalogSecretKey, store: ownerPubkey, client, items: products, schema: current?.schema });
+```
+
+`syncCatalog` with `schema` throws a `FieldValueError` (its `problems` list each value) before publishing anything.
+

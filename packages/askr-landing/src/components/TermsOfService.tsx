@@ -122,8 +122,18 @@ export function TermsOfService() {
             store, try to make it produce harmful content, or flood it with automated requests;
           </li>
           <li>get around plan limits, or interfere with the service or other stores;</li>
-          <li>resell or give access to {PRODUCT_NAME} to others without our written agreement.</li>
+          <li>resell or give access to {PRODUCT_NAME} to others without our written agreement;</li>
+          <li>
+            use a storefront page or its address to pretend to be another business or brand, to
+            collect payment or personal details, or to send visitors somewhere other than your own
+            store.
+          </li>
         </ul>
+        <p>
+          Anyone can report a storefront page from the page itself. We may take a storefront page
+          down, or take back its address, when it breaks these rules or the address misleads
+          visitors; the rest of your store keeps working.
+        </p>
         <p>
           You are responsible for telling your own visitors about the assistant in your site&apos;s
           privacy notice. We may suspend a store that breaks these rules. The admin then shows the
@@ -141,6 +151,13 @@ export function TermsOfService() {
           You are responsible for your catalog and policies being accurate, current and lawful:
           prices, stock, delivery, returns and anything else the assistant may repeat to your
           visitors.
+        </p>
+        <p>
+          This includes your product fields, and above all the ones you mark strict, such as
+          allergens. {PRODUCT_NAME} shows a strict field a product does not state as &quot;not
+          specified&quot; and never guesses it, but it cannot know whether what you state is true.
+          Check what an import or a machine translation proposes before you publish it: once
+          published, it is your content.
         </p>
       </LegalSection>
 
