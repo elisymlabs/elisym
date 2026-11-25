@@ -21,6 +21,7 @@ export {
   extractItems,
   extractionMaxTokens,
   smallestExtractionEstimate,
+  smallestFullAnswerExtractionEstimate,
   smallestImageExtractionEstimate,
 } from './extract';
 export { FENCE_RULE, fence, sanitizeText } from './fence';

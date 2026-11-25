@@ -9,6 +9,7 @@ import {
   extractItems,
   extractionMaxTokens,
   smallestExtractionEstimate,
+  smallestFullAnswerExtractionEstimate,
   smallestImageExtractionEstimate,
 } from '../src/extract';
 import {
@@ -278,6 +279,13 @@ describe('one call estimate (5.8)', () => {
     const floor = new Decimal(6_000).times('3.75').plus(new Decimal(8_000).times(15));
     expect(image.greaterThan(floor.div(1_000_000))).toBe(true);
     expect(image.greaterThan(extract)).toBe(true);
+    // Read again at the full answer cap: an image's 8 000 more answer tokens, above a text unit's
+    // 15 000 more (the image's input is the larger).
+    const full = smallestFullAnswerExtractionEstimate(PRICE);
+    expect(full.toString()).toBe(
+      image.plus(new Decimal(EXTRACT_MAX_TOKENS - 8_000).times(15).div(1_000_000)).toString(),
+    );
+    expect(full.greaterThan(extract.plus(new Decimal(15_000).times(15).div(1_000_000)))).toBe(true);
   });
 
   it('an extraction answer cut at its token cap throws an ExtractionCutError with its price', async () => {

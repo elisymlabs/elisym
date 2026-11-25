@@ -276,7 +276,15 @@ describe('reviewing and applying an import (5.4)', () => {
   it('a partial draft never replaces the whole catalog: 400 partial_replace; an upsert of it applies (5.8)', async () => {
     const { listing, ready, call, status } = await admin();
     listing({ d: 'tea', title: 'Tea' });
-    for (const error of ['page_too_large', 'image_too_large', 'job_cap', 'budget', 'not_read']) {
+    for (const error of [
+      'page_too_large',
+      'image_too_large',
+      'cap_too_low',
+      'page_cut',
+      'job_cap',
+      'budget',
+      'not_read',
+    ]) {
       const id = await ready(
         [row('Muffin')],
         [
@@ -299,6 +307,18 @@ describe('reviewing and applying an import (5.4)', () => {
       expect(upsert.status).toBe(200);
       expect(upsert.body).toMatchObject({ diff: { hidden: [] } });
       await call('POST', `/v1/admin/imports/${id}/discard`);
+    }
+    // A draft whose file errors cannot be read as strings fails closed: it never replaces.
+    for (const error of [7, null, { code: 'job_cap' }]) {
+      const odd = await ready([row('Muffin')], [{ index: 0, units: 1, images: 0, error }]);
+      expect(
+        await call('POST', `/v1/admin/imports/${odd}/apply`, {
+          rows: [],
+          replace: true,
+          dryRun: true,
+        }),
+      ).toEqual({ status: 400, body: { error: 'partial_replace' } });
+      await call('POST', `/v1/admin/imports/${odd}/discard`);
     }
     // A file the parser could not read at all is not a partial read: the draft can replace.
     const whole = await ready(

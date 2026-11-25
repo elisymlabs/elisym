@@ -10,6 +10,7 @@ import {
   createCascadeProvider,
   createOpenAiCompatibleProvider,
   smallestExtractionEstimate,
+  smallestFullAnswerExtractionEstimate,
   smallestImageExtractionEstimate,
   smallestTranslationEstimate,
 } from '@elisym/askr-agent';
@@ -650,34 +651,39 @@ export function jobModelFromEnv(rawEnv: Env): JobModelConfig | undefined {
       'ASKR_IMPORT_MAX_USD',
       env.ASKR_IMPORT_MAX_USD ?? DEFAULT_IMPORT_MAX_USD,
       smallestImportEstimate(price),
-      'import',
+      "an import call's estimate at its full answer cap",
     ),
     translationMaxUsd: capHoldingOneCall(
       'ASKR_TRANSLATION_MAX_USD',
       env.ASKR_TRANSLATION_MAX_USD ?? DEFAULT_TRANSLATION_MAX_USD,
       smallestTranslationEstimate(price),
-      'translation',
+      "the smallest translation call's estimate",
     ),
   };
 }
 
-/** The smallest import call's estimate: the larger of the smallest text and image calls (5.8). */
+/**
+ * What an import's cap must hold (5.8): the largest of the smallest text and image calls, each at
+ * its first answer cap and at its full answer cap (EXTRACT_MAX_TOKENS), so a single unit or a
+ * photo whose answer was cut can always be read again within the cap.
+ */
 function smallestImportEstimate(price: ModelPrice): Decimal {
-  const text = smallestExtractionEstimate(price);
-  const image = smallestImageExtractionEstimate(price);
-  return image.greaterThan(text) ? image : text;
+  return [
+    smallestExtractionEstimate(price),
+    smallestImageExtractionEstimate(price),
+    smallestFullAnswerExtractionEstimate(price),
+  ].reduce((largest, estimate) => (estimate.greaterThan(largest) ? estimate : largest));
 }
 
 /**
- * A per-job cap, refused when it cannot hold even the smallest call's estimate (5.8): for an
- * import, the larger of the smallest text call and the smallest image call, so every photo and
- * scanned page can be read at least at its first answer cap.
+ * A per-job cap, refused when it cannot hold the call it must (5.8): for an import, a text unit
+ * and a photo read at the full answer cap; for a translation, its smallest call.
  */
-function capHoldingOneCall(name: string, value: string, smallest: Decimal, kind: string): string {
+function capHoldingOneCall(name: string, value: string, smallest: Decimal, what: string): string {
   const cap = positiveUsd(name, value);
   if (new Decimal(cap).lessThan(smallest)) {
     throw new Error(
-      `${name} (${cap}) is below the smallest ${kind} call's estimate at these prices (${smallest.toString()}): no ${kind} could make a call`,
+      `${name} (${cap}) is below ${what} at these prices (${smallest.toString()}): raise it`,
     );
   }
   return cap;

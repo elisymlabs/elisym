@@ -773,7 +773,7 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     ]);
   });
 
-  it('a single text unit still cut after its retry at 16 000 keeps the rows read before it', async () => {
+  it('a single text unit still cut after its retry at 16 000 keeps the rows read before it, the file marked page_cut', async () => {
     const data = await setup();
     const { id } = await data.queue({ bytes: text('Soup 5\nDense 1'), type: 'text/plain' });
     const provider = model((request) => {
@@ -797,10 +797,10 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     const view = await data.view(id);
     expect(view.status).toBe('ready');
     expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Soup']);
-    expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error: 'page_too_large' }]);
+    expect(view.draft?.files).toEqual([{ index: 0, units: 2, images: 0, error: 'page_cut' }]);
   });
 
-  it('a cut single unit whose full retry is above the whole cap stops with too_large', async () => {
+  it("a cut single unit whose full retry is above the whole cap stops with cap_too_low, the operator's cap", async () => {
     const data = await setup();
     const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
     const logs: string[] = [];
@@ -808,9 +808,59 @@ describe("a page above the import's whole cap is too large (5.8, G4)", () => {
     // About 0.0025 at a 1 000 answer cap fits 0.01; about 0.0175 at 16 000 never does.
     await data.runner(provider, { maxUsd: '0.01', log: (message) => logs.push(message) }).tick();
     expect(provider.requests).toHaveLength(1);
-    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'too_large' });
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'cap_too_low' });
     expect(logs).toHaveLength(1);
-    expect(logs[0]).toMatch(/a text unit estimated at [\d.]+ is above the import's cap 0\.01$/u);
+    expect(logs[0]).toMatch(
+      /a text unit read again at its full answer cap estimated at [\d.]+ is above the import's cap 0\.01$/u,
+    );
+  });
+
+  it('a cut image whose full retry is above the whole cap keeps the earlier rows, the file marked cap_too_low', async () => {
+    const data = await setup();
+    const png = new Uint8Array(
+      await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
+        .png()
+        .toBuffer(),
+    );
+    const { id } = await data.queue(
+      { bytes: text('d,title,price,currency\nwater,Water,1,USD\n'), type: 'text/plain' },
+      { bytes: png, type: 'image/png' },
+    );
+    const provider = model(() => ({ usage: tiny, stopReason: 'max_tokens' }));
+    // About 0.0155 at an 8 000 answer cap fits 0.02; about 0.0235 at 16 000 never does.
+    await data.runner(provider, { maxUsd: '0.02' }).tick();
+    expect(provider.requests.map((request) => request.maxTokens)).toEqual([8_000]);
+    const view = await data.view(id);
+    expect(view.status).toBe('ready');
+    expect(view.draft?.rows.map((row) => row.item.title)).toEqual(['Water']);
+    expect(view.draft?.files).toEqual([
+      { index: 0, units: 1, images: 0 },
+      { index: 1, units: 0, images: 1, error: 'cap_too_low' },
+    ]);
+  });
+
+  it("a cut single unit whose full retry the store's budget refuses stops with budget", async () => {
+    // 0.01 left: the first call (about 0.0025) fits, its retry at 16 000 (about 0.0175) does not.
+    const data = await setup('0.01');
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const provider = model(() => ({ usage: tiny, stopReason: 'max_tokens' }));
+    await data.runner(provider).tick();
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'budget' });
+  });
+
+  it('a cut single unit whose full retry does not fit what is left of the cap stops with job_cap', async () => {
+    const data = await setup();
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    // The cut call is billed 0.011, leaving under 0.0175 of a 0.02 cap that holds the retry alone.
+    const provider = model(() => ({ stopReason: 'max_tokens' }));
+    await data.runner(provider, { maxUsd: '0.02' }).tick();
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({
+      status: 'failed',
+      error: 'job_cap',
+      cost: CALL_COST,
+    });
   });
 });
 

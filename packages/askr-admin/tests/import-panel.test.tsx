@@ -647,7 +647,12 @@ describe('the import panel (5)', () => {
     [
       'failed on a page still cut',
       importView({ status: 'failed', error: 'page_cut', draft: null }),
-      'A page or photo holds more products than can be read at once.',
+      'Some pages or photos hold more products than can be read at once: split them, or photograph half a page at a time.',
+    ],
+    [
+      'failed on a cap too low for a full answer',
+      importView({ status: 'failed', error: 'cap_too_low', draft: null }),
+      'This import’s limit is too low to read this file. Ask the Askr operator.',
     ],
   ])('an import %s says so and starts over (F6)', async (_state, read, text) => {
     const { api } = fake([read]);
@@ -689,6 +694,8 @@ describe('the import panel (5)', () => {
         { index: 2, units: 2, images: 0, error: 'budget' },
         { index: 3, units: 2, images: 0, error: 'page_too_large' },
         { index: 4, units: 0, images: 1, error: 'image_too_large' },
+        { index: 5, units: 0, images: 1, error: 'cap_too_low' },
+        { index: 6, units: 0, images: 1, error: 'page_cut' },
       ],
     };
     const { api } = fake([importView({ draft })]);
@@ -706,31 +713,42 @@ describe('the import panel (5)', () => {
     expect(textOf(container)).toContain(
       'File 5 was read only in part: this import’s limit is too low to read a photo. Ask the Askr operator.',
     );
+    expect(textOf(container)).toContain(
+      'File 6 was read only in part: this import’s limit is too low to read this file. Ask the Askr operator.',
+    );
+    expect(textOf(container)).toContain(
+      'File 7 was read only in part: some pages or photos hold more products than can be read at once. Split them, or photograph half a page at a time.',
+    );
   });
 
-  it.each(['page_too_large', 'image_too_large', 'job_cap', 'budget', 'not_read'])(
-    'a draft with a file marked %s cannot replace the whole catalog (5.8)',
-    async (error) => {
-      const draft = {
-        rows: [LATTE_ROW],
-        dropped: 0,
-        files: [{ index: 0, units: 3, images: 0, error }],
-      };
-      const { api, applied } = fake([importView({ draft })]);
-      keepImportId(STORE, IMPORT_ID);
-      const container = await panel(api);
-      await settle(() => textOf(container).includes('1 product read'));
-      const replace = box(container, 'Replace the whole catalog');
-      expect(replace.disabled).toBe(true);
-      expect(replace.checked).toBe(false);
-      expect(textOf(container)).toContain(
-        'This draft is partial: replacing the catalog would hide products it did not read.',
-      );
-      await click(buttonNamed(container, 'Apply'));
-      await settle(() => applied.length > 0);
-      expect(applied[0]?.replace).toBe(false);
-    },
-  );
+  it.each([
+    'page_too_large',
+    'image_too_large',
+    'cap_too_low',
+    'page_cut',
+    'job_cap',
+    'budget',
+    'not_read',
+  ])('a draft with a file marked %s cannot replace the whole catalog (5.8)', async (error) => {
+    const draft = {
+      rows: [LATTE_ROW],
+      dropped: 0,
+      files: [{ index: 0, units: 3, images: 0, error }],
+    };
+    const { api, applied } = fake([importView({ draft })]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('1 product read'));
+    const replace = box(container, 'Replace the whole catalog');
+    expect(replace.disabled).toBe(true);
+    expect(replace.checked).toBe(false);
+    expect(textOf(container)).toContain(
+      'This draft is partial: replacing the catalog would hide products it did not read.',
+    );
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => applied.length > 0);
+    expect(applied[0]?.replace).toBe(false);
+  });
 
   it('a draft whose files were read whole, or not at all, can replace the catalog', async () => {
     const draft = {
@@ -747,6 +765,41 @@ describe('the import panel (5)', () => {
     await settle(() => textOf(container).includes('1 product read'));
     expect(box(container, 'Replace the whole catalog').disabled).toBe(false);
     expect(textOf(container)).not.toContain('This draft is partial');
+  });
+
+  it('a Replace ticked on a whole draft is not carried to a partial draft read next in the same panel', async () => {
+    const partialDraft = {
+      rows: [LATTE_ROW],
+      dropped: 0,
+      files: [{ index: 0, units: 3, images: 0, error: 'page_cut' }],
+    };
+    const { api, applied, discarded } = fake([
+      importView(),
+      importView(),
+      importView({ draft: partialDraft }),
+    ]);
+    const container = await readyPanel(api);
+    const readAnother = async (read: string) => {
+      await click(box(container, 'Replace the whole catalog'));
+      expect(box(container, 'Replace the whole catalog').checked).toBe(true);
+      const before = discarded.length;
+      await click(buttonNamed(container, 'Discard'));
+      await settle(() => discarded.length > before && container.querySelector('textarea') !== null);
+      await paste(container, 'Latte 4');
+      await click(buttonNamed(container, 'Read these'));
+      await settle(() => textOf(container).includes(read));
+    };
+    // A whole draft read next starts with Replace unticked.
+    await readAnother('2 products read');
+    expect(box(container, 'Replace the whole catalog').checked).toBe(false);
+    // So does a partial one, which cannot tick it at all.
+    await readAnother('1 product read');
+    const replace = box(container, 'Replace the whole catalog');
+    expect(replace.checked).toBe(false);
+    expect(replace.disabled).toBe(true);
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => applied.length > 0);
+    expect(applied[0]?.replace).toBe(false);
   });
 
   it('says why the server refused to replace the catalog with a partial draft', async () => {

@@ -289,6 +289,29 @@ export function smallestImageExtractionEstimate(price: ModelPrice): Decimal {
 }
 
 /**
+ * The estimate of the smallest extraction call read at its full answer cap at these prices (5.8):
+ * the larger of one empty text unit and one image, a store with no fields, each answer cap at
+ * EXTRACT_MAX_TOKENS. A per-import cap below it could not read again a single unit or a photo
+ * whose answer was cut.
+ */
+export function smallestFullAnswerExtractionEstimate(price: ModelPrice): Decimal {
+  const store = { schema: { fields: [], undefinedStrict: [] }, language: '', currency: '' };
+  const text = buildExtractionCall({
+    price,
+    source: { kind: 'text', units: [{ ref: { kind: 'row', file: 0, row: 0 }, text: '' }] },
+    ...store,
+    fullAnswer: true,
+  }).estimate;
+  const image = buildExtractionCall({
+    price,
+    source: { kind: 'image', ref: { kind: 'image', file: 0 }, mediaType: 'image/png', data: '' },
+    ...store,
+    fullAnswer: true,
+  }).estimate;
+  return image.greaterThan(text) ? image : text;
+}
+
+/**
  * One extraction call (5.3): a page of text units or one image to draft items, each with its
  * `sourceRef` (the unit it named, or the image). Items that do not parse are dropped and
  * counted. A draft is data to review: nothing here decides whether a strict value is written.

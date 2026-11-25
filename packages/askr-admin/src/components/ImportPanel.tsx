@@ -41,11 +41,12 @@ const WORST_FILE_SECS = 30;
 const FAILURES: Readonly<Record<string, string>> = {
   budget: 'This month’s import budget ran out. It starts again with your next billing month.',
   job_cap:
-    'This import reached its own spending limit before it read anything. Import fewer or smaller files at a time.',
+    'This import reached its own spending limit before it read anything. Try fewer files at a time; if it stops again, ask the Askr operator.',
   too_large: 'A page of this file is too large to read at once. Split the file into smaller parts.',
   image_too_large: 'This import’s limit is too low to read a photo. Ask the Askr operator.',
+  cap_too_low: 'This import’s limit is too low to read this file. Ask the Askr operator.',
   page_cut:
-    'A page or photo holds more products than can be read at once. Split the file, or photograph half a page at a time.',
+    'Some pages or photos hold more products than can be read at once: split them, or photograph half a page at a time.',
   import_unavailable:
     'Reading photos, PDFs and spreadsheets is not available right now. An Askr CSV still imports.',
   extraction_failed: 'The files could not be read. Try clearer photos or another file.',
@@ -62,6 +63,10 @@ const FILE_ERRORS: Readonly<Record<string, string>> = {
     'has a page too large to read at once, so some of its pages could not be read. Split the file into smaller parts.',
   image_too_large:
     'was read only in part: this import’s limit is too low to read a photo. Ask the Askr operator.',
+  cap_too_low:
+    'was read only in part: this import’s limit is too low to read this file. Ask the Askr operator.',
+  page_cut:
+    'was read only in part: some pages or photos hold more products than can be read at once. Split them, or photograph half a page at a time.',
   job_cap:
     'was read only in part: this import reached its own spending limit. Apply what was read, or import the rest separately.',
   budget:
@@ -78,6 +83,8 @@ const FILE_ERRORS: Readonly<Record<string, string>> = {
 const PARTIAL_FILE_ERRORS: ReadonlySet<string> = new Set([
   'page_too_large',
   'image_too_large',
+  'cap_too_low',
+  'page_cut',
   'job_cap',
   'budget',
   'not_read',

@@ -213,15 +213,17 @@ export class TranslationRunner {
    * One call for a batch, reserving its full estimate (what it can cost at most) and charged its
    * price, in full even above that estimate (only a real estimator miss, logged). A batch whose
    * estimate does not fit what is left of the run's cap or the store's job budget is asked in
-   * halves; a single string that does not fit what is left stops the run (`stopped`) and waits
-   * for a later one, it does not keep its source text, but one whose estimate is above the run's
-   * whole cap (it never fits) keeps its source text, logged. An answer cut at its token cap (F2) is
-   * asked again in halves within the run; a single string cut is asked once more at
+   * halves; a single string that does not fit what is left stops the run (`stopped`, `unfit`) and
+   * waits for a later one, it does not keep its source text, but one whose estimate is above the
+   * run's whole cap (it never fits) keeps its source text, logged. An answer cut at its token cap
+   * (F2) is asked again in halves within the run; a single string cut is asked once more at
    * TRANSLATE_MAX_TOKENS under its own reservation (a script a tokenizer reads byte by byte can
-   * need more than its per-character room; one that does not fit what is left waits for the next
-   * run), and one still cut keeps its source text, logged, so it is not asked (and paid for) again. A string never sent (number-heavy, holding a placeholder bracket, or
-   * masking to numbers glued across an invisible character) keeps its source text up front, so a
-   * half never repeats a prompt already cut and paid for (round 12 F1); with nothing left to
+   * need more than its per-character room). A retry that does not fit what is left of the run or
+   * the store's budget is not made: the string keeps its source text now, logged, and the run
+   * stops (waiting would pay for the same cut cascade on every run); one still cut keeps its
+   * source text too, logged, so it is not asked (and paid for) again. A string never sent
+   * (number-heavy, holding a placeholder bracket, or masking to numbers glued across an invisible
+   * character) keeps its source text up front, so a half never repeats a prompt already cut and paid for (round 12 F1); with nothing left to
    * send, no call is made and nothing is reserved. Never-sent strings are recorded (at no
    * cost) even when the batch then stops at its reservation. `stopped`: the cap, the budget or the
    * lease ended the run before every string was asked; what came back so far is still returned,
@@ -253,12 +255,11 @@ export class TranslationRunner {
       ...(input.fullAnswer === true ? { fullAnswer: true } : {}),
     });
     const now = this.now();
-    if (
-      input.lease.lost() ||
-      capLeft.lessThanOrEqualTo(0) ||
-      !(await this.deps.translations.renew(job, holder, now))
-    ) {
+    if (input.lease.lost() || !(await this.deps.translations.renew(job, holder, now))) {
       return { texts, kept, stopped: true };
+    }
+    if (capLeft.lessThanOrEqualTo(0)) {
+      return { texts, kept, stopped: true, unfit: true };
     }
     const fits =
       call.estimate.lessThanOrEqualTo(capLeft) &&
@@ -281,7 +282,7 @@ export class TranslationRunner {
         keepSource(batch, alone.id, texts, kept);
         return { texts, kept, stopped: false };
       }
-      return { texts, kept, stopped: true };
+      return { texts, kept, stopped: true, unfit: true };
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
@@ -325,19 +326,11 @@ export class TranslationRunner {
         for (const hash of retried.kept) {
           kept.add(hash);
         }
-        const retryEstimate = buildTranslationCall({
-          price: model.price,
-          sources: batch,
-          from: input.from,
-          to: job.lang,
-          fullAnswer: true,
-        }).estimate;
-        const neverFits = call.estimate.plus(retryEstimate).greaterThan(model.maxUsd);
-        if (retried.stopped && neverFits && !texts.has(only.id) && !kept.has(only.id)) {
-          // Cut, and no run's cap can hold the cut call and its retry: it would be cut (and paid
-          // for) again on every run, so it keeps its source text now instead of waiting.
+        if (retried.unfit === true && !texts.has(only.id)) {
+          // Cut, and its retry did not fit what is left of the run or the store's budget: waiting
+          // would pay for the same cut cascade again on every run, so it keeps its source text now.
           this.log(
-            `translation ${attempt.jobId}: a string cut at its answer cap cannot be retried within a run's cap, kept in its source language`,
+            `translation ${attempt.jobId}: a string cut at its answer cap is kept in its source language: its full-answer retry did not fit`,
           );
           keepSource(batch, only.id, texts, kept);
         }
@@ -406,6 +399,8 @@ interface BatchOutcome {
   /** The strings recorded in their source language (7). */
   kept: Set<string>;
   stopped: boolean;
+  /** Stopped because a single string's call did not fit what is left of the cap or the budget. */
+  unfit?: true;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
   error?: unknown;
 }

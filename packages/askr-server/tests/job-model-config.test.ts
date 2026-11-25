@@ -1,5 +1,6 @@
 import {
   smallestExtractionEstimate,
+  smallestFullAnswerExtractionEstimate,
   smallestImageExtractionEstimate,
   smallestTranslationEstimate,
 } from '@elisym/askr-agent';
@@ -75,7 +76,7 @@ describe('the job model from the environment (5.3, 5.8)', () => {
     );
   });
 
-  it("refuses a cap below the smallest call's estimate at the configured prices (5.8)", () => {
+  it('refuses a cap below the call it must hold at the configured prices (5.8)', () => {
     const price = { input: '5', cachedInput: '0.5', cacheWrite: '6.25', output: '25' };
     const env = {
       ...ANTHROPIC,
@@ -84,13 +85,15 @@ describe('the job model from the environment (5.3, 5.8)', () => {
       ASKR_IMPORT_PRICE_CACHE_WRITE: '6.25',
       ASKR_IMPORT_PRICE_OUTPUT: '25',
     };
-    // An import's floor is its smallest image call (6 000 image tokens, an 8 000 answer cap),
-    // above its smallest text call: a cap must read a photo, not only a line of text.
-    const extraction = smallestImageExtractionEstimate(price);
+    // An import's floor is a photo read again at the full answer cap (6 000 image tokens, a
+    // 16 000 answer cap), above its first call and any text call: a cut photo or page can always
+    // be read again within the cap.
+    const extraction = smallestFullAnswerExtractionEstimate(price);
     const translation = smallestTranslationEstimate(price);
+    expect(extraction.greaterThan(smallestImageExtractionEstimate(price))).toBe(true);
     expect(extraction.greaterThan(smallestExtractionEstimate(price))).toBe(true);
-    // At least the answer caps at the output price: 8 000 and 512 tokens at 25 a million.
-    expect(extraction.greaterThan('0.2')).toBe(true);
+    // At least the answer caps at the output price: 16 000 and 512 tokens at 25 a million.
+    expect(extraction.greaterThan('0.4')).toBe(true);
     expect(translation.greaterThan('0.0128')).toBe(true);
     // The defaults hold one call at these prices.
     expect(jobModelFromEnv(env)).toMatchObject({ importMaxUsd: '0.5', translationMaxUsd: '0.2' });
@@ -106,7 +109,7 @@ describe('the job model from the environment (5.3, 5.8)', () => {
     ).toMatchObject({ importMaxUsd: atImport, translationMaxUsd: atTranslation });
     const below = (value: Decimal) => value.minus('0.000000001').toString();
     expect(() => jobModelFromEnv({ ...env, ASKR_IMPORT_MAX_USD: below(extraction) })).toThrow(
-      /ASKR_IMPORT_MAX_USD .* is below the smallest import call's estimate/,
+      /ASKR_IMPORT_MAX_USD .* is below an import call's estimate at its full answer cap/,
     );
     expect(() => jobModelFromEnv({ ...env, ASKR_TRANSLATION_MAX_USD: below(translation) })).toThrow(
       /ASKR_TRANSLATION_MAX_USD .* is below the smallest translation call's estimate/,
@@ -119,9 +122,14 @@ describe('the job model from the environment (5.3, 5.8)', () => {
       jobModelFromEnv({
         ...env,
         ASKR_IMPORT_PRICE_OUTPUT: '50',
+        ASKR_IMPORT_MAX_USD: '1',
         ASKR_TRANSLATION_MAX_USD: '0.03',
       }),
     ).toThrow(/ASKR_TRANSLATION_MAX_USD/);
+    // At 50 the default import cap no longer holds a photo read at the full answer cap.
+    expect(() => jobModelFromEnv({ ...env, ASKR_IMPORT_PRICE_OUTPUT: '50' })).toThrow(
+      /ASKR_IMPORT_MAX_USD \(0\.5\) is below an import call's estimate at its full answer cap/,
+    );
   });
 
   it('an OpenRouter model names its hosts', () => {

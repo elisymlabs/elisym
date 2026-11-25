@@ -94,13 +94,16 @@ type ReserveStop = 'too_large' | 'job_cap' | 'budget';
 /**
  * Stops after which what earlier calls read (this file's or earlier files') is kept as a ready
  * draft (5.8): those calls were paid for. `image_too_large`: an image's call is above the import's
- * whole cap; `page_cut`: a single unit or an image still cut at EXTRACT_MAX_TOKENS. The file being
- * read is marked with the reason (`page_too_large` for `too_large` and `page_cut`), the files after
- * it `not_read`. With nothing read, the import fails with the reason.
+ * whole cap; `cap_too_low`: a cut single unit's or image's full-answer retry is above the import's
+ * whole cap (an operator cap too low for EXTRACT_MAX_TOKENS, not a file to split); `page_cut`: a
+ * single unit or an image still cut at EXTRACT_MAX_TOKENS. The file being read is marked with the
+ * reason (`page_too_large` for `too_large`), the files after it `not_read`. With nothing read,
+ * the import fails with the reason.
  */
 const PARTIAL_STOPS: readonly string[] = [
   'too_large',
   'image_too_large',
+  'cap_too_low',
   'page_cut',
   'job_cap',
   'budget',
@@ -114,6 +117,8 @@ const PARTIAL_STOPS: readonly string[] = [
 export const PARTIAL_FILE_ERRORS: readonly string[] = [
   'page_too_large',
   'image_too_large',
+  'cap_too_low',
+  'page_cut',
   'job_cap',
   'budget',
   'not_read',
@@ -412,9 +417,10 @@ export class ImportRunner {
   /**
    * A single unit or an image whose answer was cut (5.8): read once more with its answer cap at
    * EXTRACT_MAX_TOKENS (a dense page can hold hundreds of products), under its own reservation of
-   * that call's estimate. One that does not fit stops the job as any call does (`too_large`, or
-   * `image_too_large` for an image, `job_cap`, `budget`); one still cut, or cut already at that
-   * cap, stops it with `page_cut`.
+   * that call's estimate. One above the import's whole cap stops the job with `cap_too_low` (the
+   * operator's cap cannot hold a full answer: splitting the file would not help); one above what
+   * is left stops it as any call does (`job_cap`, `budget`); one still cut, or cut already at
+   * that cap, stops it with `page_cut`.
    */
   private async extractFull(
     model: ImportModel,
@@ -437,8 +443,8 @@ export class ImportRunner {
     const call = this.callFor(model, store, cut.source, true);
     const reservation = await this.reserveCall(model, attempt, tally, call);
     if (reservation !== 'reserved') {
-      this.stopLog(attempt, reservation, call, model, what);
-      throw new JobStop(stopOf(reservation, call.source));
+      this.stopLog(attempt, reservation, call, model, `${what} read again at its full answer cap`);
+      throw new JobStop(reservation === 'too_large' ? 'cap_too_low' : reservation);
     }
     const read = await this.extractCut(model, attempt, tally, call, draft);
     if (read === undefined) {
@@ -613,7 +619,7 @@ function partialDraft(
   uploads: number,
 ): ImportDraft {
   // The parser's `too_large` is a whole file: a page the model cannot take at once is its own.
-  const error = reason === 'too_large' || reason === 'page_cut' ? 'page_too_large' : reason;
+  const error = reason === 'too_large' ? 'page_too_large' : reason;
   const files = draft.files.map((file) =>
     file.index === reading.index ? { ...file, error } : file,
   );
