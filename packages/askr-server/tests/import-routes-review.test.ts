@@ -903,6 +903,38 @@ describe('reviewing and applying an import (5.4)', () => {
     ).toMatchObject({ status: 400, body: { error: 'invalid_values' } });
   });
 
+  it('a model-read value nobody ticked is never published: a row choice with no decisions writes none (5.5)', async () => {
+    const { ready, call, published, settled, status } = await admin({ schema: STRICT_SCHEMA });
+    const id = await ready([row('Muffin', { attrs: [{ name: 'allergens', values: ['milk'] }] })]);
+    const applied = await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [{ index: 0 }] });
+    expect(applied.body).toMatchObject({ started: true });
+    await settled(async () => (await status(id)) === 'applied');
+    const muffin = published().find(
+      (event) => parseCatalogItem(event as NostrEvent, { now: NOW })?.title === 'Muffin',
+    );
+    expect(muffin).toBeDefined();
+    expect(muffin?.tags.filter((tag) => tag[0] === 'attr' && tag[1] === 'allergens')).toEqual([]);
+  });
+
+  it("an Askr CSV's own strict value is published as written when Apply sends no decisions (5.5)", async () => {
+    const { ready, call, published, settled, status } = await admin({ schema: STRICT_SCHEMA });
+    const id = await ready([
+      {
+        ...row('Muffin', { attrs: [{ name: 'allergens', values: ['none'] }] }),
+        accepted: { allergens: ['none'] },
+      },
+    ]);
+    const applied = await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    expect(applied.body).toMatchObject({ started: true });
+    await settled(async () => (await status(id)) === 'applied');
+    const muffin = published().find(
+      (event) => parseCatalogItem(event as NostrEvent, { now: NOW })?.title === 'Muffin',
+    );
+    expect(muffin?.tags.filter((tag) => tag[0] === 'attr' && tag[1] === 'allergens')).toEqual([
+      ['attr', 'allergens', 'none'],
+    ]);
+  });
+
   it('a relay that cannot be read stops the apply', async () => {
     const { ready, call, relay } = await admin();
     const id = await ready([row('Latte')]);

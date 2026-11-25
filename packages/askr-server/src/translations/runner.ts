@@ -245,12 +245,13 @@ export class TranslationRunner {
     }
     // One call's estimate, capped by what is left of the run's cap (5.8).
     const capLeft = new Decimal(model.maxUsd).minus(spending.spent);
-    const estimate = estimateTranslationCost({
+    const call = estimateTranslationCost({
       price: model.price,
       sources: batch,
       from: input.from,
       to: job.lang,
     });
+    const { estimate } = call;
     const reserved = estimate.lessThan(capLeft) ? estimate : capLeft;
     const now = this.now();
     if (
@@ -269,13 +270,7 @@ export class TranslationRunner {
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
     try {
-      result = await translateStrings({
-        provider: model.provider,
-        price: model.price,
-        sources: batch,
-        from: input.from,
-        to: job.lang,
-      });
+      result = await translateStrings({ call, provider: model.provider });
       outcome = { cost: result.cost };
     } catch (error) {
       outcome = { error };

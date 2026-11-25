@@ -111,11 +111,13 @@ export function ImportStrictField({
             <input
               type="checkbox"
               checked={chosen.includes(id)}
-              onChange={(event) =>
+              onChange={(event) => {
+                // A value ticked or cleared by hand ends any pending "Tick all" question.
+                setConfirming(false);
                 setValues(
                   event.target.checked ? [...chosen, id] : chosen.filter((value) => value !== id),
-                )
-              }
+                );
+              }}
             />
             {labelOf(id)}
             {accepted.includes(id) ? '' : ' (confirm)'}

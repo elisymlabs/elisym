@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
-import { act } from 'react';
+import { act, useState } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ImportReviewRow,
@@ -100,6 +100,24 @@ async function row(options: RowOptions = {}) {
     </ul>,
   );
   return { container: mounted.container, changes };
+}
+
+/** One row whose choices are kept, as the panel keeps them. */
+function StatefulRow({ initial }: { initial: RowChoice }) {
+  const [choice, setChoice] = useState(initial);
+  return (
+    <ul>
+      <ImportReviewRow
+        index={0}
+        row={{ ...draftRow(), accepted: {} }}
+        plan={undefined}
+        choice={choice}
+        products={[]}
+        strictFields={[ALLERGENS]}
+        onChange={setChoice}
+      />
+    </ul>
+  );
 }
 
 function labelled(container: HTMLElement, text: string): HTMLInputElement {
@@ -401,6 +419,22 @@ describe('what a draft row becomes (5.4, F13)', () => {
     expect(changes).toEqual([
       expect.objectContaining({ strictValues: { allergens: ['milk', 'nuts'] }, complete: [] }),
     ]);
+  });
+
+  it('a value ticked or unticked by hand ends a pending "Tick all" question (5.5)', async () => {
+    mounted = await mount(<StatefulRow initial={{ ...CHOICE, strictValues: {}, complete: [] }} />);
+    const { container } = mounted;
+    await click(buttonNamed(container, 'Tick all 2 found'));
+    expect(container.textContent).toContain('Tick Milk, Nuts for Allergens?');
+    await click(labelled(container, 'Milk (confirm)'));
+    await click(labelled(container, 'Nuts (confirm)'));
+    expect(labelled(container, 'Milk (confirm)').checked).toBe(true);
+    expect(labelled(container, 'Nuts (confirm)').checked).toBe(true);
+    await click(labelled(container, 'Nuts (confirm)'));
+    expect(labelled(container, 'Nuts (confirm)').checked).toBe(false);
+    // The question does not come back: the merchant has to ask for it again.
+    expect(container.textContent).not.toContain('Tick Milk, Nuts for Allergens?');
+    expect(container.textContent).toContain('Tick all 2 found');
   });
 
   it('"Tick all" keeps what is ticked, takes back the complete mark, and is gone once all are ticked', async () => {

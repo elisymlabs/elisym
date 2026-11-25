@@ -12,6 +12,16 @@ export const IMAGE_INPUT_TOKENS = 6_000;
  * shorter than a byte), so the estimate never falls below what a provider can bill.
  */
 const BYTES_PER_TOKEN = 1;
+/**
+ * A margin for the role markers a provider wraps each message in (5.8), counted on top of its
+ * bytes so the estimate stays an upper bound.
+ */
+export const MESSAGE_FRAME_TOKENS = 16;
+/**
+ * A margin for the wrapper a provider puts around each block (5.8): every system block, message
+ * content block and tool spec, counted on top of its bytes so the estimate stays an upper bound.
+ */
+export const BLOCK_FRAME_TOKENS = 8;
 const MILLION = new Decimal(1_000_000);
 
 function blockText(block: ContentBlock): string {
@@ -34,7 +44,8 @@ function blockText(block: ContentBlock): string {
 /**
  * The most input tokens a request can be billed (5.8): every UTF-8 byte of its system prompt,
  * messages and tool specs counted as a token (an upper bound for any tokenizer), plus
- * `IMAGE_INPUT_TOKENS` for each image.
+ * `IMAGE_INPUT_TOKENS` for each image, `MESSAGE_FRAME_TOKENS` for each message and
+ * `BLOCK_FRAME_TOKENS` for each block and tool spec.
  */
 export function maxInputTokens(
   request: Pick<TurnRequest, 'system' | 'messages' | 'tools'>,
@@ -48,10 +59,15 @@ export function maxInputTokens(
     ),
   ];
   const bytes = texts.reduce((total, text) => total + encoder.encode(text).length, 0);
-  const images = request.messages
-    .flatMap((message) => message.content)
-    .filter((block) => block.type === 'image').length;
-  return Math.ceil(bytes / BYTES_PER_TOKEN) + images * IMAGE_INPUT_TOKENS;
+  const contentBlocks = request.messages.flatMap((message) => message.content);
+  const images = contentBlocks.filter((block) => block.type === 'image').length;
+  const blocks = request.system.length + contentBlocks.length + request.tools.length;
+  return (
+    Math.ceil(bytes / BYTES_PER_TOKEN) +
+    images * IMAGE_INPUT_TOKENS +
+    request.messages.length * MESSAGE_FRAME_TOKENS +
+    blocks * BLOCK_FRAME_TOKENS
+  );
 }
 
 /**

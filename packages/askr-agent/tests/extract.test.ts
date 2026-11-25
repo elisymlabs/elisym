@@ -1,6 +1,6 @@
 import { FieldSchemaInputSchema, effectiveFieldSchema } from '@elisym/askr';
 import { describe, expect, it } from 'vitest';
-import { MAX_ITEMS_PER_CALL, extractItems } from '../src/extract';
+import { MAX_ITEMS_PER_CALL, estimateExtractionCost, extractItems } from '../src/extract';
 import { createAnthropicProvider } from '../src/llm/anthropic';
 import { createOpenAiCompatibleProvider } from '../src/llm/openai-compatible';
 import { type LlmProvider, type TurnRequest, type TurnResponse, LlmError } from '../src/llm/types';
@@ -37,6 +37,13 @@ function stub(text: string, stopReason = 'end_turn'): LlmProvider & { requests: 
   };
 }
 
+/** One extraction call as the import makes it: built once, then sent. */
+function extractOnce(
+  input: Parameters<typeof estimateExtractionCost>[0] & { provider: LlmProvider },
+): ReturnType<typeof extractItems> {
+  return extractItems({ call: estimateExtractionCost(input), provider: input.provider });
+}
+
 const UNITS = [
   { ref: { kind: 'row' as const, file: 0, row: 1 }, text: 'Latte, 4.50, contains milk' },
   { ref: { kind: 'row' as const, file: 0, row: 2 }, text: 'Espresso, 2.00' },
@@ -52,7 +59,7 @@ describe('extractItems (5.3)', () => {
         '{"price": "1"}' +
         ']}\n```',
     );
-    const result = await extractItems({
+    const result = await extractOnce({
       provider,
       price: PRICE,
       source: { kind: 'text', units: UNITS },
@@ -89,7 +96,7 @@ describe('extractItems (5.3)', () => {
 
   it('an image is one source: every item points at it', async () => {
     const provider = stub('{"items": [{"title": "Soup", "price": "5"}]}');
-    const result = await extractItems({
+    const result = await extractOnce({
       provider,
       price: PRICE,
       source: {
@@ -112,7 +119,7 @@ describe('extractItems (5.3)', () => {
 
   it('fails on a cut answer or one that is not the JSON asked for', async () => {
     const run = (text: string, stop?: string) =>
-      extractItems({
+      extractOnce({
         provider: stub(text, stop),
         price: PRICE,
         source: { kind: 'text', units: UNITS },
@@ -137,7 +144,7 @@ describe('extractItems (5.3)', () => {
 
 describe('extractItems: what it keeps and drops (5.3)', () => {
   const extract = (items: unknown[], units = UNITS) =>
-    extractItems({
+    extractOnce({
       provider: stub(JSON.stringify({ items })),
       price: PRICE,
       source: { kind: 'text', units },
@@ -221,7 +228,7 @@ describe('extractItems: what it keeps and drops (5.3)', () => {
 
   it('sanitizes each unit before the model reads it (a unit cannot pose as our fence or a turn)', async () => {
     const provider = stub('{"items": []}');
-    await extractItems({
+    await extractOnce({
       provider,
       price: PRICE,
       source: {

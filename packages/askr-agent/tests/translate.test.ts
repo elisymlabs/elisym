@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
 import {
   TranslationCutError,
+  estimateTranslationCost,
   maskNumbers,
   neverSent,
   tooNumberHeavy,
@@ -28,6 +29,13 @@ function stub(text: string, stopReason = 'end_turn'): LlmProvider & { requests: 
   };
 }
 
+/** One translation call as the run makes it: built once, then sent. */
+function translate(
+  input: Parameters<typeof estimateTranslationCost>[0] & { provider: LlmProvider },
+): ReturnType<typeof translateStrings> {
+  return translateStrings({ call: estimateTranslationCost(input), provider: input.provider });
+}
+
 describe('translateStrings (7)', () => {
   it('keeps answers for the ids asked, drops strangers and implausibly long ones', async () => {
     const provider = stub(
@@ -35,7 +43,7 @@ describe('translateStrings (7)', () => {
         translations: { a: ' Suppe ', b: 'x'.repeat(500), z: 'Fremd', c: '' },
       }),
     );
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -64,7 +72,7 @@ describe('translateStrings (7)', () => {
         },
       }),
     );
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -119,7 +127,7 @@ describe('translateStrings (7)', () => {
       ['Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen, 2 Bleche', false],
     ];
     for (const [index, [translated, kept]] of cases.entries()) {
-      const result = await translateStrings({
+      const result = await translate({
         provider: stub(JSON.stringify({ translations: { t: translated } })),
         price: PRICE,
         sources: [{ id: 't', text: 'Bake 20 min at 180 °C' }],
@@ -130,7 +138,7 @@ describe('translateStrings (7)', () => {
       expect(result.keptSource.has('t'), `${index}: ${translated}`).toBe(!kept);
     }
     // A string with no number: any placeholder in its answer is invented.
-    const plain = await translateStrings({
+    const plain = await translate({
       provider: stub(JSON.stringify({ translations: { t: 'Suppe ⟦1:1⟧' } })),
       price: PRICE,
       sources: [{ id: 't', text: 'Soup' }],
@@ -142,7 +150,7 @@ describe('translateStrings (7)', () => {
 
   it('never sends a source holding a placeholder bracket: it keeps its source text', async () => {
     const provider = stub(JSON.stringify({ translations: { b: 'Suppe' } }));
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -157,7 +165,7 @@ describe('translateStrings (7)', () => {
     expect([...result.keptSource]).toEqual(['a']);
     // With nothing left to send, no call is made and nothing is paid.
     const none = stub('unused');
-    const alone = await translateStrings({
+    const alone = await translate({
       provider: none,
       price: PRICE,
       sources: [{ id: 'a', text: '⟧' }],
@@ -174,7 +182,7 @@ describe('translateStrings (7)', () => {
     // too long.
     const source = Array.from({ length: 30 }, (_unused, index) => `item ${index % 10}`).join(', ');
     const masked = maskNumbers(source).text;
-    const result = await translateStrings({
+    const result = await translate({
       provider: stub(JSON.stringify({ translations: { t: `${masked}${'x'.repeat(100)}` } })),
       price: PRICE,
       sources: [{ id: 't', text: source }],
@@ -312,7 +320,7 @@ describe('translateStrings, kept source (7)', () => {
     const provider = stub(
       JSON.stringify({ translations: { a: '6 oz Tee', b: 'Suppe', c: 'x'.repeat(500) } }),
     );
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -330,7 +338,7 @@ describe('translateStrings, kept source (7)', () => {
 
   it('fails on a cut or malformed answer', async () => {
     const run = (text: string, stop?: string) =>
-      translateStrings({
+      translate({
         provider: stub(text, stop),
         price: PRICE,
         sources: [{ id: 'a', text: 'Soup' }],
@@ -343,7 +351,7 @@ describe('translateStrings, kept source (7)', () => {
 
   it('carries the paid cost on a cut or malformed answer, so the caller charges it', async () => {
     const run = (text: string, stop?: string) =>
-      translateStrings({
+      translate({
         provider: stub(text, stop),
         price: PRICE,
         sources: [{ id: 'a', text: 'Soup' }],
@@ -361,7 +369,7 @@ describe('translateStrings, kept source (7)', () => {
 describe('translateStrings, round 10', () => {
   it('shows each number inside its placeholder and says to keep it unchanged (F2)', async () => {
     const provider = stub(JSON.stringify({ translations: { a: '⟦1:2⟧ чая' } }));
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [{ id: 'a', text: '2 teas' }],
@@ -384,7 +392,7 @@ describe('translateStrings, round 10', () => {
         },
       }),
     );
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -406,7 +414,7 @@ describe('translateStrings, round 10', () => {
         translations: { a: '⟦1:5⟧ g Zucker', b: '⟦1:5⟧ g Salz', c: '⟦3:5⟧ g Pfeffer' },
       }),
     );
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -437,7 +445,7 @@ describe('translateStrings, round 10', () => {
     const many = Array.from({ length: 201 }, () => 'about 1234567 items').join(', ');
     expect(maskNumbers(many).text.length).toBeLessThan(many.length * 2);
     const none = stub('unused');
-    const alone = await translateStrings({
+    const alone = await translate({
       provider: none,
       price: PRICE,
       sources: [
@@ -454,7 +462,7 @@ describe('translateStrings, round 10', () => {
     // Next to a sendable string, only that one is sent; numbers short of the limits still go.
     const fits = Array.from({ length: 200 }, () => 'about 1234567 items').join(', ');
     const provider = stub(JSON.stringify({ translations: { soup: 'Suppe' } }));
-    const mixed = await translateStrings({
+    const mixed = await translate({
       provider,
       price: PRICE,
       sources: [
@@ -567,7 +575,7 @@ describe('translateStrings, round 11', () => {
 
   it('says to keep a placeholder where the number would be a word, and the other number rules (F3)', async () => {
     const provider = stub(JSON.stringify({ translations: { a: 'Für ⟦1:1⟧ Person' } }));
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources: [{ id: 'a', text: 'For 1 person' }],
@@ -592,7 +600,7 @@ describe('translateStrings, round 11', () => {
 
   it('throws a TranslationCutError for an answer cut at its token cap, a plain LlmError otherwise (F2)', async () => {
     const run = (stop: string) =>
-      translateStrings({
+      translate({
         provider: stub('{"translations": {', stop),
         price: PRICE,
         sources: [{ id: 'a', text: 'Soup' }],
@@ -631,7 +639,7 @@ describe('translateStrings, round 13', () => {
       ).toBeUndefined();
     }
     const provider = stub('unused');
-    const result = await translateStrings({
+    const result = await translate({
       provider,
       price: PRICE,
       sources,

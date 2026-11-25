@@ -276,18 +276,29 @@ function translationRequest(input: TranslationRequestInput): {
   return { asked, keptSource, request };
 }
 
+/** One translation call for a batch, built once (5.8): what `translateStrings` sends and its cost. */
+export interface TranslationCall {
+  asked: ReadonlyMap<string, MaskedText>;
+  keptSource: ReadonlySet<string>;
+  /** No request when nothing in the batch is sent. */
+  request: TurnRequest | undefined;
+  price: ModelPrice;
+  /** What the call can cost at most, in USD: `request` estimated by `estimateTurnCost`, or zero. */
+  estimate: Decimal;
+}
+
 /**
- * What one translation call for a batch can cost at most, in USD (5.8): the request it would
- * send, estimated by `estimateTurnCost`; zero when nothing in it is sent. The run reserves this
- * before the call.
+ * One translation call for a batch and what it can cost at most, in USD (5.8): the request is
+ * built here once and `translateStrings` sends exactly it, so the reservation is the price of the
+ * request sent; zero when nothing in it is sent. The run reserves the estimate before the call.
  */
 export function estimateTranslationCost(
   input: TranslationRequestInput & { price: ModelPrice },
-): Decimal {
-  const { request } = translationRequest(input);
-  return request === undefined
-    ? costOf(NO_USAGE, input.price)
-    : estimateTurnCost(request, input.price);
+): TranslationCall {
+  const { asked, keptSource, request } = translationRequest(input);
+  const estimate =
+    request === undefined ? costOf(NO_USAGE, input.price) : estimateTurnCost(request, input.price);
+  return { asked, keptSource, request, price: input.price, estimate };
 }
 
 /**
@@ -301,23 +312,22 @@ export function estimateTranslationCost(
  * left to send, no call is made. An answer cut at its token cap throws a TranslationCutError,
  * other unusable answers an LlmError, both carrying the call's cost.
  */
-export async function translateStrings(
-  input: TranslationRequestInput & {
-    provider: LlmProvider;
-    price: ModelPrice;
-    signal?: AbortSignal;
-  },
-): Promise<TranslationResult> {
+export async function translateStrings(input: {
+  call: TranslationCall;
+  provider: LlmProvider;
+  signal?: AbortSignal;
+}): Promise<TranslationResult> {
   const texts = new Map<string, string>();
-  const { asked, keptSource, request } = translationRequest(input);
+  const { asked, request, price } = input.call;
+  const keptSource = new Set(input.call.keptSource);
   if (request === undefined) {
-    return { texts, keptSource, cost: costOf(NO_USAGE, input.price) };
+    return { texts, keptSource, cost: costOf(NO_USAGE, price) };
   }
   const response = await input.provider.turn({
     ...request,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
-  const cost = costOf(response.usage, input.price);
+  const cost = costOf(response.usage, price);
   if (TRUNCATED_STOP_REASONS.includes(response.stopReason)) {
     throw new TranslationCutError(response.stopReason, cost);
   }

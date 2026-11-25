@@ -369,8 +369,9 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     if (request === undefined) {
       throw new Error('no call');
     }
-    // Worked out apart from the code: one token for each UTF-8 byte of the prompt, plus the
-    // 8 000 answer tokens, at 1 USD a million each (input and cache write cost the same here).
+    // Worked out apart from the code: one token for each UTF-8 byte of the prompt, 16 a message
+    // and 8 a block (system, content and tool spec), plus the 8 000 answer tokens, at 1 USD a
+    // million each (input and cache write cost the same here).
     const encoder = new TextEncoder();
     const bytes = [
       ...request.system.map((block) => block.text),
@@ -378,7 +379,13 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
         message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
       ),
     ].reduce((total, part) => total + encoder.encode(part).length, 0);
-    const estimate = new Decimal(bytes).plus(8_000).div(1_000_000).toString();
+    const framing =
+      request.messages.length * 16 +
+      (request.system.length +
+        request.messages.flatMap((message) => message.content).length +
+        request.tools.length) *
+        8;
+    const estimate = new Decimal(bytes).plus(framing).plus(8_000).div(1_000_000).toString();
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe(estimate);
     expect(new Decimal(estimate).lessThan('0.2')).toBe(true);
     expect((await data.job())?.status).toBe('failed');

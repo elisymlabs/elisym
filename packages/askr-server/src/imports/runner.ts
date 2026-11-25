@@ -283,7 +283,8 @@ export class ImportRunner {
       language: store.language,
       currency: store.currency,
     };
-    const estimate = estimateExtractionCost(request);
+    const call = estimateExtractionCost(request);
+    const { estimate } = call;
     const reserved = estimate.lessThan(capLeft) ? estimate : capLeft;
     const now = this.now();
     if (
@@ -293,7 +294,7 @@ export class ImportRunner {
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     try {
-      const result = await extractItems({ ...request, provider: model.provider });
+      const result = await extractItems({ call, provider: model.provider });
       outcome = { cost: result.cost };
       draft.dropped += result.dropped;
       return result.items;

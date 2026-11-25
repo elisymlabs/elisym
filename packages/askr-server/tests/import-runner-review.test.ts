@@ -57,9 +57,9 @@ const USAGE = {
 
 /**
  * What one extraction call reserves (5.8), worked out apart from the code under test: one token
- * for each UTF-8 byte of its system prompt and text blocks, 6 000 tokens an image, at 1 USD a
- * million (input and cache write cost the same here); plus its 16 000 answer tokens at 1 USD a
- * million.
+ * for each UTF-8 byte of its system prompt and text blocks, 6 000 tokens an image, 16 a message
+ * and 8 a block (system, content and tool spec), at 1 USD a million (input and cache write cost
+ * the same here); plus its 16 000 answer tokens at 1 USD a million.
  */
 function oneCallEstimate(request: TurnRequest): Decimal {
   const encoder = new TextEncoder();
@@ -69,7 +69,10 @@ function oneCallEstimate(request: TurnRequest): Decimal {
     ...blocks.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
   ].reduce((total, part) => total + encoder.encode(part).length, 0);
   const images = blocks.filter((block) => block.type === 'image').length;
-  const input = bytes + images * 6_000;
+  const framing =
+    request.messages.length * 16 +
+    (request.system.length + blocks.length + request.tools.length) * 8;
+  const input = bytes + images * 6_000 + framing;
   expect(request.maxTokens).toBe(16_000);
   return new Decimal(input).plus(request.maxTokens).div(1_000_000);
 }

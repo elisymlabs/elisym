@@ -191,14 +191,30 @@ function extractionRequest(input: ExtractionRequestInput): TurnRequest {
   };
 }
 
+/** One extraction call, built once (5.8): the request `extractItems` sends and what it can cost. */
+export interface ExtractionCall {
+  source: ExtractionInput;
+  price: ModelPrice;
+  request: TurnRequest;
+  /** What the call can cost at most, in USD: `request` estimated by `estimateTurnCost`. */
+  estimate: Decimal;
+}
+
 /**
- * What one extraction call can cost at most, in USD (5.8): the request it would send, estimated by
- * `estimateTurnCost`. The import reserves this before the call.
+ * One extraction call and what it can cost at most, in USD (5.8): the request is built here once
+ * and `extractItems` sends exactly it, so the reservation is the price of the request sent. The
+ * import reserves the estimate before the call.
  */
 export function estimateExtractionCost(
   input: ExtractionRequestInput & { price: ModelPrice },
-): Decimal {
-  return estimateTurnCost(extractionRequest(input), input.price);
+): ExtractionCall {
+  const request = extractionRequest(input);
+  return {
+    source: input.source,
+    price: input.price,
+    request,
+    estimate: estimateTurnCost(request, input.price),
+  };
 }
 
 /**
@@ -206,19 +222,17 @@ export function estimateExtractionCost(
  * `sourceRef` (the unit it named, or the image). Items that do not parse are dropped and
  * counted. A draft is data to review: nothing here decides whether a strict value is written.
  */
-export async function extractItems(
-  input: ExtractionRequestInput & {
-    provider: LlmProvider;
-    price: ModelPrice;
-    signal?: AbortSignal;
-  },
-): Promise<ExtractionResult> {
-  const { source } = input;
+export async function extractItems(input: {
+  call: ExtractionCall;
+  provider: LlmProvider;
+  signal?: AbortSignal;
+}): Promise<ExtractionResult> {
+  const { source, request, price: modelPrice } = input.call;
   const response = await input.provider.turn({
-    ...extractionRequest(input),
+    ...request,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
-  const cost = costOf(response.usage, input.price);
+  const cost = costOf(response.usage, modelPrice);
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
     throw new LlmError(`extraction stopped: ${response.stopReason}`, undefined, cost);
   }

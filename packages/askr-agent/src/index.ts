@@ -9,6 +9,7 @@ export {
   topAttrs,
 } from './catalog/store-catalog';
 export {
+  type ExtractionCall,
   type ExtractionInput,
   type ExtractionResult,
   type TextUnit,
@@ -17,7 +18,13 @@ export {
   extractItems,
 } from './extract';
 export { FENCE_RULE, fence, sanitizeText } from './fence';
-export { IMAGE_INPUT_TOKENS, estimateTurnCost, maxInputTokens } from './llm/estimate';
+export {
+  BLOCK_FRAME_TOKENS,
+  IMAGE_INPUT_TOKENS,
+  MESSAGE_FRAME_TOKENS,
+  estimateTurnCost,
+  maxInputTokens,
+} from './llm/estimate';
 export {
   type AnthropicConfig,
   EFFORTS,
@@ -72,6 +79,7 @@ export {
 export { SKILL_NAMES, skillIndex, skillText } from './skills';
 export {
   type MaskedText,
+  type TranslationCall,
   type TranslationResult,
   type TranslationSource,
   TranslationCutError,
