@@ -212,7 +212,7 @@ export function Shell({
         <div className="flex flex-col gap-32">
           <StorefrontSection storefront={deps.storefront} config={config} owner={view.owner} />
           <QrCodesSection storefront={deps.storefront} storeName={config?.name ?? ''} />
-          <TranslationsSection storefront={deps.storefront} config={config} />
+          <TranslationsSection storefront={deps.storefront} config={config} tier={view.tier} />
         </div>
       );
   } else if (tab === 'policies') {

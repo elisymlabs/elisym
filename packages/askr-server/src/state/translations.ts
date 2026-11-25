@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import Decimal from 'decimal.js-light';
-import type { Db } from '../db/db';
+import type { Db, Queryable } from '../db/db';
 import { MAX_IMPORT_ATTEMPTS } from './imports';
 
 /** A translation job's lease (7, same rules as imports, 5.3). */
@@ -48,13 +48,29 @@ export class TranslationDirectory {
     return row;
   }
 
-  async renew(job: ClaimedTranslation, holder: string, now: number): Promise<boolean> {
-    const rows = await this.db.query(
-      `update translation_jobs set lease_until = $4
-       where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running' returning 1`,
-      [job.id, holder, job.attempt, now + TRANSLATION_LEASE_SECS],
-    );
-    return rows.length > 0;
+  /**
+   * Renew the lease; false once it was lost. `onHeld` runs in the same transaction once it is
+   * renewed (the job budget reservation's deadline moves with it, R7).
+   */
+  async renew(
+    job: ClaimedTranslation,
+    holder: string,
+    now: number,
+    onHeld?: (tx: Queryable, leaseUntil: number) => Promise<void>,
+  ): Promise<boolean> {
+    const leaseUntil = now + TRANSLATION_LEASE_SECS;
+    return this.db.transaction(async (tx) => {
+      const rows = await tx.query(
+        `update translation_jobs set lease_until = $4
+         where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running' returning 1`,
+        [job.id, holder, job.attempt, leaseUntil],
+      );
+      if (rows.length === 0) {
+        return false;
+      }
+      await onHeld?.(tx, leaseUntil);
+      return true;
+    });
   }
 
   async finish(

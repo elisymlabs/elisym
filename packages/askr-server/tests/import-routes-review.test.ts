@@ -1,0 +1,384 @@
+import {
+  FieldSchemaInputSchema,
+  buildCatalogItemEvent,
+  effectiveFieldSchema,
+  importItemD,
+  parseCatalogItem,
+} from '@elisym/askr';
+import type { StoreCatalog } from '@elisym/askr-agent';
+import { KIND_PRODUCT } from '@elisym/commerce';
+import type { NostrEvent } from 'nostr-tools';
+import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
+import { describe, expect, it } from 'vitest';
+import { createAdminApi } from '../src/admin/api';
+import { KIND_HTTP_AUTH, sha256Hex } from '../src/admin/nip98';
+import { ShopRateLimiter } from '../src/connectors/http';
+import { ConnectorService } from '../src/connectors/service';
+import type { ImportDraft } from '../src/imports/runner';
+import { MediaDirectory } from '../src/media/media';
+import { BlobStore } from '../src/state/blobs';
+import { ImportDirectory, MAX_QUEUED_IMPORTS } from '../src/state/imports';
+import { StorefrontDirectory } from '../src/state/storefront';
+import { TranslationDirectory } from '../src/state/translations';
+import { MemoryRelay } from './connectors/helpers';
+import { HOLDER, NOW, stateWith, storeRecord, syntheticStore } from './fixtures';
+
+const BASE = 'https://api.askr.test';
+const SCHEMA = effectiveFieldSchema(FieldSchemaInputSchema.parse({ fields: [] }));
+
+function authHeader(secret: Uint8Array, method: string, url: string, body: string): string {
+  const event = finalizeEvent(
+    {
+      kind: KIND_HTTP_AUTH,
+      created_at: NOW,
+      tags: [
+        ['u', url],
+        ['method', method],
+        ...(body ? [['payload', sha256Hex(body)]] : []),
+        ['nonce', Buffer.from(generateSecretKey()).toString('hex')],
+      ],
+      content: '',
+    },
+    secret,
+  );
+  return `Nostr ${Buffer.from(JSON.stringify(event)).toString('base64')}`;
+}
+
+/** A relay whose publishes can be made to fail. */
+class FlakyRelay extends MemoryRelay {
+  failPublish = false;
+
+  override async publish(relays: readonly string[], event: NostrEvent): Promise<void> {
+    if (this.failPublish) {
+      throw new Error('relay down');
+    }
+    await super.publish(relays, event);
+  }
+}
+
+async function admin(options: { loaded?: boolean } = {}) {
+  const store = syntheticStore();
+  const seeded = await stateWith([storeRecord(store)]);
+  await seeded.state.acquireLeases(HOLDER, NOW, 3_600);
+  const blobs = new BlobStore(seeded.db);
+  const imports = new ImportDirectory(seeded.db);
+  const relay = new FlakyRelay();
+  relay.events.push(...store.events);
+  const listing = (fields: {
+    d: string;
+    title: string;
+    images?: string[];
+    hidden?: boolean;
+    currency?: string;
+  }) => {
+    const event = finalizeEvent(
+      buildCatalogItemEvent({
+        d: fields.d,
+        title: fields.title,
+        description: 'Kept.',
+        price: { amount: '4', currency: fields.currency ?? 'USD' },
+        images: fields.images ?? [],
+        ...(fields.hidden === true ? { visibility: 'hidden' as const } : {}),
+        createdAt: NOW - 40,
+      }),
+      store.catalogSecret,
+    );
+    relay.events.push(event);
+    return event;
+  };
+  const catalog = {
+    items: new Map(),
+    config: { source: { kind: 'admin' }, currency: 'USD' },
+  } as unknown as StoreCatalog;
+  const api = createAdminApi({
+    directory: seeded.directory,
+    publicBase: BASE,
+    syncClient: relay,
+    storeEventsChanged: () => undefined,
+    connectors: new ConnectorService({
+      directory: seeded.directory,
+      holder: HOLDER,
+      client: relay,
+      configFor: () => undefined,
+      limiter: new ShopRateLimiter(0),
+    }),
+    storefront: {
+      directory: new StorefrontDirectory(seeded.db),
+      sideFor: () => ({
+        schema: { schema: SCHEMA, hash: '', newStrictNames: [] },
+        productKey: store.catalogKey,
+      }),
+      reloadStore: () => undefined,
+      catalogFor: () => (options.loaded === false ? undefined : catalog),
+      media: new MediaDirectory(seeded.db, blobs),
+      encodeMedia: async () => undefined,
+      blobs,
+      imports,
+      translations: new TranslationDirectory(seeded.db),
+    },
+    now: () => NOW,
+    syncPace: 1_000,
+  });
+  const call = async (method: string, path: string, body?: unknown) => {
+    const value = body === undefined ? '' : JSON.stringify(body);
+    const response = await api({
+      request: new Request(`http://internal${path}`, {
+        method,
+        headers: { authorization: authHeader(store.ownerSecret, method, `${BASE}${path}`, value) },
+        ...(value ? { body: value } : {}),
+      }),
+      clientAddress: '203.0.113.9',
+    });
+    return {
+      status: response?.status,
+      body: (await response?.json()) as Record<string, unknown>,
+    };
+  };
+  const upload = async () =>
+    (await blobs.put(store.owner, 'upload', new TextEncoder().encode('x'), 'text/plain', NOW)).id;
+  /** A ready import with these draft rows, as the runner leaves it. */
+  const ready = async (rows: Record<string, unknown>[]) => {
+    const created = await call('POST', '/v1/admin/imports', { uploads: [await upload()] });
+    const job = await imports.claim(HOLDER, NOW);
+    if (job === undefined) {
+      throw new Error('no job');
+    }
+    await imports.finish(job, HOLDER, {
+      status: 'ready',
+      draft: { rows, dropped: 0, files: [] } as unknown as ImportDraft,
+      cost: '0',
+    });
+    return created.body.id as string;
+  };
+  const status = async (id: string) => (await imports.get(store.owner, id))?.status;
+  const published = () =>
+    relay.published.filter(
+      (event) => event.kind === KIND_PRODUCT && event.pubkey === store.catalogKey,
+    );
+  /** Wait for the background sync to publish `count` listings, then for its end. */
+  const settled = async (until: () => Promise<boolean>) => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && !(await until())) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  return {
+    store,
+    seeded,
+    imports,
+    relay,
+    listing,
+    call,
+    upload,
+    ready,
+    status,
+    published,
+    settled,
+  };
+}
+
+const row = (title: string, extra: Record<string, unknown> = {}) => ({
+  item: {
+    title,
+    price: '5',
+    topics: [],
+    attrs: [],
+    sourceRef: { kind: 'row', file: 0, row: 1 },
+    ...extra,
+  },
+  accepted: {},
+});
+
+describe('creating an import (5.1, R11)', () => {
+  it('refuses an inactive store, and one whose catalog is not loaded', async () => {
+    const unloaded = await admin({ loaded: false });
+    expect(
+      await unloaded.call('POST', '/v1/admin/imports', { uploads: [await unloaded.upload()] }),
+    ).toEqual({ status: 409, body: { error: 'inactive' } });
+    const suspended = await admin();
+    await suspended.seeded.db.query("update stores set status = 'suspended'");
+    expect(
+      await suspended.call('POST', '/v1/admin/imports', { uploads: [await suspended.upload()] }),
+    ).toEqual({ status: 409, body: { error: 'inactive' } });
+  });
+
+  it('every instance busy: 503; this store busy: 409; then it waits its turn', async () => {
+    const { call, upload, seeded, imports } = await admin();
+    // Another store's jobs fill every instance's queue.
+    const other = syntheticStore();
+    await seeded.db.query(
+      `insert into stores (owner, status, tier, assistant, assistant_key, catalog_key, catalog_key_secret, created_at)
+       select $1, status, tier, $2, assistant_key, $3, catalog_key_secret, created_at from stores limit 1`,
+      [other.owner, other.assistant, other.catalogKey],
+    );
+    for (let index = 0; index < MAX_QUEUED_IMPORTS; index += 1) {
+      await seeded.db.query(
+        `insert into imports (id, owner, status, uploads, created_at, expires_at)
+         values ($1, $2, 'ready', '{}', $3, $4)`,
+        [`r${index}`, other.owner, NOW - 100 + index, NOW + 1_000],
+      );
+    }
+    await seeded.db.query(`update imports set status = 'queued'`);
+    expect(await call('POST', '/v1/admin/imports', { uploads: [await upload()] })).toEqual({
+      status: 503,
+      body: { error: 'busy' },
+    });
+    await seeded.db.query(`update imports set status = 'failed' where id <> 'r0'`);
+    const first = await call('POST', '/v1/admin/imports', { uploads: [await upload()] });
+    expect(first.status).toBe(200);
+    const second = await call('POST', '/v1/admin/imports', { uploads: [await upload()] });
+    expect(second.status).toBe(200);
+    // Two of this store's own are pending: a third waits.
+    expect(await call('POST', '/v1/admin/imports', { uploads: [await upload()] })).toEqual({
+      status: 409,
+      body: { error: 'busy' },
+    });
+    // The other store's older job waits ahead of both; of two of the same second, the lower id first.
+    const firstId = first.body.id as string;
+    const secondId = second.body.id as string;
+    const shown = await call('GET', `/v1/admin/imports/${firstId}`);
+    expect(shown.body).toMatchObject({
+      status: 'queued',
+      ahead: secondId < firstId ? 2 : 1,
+      draft: null,
+      plan: [],
+    });
+    expect(await imports.pendingCount()).toBe(3);
+  });
+});
+
+describe('reviewing and applying an import (5.4)', () => {
+  it('plans against every product K lists, hidden ones too, and updates a hidden one in place', async () => {
+    const { listing, ready, call, published, settled, status } = await admin();
+    listing({
+      d: 'latte',
+      title: 'Latte',
+      images: ['https://cdn.example.com/l.jpg'],
+      hidden: true,
+    });
+    listing({ d: 'tea', title: 'Tea', currency: 'EUR' });
+    const id = await ready([row('Latte', { price: '4.5' }), row('Tea'), row('Muffin')]);
+    const plan = (await call('GET', `/v1/admin/imports/${id}`)).body.plan;
+    expect(plan).toEqual([
+      { kind: 'update', d: 'latte' },
+      { kind: 'update', d: 'tea' },
+      { kind: 'new', d: expect.stringMatching(/^imp-/) },
+    ]);
+    const applied = await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    expect(applied.body).toMatchObject({ started: true });
+    await settled(async () => (await status(id)) === 'applied');
+    const latte = published().find(
+      (event) => event.tags.find((tag) => tag[0] === 'd')?.[1] === 'latte',
+    );
+    expect(latte?.tags).toContainEqual(['visibility', 'hidden']);
+    const read = parseCatalogItem(
+      {
+        ...(latte as NostrEvent),
+        tags: (latte?.tags ?? []).filter((tag) => tag[0] !== 'visibility'),
+      },
+      { now: NOW },
+    );
+    expect(read?.images).toEqual(['https://cdn.example.com/l.jpg']);
+    expect(read?.description).toBe('Kept.');
+    expect(read?.price.amount).toBe('4.5');
+    // Upsert: a product the draft does not name is neither republished nor hidden.
+    expect(published().some((event) => event.tags.some((tag) => tag[1] === 'jacket-wool'))).toBe(
+      false,
+    );
+    expect(await status(id)).toBe('applied');
+  });
+
+  it('an Askr CSV d naming a hidden product updates it; a new d over an existing one is refused', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte', hidden: true });
+    // The id "always a new one" gives row 1.
+    const taken = await importItemD('Mocha', '', 1);
+    listing({ d: taken, title: 'Mocha', hidden: true });
+    const id = await ready([row('Latte again', { d: 'latte' }), row('Mocha')]);
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
+      { kind: 'update', d: 'latte' },
+      { kind: 'update', d: taken },
+    ]);
+    // "Always a new one" for Mocha computes the id the hidden Mocha already has.
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, {
+        rows: [{ index: 1, match: null }],
+        dryRun: true,
+      }),
+    ).toEqual({
+      status: 400,
+      body: { error: 'import_rows', problems: [{ index: 1, error: 'd_taken' }] },
+    });
+  });
+
+  it('refuses a match with no such product', async () => {
+    const { ready, call } = await admin();
+    const id = await ready([row('Latte')]);
+    expect(
+      await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [{ index: 0, match: 'nope' }] }),
+    ).toEqual({
+      status: 400,
+      body: { error: 'import_rows', problems: [{ index: 0, error: 'no_such_product' }] },
+    });
+  });
+
+  it('a dry run publishes nothing and keeps the draft', async () => {
+    const { ready, call, published, status } = await admin();
+    const id = await ready([row('Latte')]);
+    const dry = await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [], dryRun: true });
+    expect(dry.status).toBe(200);
+    expect(dry.body).toHaveProperty('diff');
+    expect(published()).toEqual([]);
+    expect(await status(id)).toBe('ready');
+  });
+
+  it('a sync that fails leaves the draft ready to apply again', async () => {
+    const { ready, call, relay, status, seeded } = await admin();
+    const id = await ready([row('Latte')]);
+    relay.failPublish = true;
+    const applied = await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] });
+    expect(applied.body).toMatchObject({ started: true });
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const [sync] = await seeded.db.query<{ state: string | null }>(
+        'select state from catalog_syncs',
+      );
+      if (sync?.state === 'failed') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(await status(id)).toBe('ready');
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body.draft).not.toBeNull();
+  });
+
+  it('a relay that cannot be read stops the apply', async () => {
+    const { ready, call, relay } = await admin();
+    const id = await ready([row('Latte')]);
+    relay.query = async () => {
+      throw new Error('relay down');
+    };
+    expect(await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] })).toEqual({
+      status: 503,
+      body: { error: 'not_ready' },
+    });
+  });
+
+  it('discards only a ready draft', async () => {
+    const { ready, call, upload } = await admin();
+    const id = await ready([row('Latte')]);
+    const queued = await call('POST', '/v1/admin/imports', { uploads: [await upload()] });
+    expect(await call('POST', `/v1/admin/imports/${queued.body.id as string}/discard`)).toEqual({
+      status: 409,
+      body: { error: 'not_ready' },
+    });
+    expect(await call('POST', `/v1/admin/imports/${id}/discard`)).toEqual({
+      status: 200,
+      body: { status: 'discarded' },
+    });
+    expect((await call('GET', `/v1/admin/imports/${id}`)).body).toMatchObject({
+      status: 'discarded',
+      draft: null,
+    });
+  });
+});

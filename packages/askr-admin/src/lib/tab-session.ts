@@ -35,33 +35,58 @@ export function tabSignedInStore(): string | undefined {
   }
 }
 
-/** Sign out of this tab: a reload asks for Continue again. */
+/** Sign out of this tab: a reload asks for Continue again, and no store's import is kept. */
 export function clearTabSignedIn(): void {
   try {
-    storage()?.removeItem(TAB_SESSION_KEY);
+    const kept = storage();
+    kept?.removeItem(TAB_SESSION_KEY);
+    forgetEveryImport(kept);
   } catch {
     // Nothing to clear when storage is blocked.
   }
 }
 
-const IMPORT_KEY = 'askr-admin:import';
+const IMPORT_KEY_PREFIX = 'askr-admin:import:';
 
-/** The import this tab is running (5): a reload comes back to its draft. An id only, nothing secret. */
-export function keptImportId(): string | undefined {
+function importKey(store: string): string {
+  return `${IMPORT_KEY_PREFIX}${store}`;
+}
+
+function forgetEveryImport(kept: Storage | undefined): void {
+  if (kept === undefined) {
+    return;
+  }
+  const names: string[] = [];
+  for (let index = 0; index < kept.length; index += 1) {
+    const name = kept.key(index);
+    if (name?.startsWith(IMPORT_KEY_PREFIX) === true) {
+      names.push(name);
+    }
+  }
+  for (const name of names) {
+    kept.removeItem(name);
+  }
+}
+
+/**
+ * The import this tab is running for `store` (5): a reload comes back to its draft. An id only,
+ * nothing secret; another store signed in in this tab has its own.
+ */
+export function keptImportId(store: string): string | undefined {
   try {
-    return storage()?.getItem(IMPORT_KEY) ?? undefined;
+    return storage()?.getItem(importKey(store)) ?? undefined;
   } catch {
     return undefined;
   }
 }
 
-/** Keep the tab's running import, or forget it with undefined. */
-export function keepImportId(id: string | undefined): void {
+/** Keep the tab's running import of `store`, or forget it with undefined. */
+export function keepImportId(store: string, id: string | undefined): void {
   try {
     if (id === undefined) {
-      storage()?.removeItem(IMPORT_KEY);
+      storage()?.removeItem(importKey(store));
     } else {
-      storage()?.setItem(IMPORT_KEY, id);
+      storage()?.setItem(importKey(store), id);
     }
   } catch {
     // Blocked storage: a reload starts a new import instead.

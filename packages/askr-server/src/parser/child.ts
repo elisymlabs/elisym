@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
+import { MEDIA_MAX_INPUT_PIXELS, MEDIA_MAX_SIDE, MEDIA_WEBP_QUALITY } from '../media/media';
 import {
   MAX_CELL_CHARS,
   MAX_OUTPUT_BYTES,
@@ -315,6 +316,31 @@ function parseText(bytes: Uint8Array, file: number): ParsedFile {
   return { units, images: [] };
 }
 
+/**
+ * Re-encode a media image as WebP (5.6): turned upright from its EXIF orientation, at most
+ * 2048 px on its longest side, every metadata block (EXIF, GPS, XMP, ICC) dropped. Decoded here,
+ * in the child, never in the server (5.7, N15).
+ */
+async function encodeMedia(
+  bytes: Uint8Array,
+): Promise<{ data: string; width: number; height: number }> {
+  const { data, info } = await sharp(bytes, {
+    limitInputPixels: MEDIA_MAX_INPUT_PIXELS,
+    failOn: 'error',
+    animated: false,
+  })
+    .rotate()
+    .resize({
+      width: MEDIA_MAX_SIDE,
+      height: MEDIA_MAX_SIDE,
+      fit: 'inside',
+      withoutEnlargement: true,
+    })
+    .webp({ quality: MEDIA_WEBP_QUALITY })
+    .toBuffer({ resolveWithObject: true });
+  return { data: data.toString('base64'), width: info.width, height: info.height };
+}
+
 async function parse(type: ParserFileType, bytes: Uint8Array, file: number): Promise<ParsedFile> {
   switch (type) {
     case 'image':
@@ -335,6 +361,11 @@ async function main(): Promise<void> {
   const bytes = await readStdin();
   let line: string;
   try {
+    if (type === 'media') {
+      line = JSON.stringify({ ok: true, oomAdjusted, media: await encodeMedia(bytes) });
+      process.stdout.write(`${line}\n`, () => process.exit(0));
+      return;
+    }
     if (type !== 'image' && type !== 'pdf' && type !== 'xlsx' && type !== 'text') {
       throw new ParseError('bad_type');
     }

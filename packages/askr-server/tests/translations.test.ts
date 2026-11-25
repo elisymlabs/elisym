@@ -266,6 +266,18 @@ describe('the storefront in another language (7)', () => {
 describe('translation admin routes (7, m7)', () => {
   it('lists every string with its machine and merchant translation, and sets the merchant one', async () => {
     const data = await setup();
+    data.setCatalog(
+      new StoreCatalog(
+        {
+          ...data.catalog().config,
+          storefront: { handoff: 'link', languages: ['en', 'de'], listTotal: true },
+        },
+        undefined,
+        [...data.catalog().items.values()],
+        [],
+        { schema: SCHEMA },
+      ),
+    );
     const { createAdminApi } = await import('../src/admin/api');
     const { KIND_HTTP_AUTH, sha256Hex } = await import('../src/admin/nip98');
     const { ConnectorService } = await import('../src/connectors/service');
@@ -325,6 +337,13 @@ describe('translation admin routes (7, m7)', () => {
       };
     };
     const soup = contentHash('Soup');
+    // Only a language the storefront shows, past the catalog's own.
+    for (const lang of ['fr', 'en']) {
+      expect(
+        await call('PUT', `/v1/admin/translations/${lang}`, { hash: soup, text: 'Suppe' }),
+      ).toEqual({ status: 404, body: { error: 'language_not_shown' } });
+    }
+    expect(await data.translations.listing(data.store.owner, 'fr')).toEqual([]);
     expect(
       (await call('PUT', '/v1/admin/translations/de', { hash: soup, text: 'Suppe' })).status,
     ).toBe(200);

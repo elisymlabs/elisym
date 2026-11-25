@@ -1,6 +1,6 @@
 import { type ReactNode, useState } from 'react';
 import { errorMessage } from '../lib/errors';
-import type { StoreForm } from '../lib/store-form';
+import { type StoreForm, originEntries } from '../lib/store-form';
 import { Notice } from './Notice';
 import { StoreFields } from './StoreFields';
 
@@ -27,13 +27,17 @@ export function StoreSettingsForm({
    * A store with no site of its own (the storefront alone) cannot get its owner key back: the
    * recovery proves a site (Q5). Saving it asks the merchant to have kept the key first.
    */
-  const noOwnSite = form.storefront && form.origins.trim() === '';
+  const noOwnSite = form.storefront && originEntries(form.origins).length === 0;
   const [backedUp, setBackedUp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
 
   const submit = async () => {
+    if (noOwnSite && !backedUp) {
+      setError('Tick that you have a copy of your secret key first.');
+      return;
+    }
     setBusy(true);
     setError('');
     setDone('');
@@ -58,8 +62,8 @@ export function StoreSettingsForm({
       {noOwnSite ? (
         <Notice tone="warn">
           <span className="flex flex-col gap-8">
-            Without a site of your own, a lost secret key cannot be recovered: keep a copy of it (a
-            password manager, or the file under Advanced) before you save.
+            Without a site of your own, a lost secret key cannot be recovered: keep a copy of it (in
+            a password manager, or the key file you saved when you made the store) before you save.
             <label className="flex items-center gap-8">
               <input
                 type="checkbox"

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import Decimal from 'decimal.js-light';
-import type { Db } from '../db/db';
+import type { Db, Queryable } from '../db/db';
 
 /** An import job's lease, renewed every 30 s while it runs (5.3). */
 export const IMPORT_LEASE_SECS = 120;
@@ -13,6 +13,16 @@ export const MAX_IMPORT_FILES = 10;
 export const MAX_IMPORT_BYTES = 40 * 1024 * 1024;
 /** Imports one store may have waiting or running at once. */
 export const MAX_PENDING_IMPORTS_PER_STORE = 2;
+/**
+ * Imports waiting or running on every instance at once (R11): past it a new import is refused
+ * as busy. Global, not per instance: one instance runs one job at a time, so this bounds how long
+ * the oldest waiting job can wait whichever instance holds its store.
+ */
+export const MAX_QUEUED_IMPORTS = 20;
+/** A job still queued this long (its store served by no instance) fails as `not_served`. */
+export const IMPORT_QUEUED_MAX_SECS = 24 * 60 * 60;
+/** The advisory lock key the queue cap is checked under (any constant, the same everywhere). */
+const QUEUE_LOCK_KEY = 5_301;
 
 export type ImportStatus =
   | 'queued'
@@ -86,7 +96,7 @@ export class ImportDirectory {
     owner: string,
     uploads: readonly string[],
     now: number,
-  ): Promise<{ id: string } | { refused: 'bad_uploads' | 'too_large' | 'busy' }> {
+  ): Promise<{ id: string } | { refused: 'bad_uploads' | 'too_large' | 'busy' | 'queue_full' }> {
     const unique = [...new Set(uploads)];
     if (
       unique.length === 0 ||
@@ -104,6 +114,15 @@ export class ImportDirectory {
       );
       if ((pending?.count ?? 0) >= MAX_PENDING_IMPORTS_PER_STORE) {
         return { refused: 'busy' as const };
+      }
+      // The global cap is counted under one lock, so imports of two stores at once cannot both
+      // pass it (each holds only its own store's row).
+      await tx.query('select pg_advisory_xact_lock($1)', [QUEUE_LOCK_KEY]);
+      const [queued] = await tx.query<{ count: number }>(
+        "select count(*)::int as count from imports where status in ('queued', 'running')",
+      );
+      if ((queued?.count ?? 0) >= MAX_QUEUED_IMPORTS) {
+        return { refused: 'queue_full' as const };
       }
       const blobs = await tx.query<{ id: string; size: number }>(
         `select b.id, b.size from blobs b
@@ -128,8 +147,16 @@ export class ImportDirectory {
     });
   }
 
-  /** Take the oldest job that is queued, or running on a lapsed lease, under its next attempt. */
-  async claim(holder: string, now: number): Promise<ClaimedImport | undefined> {
+  /**
+   * Take the oldest job that is queued, or running on a lapsed lease, under its next attempt: only
+   * of a store this holder leases (R6), and, when `owners` is given, one of those (the stores whose
+   * catalog this instance has loaded), so a job runs next to the catalog it needs.
+   */
+  async claim(
+    holder: string,
+    now: number,
+    owners?: readonly string[],
+  ): Promise<ClaimedImport | undefined> {
     const [row] = await this.db.query<{
       id: string;
       owner: string;
@@ -138,23 +165,62 @@ export class ImportDirectory {
     }>(
       `update imports
           set lease_holder = $1, lease_until = $2, status = 'running', attempt = attempt + 1
-        where id = (select id from imports
-                     where (status = 'queued' or (status = 'running' and lease_until < $3))
-                       and attempt < $4
-                     order by created_at, id for update skip locked limit 1)
+        where id = (select i.id from imports i
+                     join leases l on l.owner = i.owner and l.holder = $1 and l.expires_at > $3
+                     where (i.status = 'queued' or (i.status = 'running' and i.lease_until < $3))
+                       and i.attempt < $4
+                       and ($5::text[] is null or i.owner = any($5::text[]))
+                     order by i.created_at, i.id for update of i skip locked limit 1)
        returning id, owner, uploads, attempt`,
-      [holder, now + IMPORT_LEASE_SECS, now, MAX_IMPORT_ATTEMPTS],
+      [
+        holder,
+        now + IMPORT_LEASE_SECS,
+        now,
+        MAX_IMPORT_ATTEMPTS,
+        owners === undefined ? null : [...owners],
+      ],
     );
     return row;
   }
 
-  /** Renew the lease; false when it was lost (another holder, another attempt, or ended). */
-  async renew(job: ClaimedImport, holder: string, now: number): Promise<boolean> {
+  /**
+   * Renew the lease; false when it was lost (another holder, another attempt, or ended). `onHeld`
+   * runs in the same transaction once the lease is renewed (the job budget reservation's deadline
+   * moves with it, R7), so neither moves without the other.
+   */
+  async renew(
+    job: ClaimedImport,
+    holder: string,
+    now: number,
+    onHeld?: (tx: Queryable, leaseUntil: number) => Promise<void>,
+  ): Promise<boolean> {
+    const leaseUntil = now + IMPORT_LEASE_SECS;
+    return this.db.transaction(async (tx) => {
+      const rows = await tx.query(
+        `update imports set lease_until = $4
+         where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running'
+         returning 1`,
+        [job.id, holder, job.attempt, leaseUntil],
+      );
+      if (rows.length === 0) {
+        return false;
+      }
+      await onHeld?.(tx, leaseUntil);
+      return true;
+    });
+  }
+
+  /**
+   * Give a claimed job back to the queue without spending its attempt: this instance cannot run
+   * it yet (its store's catalog is not loaded). Fenced like every write.
+   */
+  async requeue(job: ClaimedImport, holder: string): Promise<boolean> {
     const rows = await this.db.query(
-      `update imports set lease_until = $4
+      `update imports set status = 'queued', attempt = attempt - 1, lease_holder = null,
+         lease_until = null
        where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running'
        returning 1`,
-      [job.id, holder, job.attempt, now + IMPORT_LEASE_SECS],
+      [job.id, holder, job.attempt],
     );
     return rows.length > 0;
   }
@@ -205,7 +271,7 @@ export class ImportDirectory {
     return row?.count ?? 0;
   }
 
-  /** Jobs waiting or running on every instance: past the cap, new imports wait (R11). */
+  /** Jobs waiting or running on every instance (R11). */
   async pendingCount(): Promise<number> {
     const [row] = await this.db.query<{ count: number }>(
       "select count(*)::int as count from imports where status in ('queued', 'running')",
@@ -228,8 +294,9 @@ export class ImportDirectory {
   }
 
   /**
-   * Jobs whose last attempt's lease ran out fail; drafts past their week expire (5.3). Their
-   * uploads are then held by no pending import, and the storefront sweep removes them.
+   * Jobs whose last attempt's lease ran out fail; so do jobs no instance took for a day (their
+   * store served nowhere); drafts past their week expire (5.3). Their uploads are then held by no
+   * pending import, and the storefront sweep removes them.
    */
   async sweep(now: number): Promise<void> {
     await this.db.query(
@@ -237,6 +304,11 @@ export class ImportDirectory {
          lease_until = null
        where status = 'running' and lease_until < $1 and attempt >= $2`,
       [now, MAX_IMPORT_ATTEMPTS],
+    );
+    await this.db.query(
+      `update imports set status = 'failed', error = 'not_served'
+       where status = 'queued' and created_at <= $1`,
+      [now - IMPORT_QUEUED_MAX_SECS],
     );
     await this.db.query(
       `update imports set status = 'expired', draft = null

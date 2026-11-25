@@ -36,6 +36,8 @@ export type ClientFactory = (owner: string, options?: ClientOptions) => ChatClie
 
 /** A QR code id as the gateway takes it (3). */
 const SRC_RE = /^[a-z2-7]{8}$/;
+/** The query parameter a QR code's redirect names itself in (3). */
+const SRC_PARAM = 'askr_src';
 
 /** The tab's QR code key: the storefront keeps its own, merchant sites theirs (3, N5). */
 function srcKey(owner: string, page: boolean): string {
@@ -43,8 +45,8 @@ function srcKey(owner: string, page: boolean): string {
 }
 
 /**
- * The page's own query, read safely: `?askr=open` opens the chat, `?src=` names the QR code the
- * visitor came by (3).
+ * The page's own query, read safely: `?askr=open` opens the chat, `?askr_src=` names the QR code
+ * the visitor came by (3). Not `src`: sites use that for their own tracking.
  */
 function pageParams(scope: Window): URLSearchParams {
   try {
@@ -203,6 +205,20 @@ export class WidgetView {
     this.launcherLabel.removeAttribute('lang');
     this.launcherLabel.dir = 'auto';
     this.launcherHint.hidden = true;
+  }
+
+  /** The element's `lang` changed (the storefront's language switch): its own texts follow. */
+  followLanguage(): void {
+    const language = resolveLanguage([...this.languageHints(), this.config?.language]);
+    if (language === this.language) {
+      return;
+    }
+    this.language = language;
+    applyLanguage(language);
+    this.applyTexts();
+    if (this.snapshot) {
+      this.renderStatus(this.snapshot);
+    }
   }
 
   /** The store's launcher text known before the chat opens (from the store check), if any. */
@@ -449,6 +465,13 @@ export function defineAskrElement(
     /** What had focus on the page when the panel opened: focus goes back there if the panel goes. */
     private focusBeforeOpen: Element | null = null;
 
+    /** The storefront sets `lang` to its page's language: the chat speaks it too (2.2, 7). */
+    static observedAttributes = ['lang'];
+
+    attributeChangedCallback(): void {
+      this.view?.followLanguage();
+    }
+
     connectedCallback(): void {
       if (this.view) {
         return;
@@ -513,7 +536,7 @@ export function defineAskrElement(
       if (owner === undefined) {
         return;
       }
-      const given = this.getAttribute('src') ?? pageParams(scope).get('src');
+      const given = this.getAttribute('src') ?? pageParams(scope).get(SRC_PARAM);
       if (given !== null && SRC_RE.test(given)) {
         writeItem(storageArea('sessionStorage'), srcKey(owner, this.isPage()), given);
       }
@@ -633,21 +656,29 @@ export function defineAskrElement(
       this.blur();
     }
 
-    /** Focus left in the closed panel goes back to the launcher, never to the top of the page. */
+    /**
+     * Focus left in the closed panel goes back to the launcher, never to the top of the page; on
+     * the storefront (no launcher) to the page's button that opened the chat.
+     */
     private returnFocus(): void {
       const view = this.view;
       const active = this.shadowRoot?.activeElement;
       if (view && active && view.panel.contains(active)) {
-        view.launcher.focus();
+        if (this.isPage()) {
+          this.restoreFocus();
+        } else {
+          view.launcher.focus();
+        }
       }
     }
 
-    private startClient(owner: string): void {
+    /** Start the chat for `owner`; `carried`: the QR code kept under the store it moved from. */
+    private startClient(owner: string, carried?: string): void {
       const view = this.view;
       if (!view) {
         return;
       }
-      const kept = readItem(storageArea('sessionStorage'), srcKey(owner, this.isPage()));
+      const kept = readItem(storageArea('sessionStorage'), srcKey(owner, this.isPage())) ?? carried;
       const client = createClient(owner, kept === undefined ? {} : { src: kept });
       this.client = client;
       this.unsubscribe = client.subscribe((snapshot) => {
@@ -663,7 +694,7 @@ export function defineAskrElement(
           this.unsubscribe?.();
           client.stop();
           this.client = undefined;
-          this.startClient(next);
+          this.startClient(next, kept);
           return;
         }
         if (snapshot.phase === 'failed') {

@@ -117,6 +117,23 @@ export class JobBudget {
     return due.length;
   }
 
+  /**
+   * What the store's jobs may still spend this budget month: its tier's job budget less what
+   * they spent and hold; '0' for a store with no tier, never negative.
+   */
+  async room(owner: string, now: number): Promise<string> {
+    const [tier] = await this.db.query<{ job_budget_usd: string }>(
+      'select t.job_budget_usd from stores s join tiers t on t.name = s.tier where s.owner = $1',
+      [owner],
+    );
+    if (tier === undefined) {
+      return '0';
+    }
+    const used = await this.used(owner, now);
+    const left = new Decimal(tier.job_budget_usd).minus(used.spent).minus(used.reserved);
+    return (left.isNegative() ? new Decimal(0) : left).toString();
+  }
+
   /** What the store's jobs spent and hold in the current budget month. */
   async used(owner: string, now: number): Promise<{ spent: string; reserved: string }> {
     return this.db.transaction(async (tx) => {

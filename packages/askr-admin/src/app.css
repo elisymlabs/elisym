@@ -488,22 +488,35 @@ body {
   }
 }
 
-/* QR codes print through the browser (3): on screen the sheet is hidden, in print only it shows. */
-.print-sheet {
+/*
+ * QR codes print through the browser (3). The sheet is a child of body of its own (a portal), so
+ * print hides every other child of body outright (no blank pages for hidden content) and lays the
+ * sheet out in normal flow, outside the admin's fixed-height scroll area. Named pages give table
+ * tents their A6 paper where the browser supports them.
+ */
+.print-root {
   display: none;
 }
+@page tents {
+  size: A6;
+  margin: 0;
+}
+@page stickers {
+  size: A4;
+  margin: 0;
+}
 @media print {
-  body * {
-    visibility: hidden;
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
   }
-  .print-sheet,
-  .print-sheet * {
-    visibility: visible;
+  body > :not(.print-root) {
+    display: none !important;
   }
-  .print-sheet {
+  .print-root {
     display: block;
-    position: absolute;
-    inset: 0;
+    position: static;
   }
   .print-code {
     display: flex;
@@ -513,16 +526,21 @@ body {
     text-align: center;
   }
   .print-tents .print-code {
+    page: tents;
     width: 105mm;
     height: 148mm;
     justify-content: center;
     break-after: page;
+  }
+  .print-tents .print-code:last-child {
+    break-after: auto;
   }
   .print-tents svg {
     width: 70mm;
     height: 70mm;
   }
   .print-stickers {
+    page: stickers;
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 6mm;

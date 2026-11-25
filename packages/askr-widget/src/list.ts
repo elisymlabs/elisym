@@ -1,4 +1,4 @@
-import type { CatalogItem } from '@elisym/askr';
+import { type CatalogItem, PRICE_AMOUNT_RE } from '@elisym/askr';
 import { STORAGE_PREFIX } from './constants';
 import { type KeyValueStorage, readItem, writeItem } from './storage';
 
@@ -26,20 +26,45 @@ export function listKey(owner: string): string {
   return `${STORAGE_PREFIX}sf:${owner}:list`;
 }
 
-function isLine(value: unknown): value is ListLine {
+/**
+ * A stored line read back, or none: a line this browser wrote, or one damaged or edited by hand,
+ * is checked so one bad entry can never break the page (an amount `Decimal` would choke on, a
+ * variant that is not a list); its quantity is held to `MAX_LINE_QUANTITY`.
+ */
+function readLine(value: unknown): ListLine | undefined {
   if (typeof value !== 'object' || value === null) {
-    return false;
+    return undefined;
   }
   const record: Record<string, unknown> = { ...value };
-  return (
-    typeof record.d === 'string' &&
-    typeof record.title === 'string' &&
-    typeof record.amount === 'string' &&
-    typeof record.currency === 'string' &&
-    typeof record.quantity === 'number' &&
-    Number.isInteger(record.quantity) &&
-    record.quantity > 0
-  );
+  const { d, title, variant, amount, currency, frequency, priceFrom, quantity } = record;
+  const values =
+    Array.isArray(variant) && variant.every((entry): entry is string => typeof entry === 'string')
+      ? variant
+      : undefined;
+  if (
+    typeof d !== 'string' ||
+    typeof title !== 'string' ||
+    typeof amount !== 'string' ||
+    !PRICE_AMOUNT_RE.test(amount) ||
+    typeof currency !== 'string' ||
+    typeof quantity !== 'number' ||
+    !Number.isInteger(quantity) ||
+    quantity <= 0 ||
+    (variant !== undefined && values === undefined) ||
+    (frequency !== undefined && typeof frequency !== 'string')
+  ) {
+    return undefined;
+  }
+  return {
+    d,
+    title,
+    ...(values === undefined ? {} : { variant: values }),
+    amount,
+    currency,
+    ...(typeof frequency === 'string' ? { frequency } : {}),
+    ...(priceFrom === true ? { priceFrom: true as const } : {}),
+    quantity: Math.min(MAX_LINE_QUANTITY, quantity),
+  };
 }
 
 const sameLine = (line: ListLine, d: string, variant: readonly string[] | undefined) =>
@@ -59,7 +84,13 @@ export class VisitorList {
     }
     try {
       const parsed: unknown = JSON.parse(text);
-      return Array.isArray(parsed) ? parsed.filter(isLine).slice(0, MAX_LIST_LINES) : [];
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed
+        .map(readLine)
+        .filter((line) => line !== undefined)
+        .slice(0, MAX_LIST_LINES);
     } catch {
       return [];
     }

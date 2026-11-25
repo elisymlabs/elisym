@@ -9,6 +9,7 @@ import {
   MAX_HELD_SLUGS,
   type StorefrontDirectory,
   type StorefrontLimits,
+  slugSkeleton,
   storefrontBaseOf,
 } from './state/storefront';
 import type { StoreDirectory } from './state/stores';
@@ -435,6 +436,10 @@ async function storefrontCommand(
       throw new Error('A pattern is 1 to 40 of a-z, 0-9 and -');
     }
     if (command === 'deny') {
+      // Hyphens do not count in a comparison (2.4): a pattern of hyphens alone would match nothing.
+      if (slugSkeleton(pattern).length === 0) {
+        throw new Error('A pattern needs at least one of a-z or 0-9: hyphens alone match nothing');
+      }
       await storefront.denySlugPattern(pattern);
       return `no new slug may contain ${pattern} (slugs in use keep theirs: release them to free them)`;
     }

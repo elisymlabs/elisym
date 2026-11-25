@@ -3,20 +3,34 @@ import { useState } from 'react';
 import type { Card } from './api';
 import { type Facets, byTopic, facetFields, matches } from './filters';
 import { ProductCard } from './ProductCard';
+import type { StorefrontStrings } from './strings';
 
 interface Props {
   slug: string;
   cards: readonly Card[];
   fields: readonly FieldDefinition[];
-  /** More pages are still loading: search covers what is loaded (2.5). */
+  /** Not every page is in (still loading, or one failed): search covers what is loaded (2.5). */
   partial: boolean;
+  /** A later page failed: the catalog is missing products until a reload. */
+  incomplete: boolean;
   strictNote: string | null;
+  strings: StorefrontStrings;
   onAdd?: (card: Card) => void;
   onOpen: (path: string) => void;
 }
 
 /** The catalog (2.2): search, facet filters, then products grouped by their topic. */
-export function CatalogView({ slug, cards, fields, partial, strictNote, onAdd, onOpen }: Props) {
+export function CatalogView({
+  slug,
+  cards,
+  fields,
+  partial,
+  incomplete,
+  strictNote,
+  strings,
+  onAdd,
+  onOpen,
+}: Props) {
   const [search, setSearch] = useState('');
   const [facets, setFacets] = useState<Facets>({});
   const filters = facetFields(fields);
@@ -33,11 +47,16 @@ export function CatalogView({ slug, cards, fields, partial, strictNote, onAdd, o
     });
   return (
     <div className="flex flex-col gap-16">
+      {incomplete ? (
+        <p className="text-13 text-text-2" role="status">
+          {strings.someMissing}
+        </p>
+      ) : null}
       <input
         className="sf-input"
         type="search"
-        aria-label="Search"
-        placeholder={partial ? 'Search (the loaded products)' : 'Search'}
+        aria-label={strings.search}
+        placeholder={partial ? strings.searchLoaded : strings.search}
         value={search}
         onChange={(event) => setSearch(event.target.value)}
       />
@@ -49,20 +68,22 @@ export function CatalogView({ slug, cards, fields, partial, strictNote, onAdd, o
           aria-label={field.label}
         >
           <span className="text-13 text-text-2">{field.label}</span>
-          {(field.type === 'bool' ? [{ id: 'yes', label: 'Yes' }] : field.values).map((value) => (
-            <button
-              key={value.id}
-              type="button"
-              className="sf-chip"
-              aria-pressed={(facets[field.name] ?? []).includes(value.id)}
-              onClick={() => toggle(field.name, value.id)}
-            >
-              {value.label}
-            </button>
-          ))}
+          {(field.type === 'bool' ? [{ id: 'yes', label: strings.yes }] : field.values).map(
+            (value) => (
+              <button
+                key={value.id}
+                type="button"
+                className="sf-chip"
+                aria-pressed={(facets[field.name] ?? []).includes(value.id)}
+                onClick={() => toggle(field.name, value.id)}
+              >
+                {value.label}
+              </button>
+            ),
+          )}
         </div>
       ))}
-      {shown.length === 0 ? <p className="text-text-2">Nothing matches.</p> : null}
+      {shown.length === 0 ? <p className="text-text-2">{strings.nothingMatches}</p> : null}
       {byTopic(shown).map((group) => (
         <section key={group.topic} className="flex flex-col gap-8">
           {group.topic === '' ? null : <h2 className="text-18 font-semibold">{group.topic}</h2>}

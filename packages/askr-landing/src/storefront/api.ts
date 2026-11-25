@@ -1,4 +1,10 @@
-import { ASKR_API_BASE, type FieldDefinition, type FieldReading } from '@elisym/askr';
+import {
+  ASKR_API_BASE,
+  type CatalogOption,
+  type CatalogVariant,
+  type FieldDefinition,
+  type FieldReading,
+} from '@elisym/askr';
 
 /** Where the storefront is: `/s/<slug>` or `/s/<slug>/p/<encoded d>` (2.1, m2). */
 export type Route =
@@ -26,8 +32,15 @@ export function routeOf(pathname: string): Route {
   }
 }
 
-export function productPath(slug: string, d: string): string {
-  return `/s/${slug}/p/${encodeURIComponent(d)}`;
+/**
+ * A `d` of `.` or `..` is a dot segment in a path (`/s/x/p/..` is `/s/x`; `%2E` is a dot too), so
+ * such a product has no page of its own to link to (2.2).
+ */
+const DOT_SEGMENT_RE = /^\.\.?$/;
+
+/** A product's page on the storefront, or none for a `d` no path can carry. */
+export function productPath(slug: string, d: string): string | undefined {
+  return DOT_SEGMENT_RE.test(d) ? undefined : `/s/${slug}/p/${encodeURIComponent(d)}`;
 }
 
 export interface StoreHeader {
@@ -80,8 +93,8 @@ export interface Product {
   price: Price;
   visibility: Card['visibility'];
   topics: string[];
-  options: { name: string; values: string[] }[];
-  variants: { id: string; price: string; available: boolean; values: string[] }[];
+  options: CatalogOption[];
+  variants: CatalogVariant[];
   fields: FieldReading[];
   page?: string;
   links: string[];
@@ -152,18 +165,15 @@ export function fetchProduct(
   return get(`/v1/storefront/${slug}/p/${encodeURIComponent(d)}${search}`, fetcher);
 }
 
-export const REPORT_REASONS = [
-  { value: 'scam', label: 'A scam or fraud' },
-  { value: 'impersonation', label: 'Pretends to be someone else' },
-  { value: 'illegal', label: 'Illegal goods or content' },
-  { value: 'adult', label: 'Adult content' },
-  { value: 'other', label: 'Something else' },
-] as const;
+/** The reasons "Report this page" offers (2.6); their words are in `strings.ts`. */
+export const REPORT_REASONS = ['scam', 'impersonation', 'illegal', 'adult', 'other'] as const;
+
+export type ReportReason = (typeof REPORT_REASONS)[number];
 
 /** "Report this page" (2.6): a reason only, nothing else is sent. */
 export async function report(
   slug: string,
-  reason: string,
+  reason: ReportReason,
   fetcher: typeof fetch = fetch,
 ): Promise<boolean> {
   try {

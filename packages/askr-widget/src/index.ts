@@ -41,7 +41,7 @@ export {
   readStoreConfig,
   storeFilters,
 } from './store-data';
-export { type KeyValueStorage, storageArea } from './storage';
+export { type KeyValueStorage, readItem, removeItem, storageArea, writeItem } from './storage';
 export {
   type AddToCartDetail,
   type AddToCartHook,

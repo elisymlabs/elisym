@@ -301,8 +301,14 @@ export function attrsPastShown(item: Pick<CatalogItem, 'attrs' | 'rawAttrs'>): C
   });
 }
 
-/** A listing as the catalog API takes it back, so a re-sent catalog keeps it as it is. */
+/**
+ * A listing as the catalog API takes it back, so a re-sent catalog keeps it as it is. A name the
+ * reader had to cut tags from (past the 90 tags a listing holds) is not carried: republishing
+ * the part that was read would turn a field that reads "not specified" into a confident list (R2).
+ */
 export function inputOfListing(item: CatalogItem, hidden = false): CatalogItemInput {
+  const dropped = new Set(item.droppedAttrNames);
+  const whole = (attr: { name: string }) => !dropped.has(attr.name);
   const input: CatalogItemInput = {
     d: item.d,
     title: item.title,
@@ -314,7 +320,7 @@ export function inputOfListing(item: CatalogItem, hidden = false): CatalogItemIn
     },
     images: item.images,
     topics: item.topics,
-    attrs: item.attrs,
+    attrs: item.attrs.filter(whole),
     options: item.options,
     variants: item.variants,
     visibility: hidden ? 'hidden' : item.visibility,
@@ -335,7 +341,7 @@ export function inputOfListing(item: CatalogItem, hidden = false): CatalogItemIn
   if (item.priceFrom) {
     input.priceFrom = true;
   }
-  const past = attrsPastShown(item);
+  const past = attrsPastShown(item).filter(whole);
   if (past.length > 0) {
     input.preservedAttrs = past;
     input.preservedSource = item.rawAttrs;

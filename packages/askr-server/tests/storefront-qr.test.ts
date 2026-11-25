@@ -139,7 +139,9 @@ describe('GET /q/<id> (3, M7)', () => {
     });
     const response = await open(id);
     expect(response.status).toBe(302);
-    expect(response.headers.get('location')).toBe(`https://askr.elisym.network/s/cafe?src=${id}`);
+    expect(response.headers.get('location')).toBe(
+      `https://askr.elisym.network/s/cafe?askr_src=${id}`,
+    );
     await open(id);
     expect(touches).toEqual([owner]);
     expect((await data.storefront.qrCodes(owner, NOW - 60))[0]?.opens).toBe(1);
@@ -149,7 +151,7 @@ describe('GET /q/<id> (3, M7)', () => {
     const { data, id } = await withCode();
     const verified = route({ data, config: {}, verified: ['https://other.example.com', ORIGIN] });
     expect((await verified.open(id)).headers.get('location')).toBe(
-      `${ORIGIN}/?askr=open&src=${id}`,
+      `${ORIGIN}/?askr=open&askr_src=${id}`,
     );
     const listedOnly = route({ data, config: {}, verified: [] });
     expect((await listedOnly.open(id)).status).toBe(404);

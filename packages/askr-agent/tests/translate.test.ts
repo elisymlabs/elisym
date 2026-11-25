@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { LlmProvider, TurnRequest } from '../src/llm/types';
+import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
 import { translateStrings } from '../src/translate';
 
 const PRICE = { input: '1', cachedInput: '0.1', cacheWrite: '1', output: '2' };
@@ -46,6 +46,40 @@ describe('translateStrings (7)', () => {
     expect(provider.requests[0]?.system[0]?.text).toContain('Never change numbers, prices');
   });
 
+  it('drops a translation whose numbers differ from the source: they stay as written', async () => {
+    const provider = stub(
+      JSON.stringify({
+        translations: {
+          sugar: '50 g Zucker',
+          tea: '2 Tees, 0,5 l',
+          swap: '3 x 2',
+          kept: '5 g Zucker',
+          none: 'Suppe',
+          lost: 'Zwei Tees',
+        },
+      }),
+    );
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [
+        { id: 'sugar', text: '5 g sugar' },
+        { id: 'tea', text: '2 teas, 0.5 l' },
+        { id: 'swap', text: '2 x 3' },
+        { id: 'kept', text: '5 g sugar' },
+        { id: 'none', text: 'Soup' },
+        { id: 'lost', text: '2 teas' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    expect([...result.texts]).toEqual([
+      ['tea', '2 Tees, 0,5 l'],
+      ['kept', '5 g Zucker'],
+      ['none', 'Suppe'],
+    ]);
+  });
+
   it('fails on a cut or malformed answer', async () => {
     const run = (text: string, stop?: string) =>
       translateStrings({
@@ -57,5 +91,21 @@ describe('translateStrings (7)', () => {
       });
     await expect(run('{"translations": {', 'max_tokens')).rejects.toThrow(/stopped/);
     await expect(run('no json')).rejects.toThrow(/not the JSON/);
+  });
+
+  it('carries the paid cost on a cut or malformed answer, so the caller charges it', async () => {
+    const run = (text: string, stop?: string) =>
+      translateStrings({
+        provider: stub(text, stop),
+        price: PRICE,
+        sources: [{ id: 'a', text: 'Soup' }],
+        from: 'en',
+        to: 'de',
+      }).then(
+        () => undefined,
+        (error: unknown) => (error instanceof LlmError ? error.cost?.toString() : 'other'),
+      );
+    expect(await run('{"translations": {', 'max_tokens')).toBe('0.002');
+    expect(await run('no json')).toBe('0.002');
   });
 });

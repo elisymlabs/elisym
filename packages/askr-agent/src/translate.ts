@@ -34,6 +34,18 @@ const AnswerSchema = z.object({ translations: z.record(z.string(), z.string()) }
 /** Each translation may be at most this many times longer than its source, plus a margin. */
 const MAX_GROWTH = 4;
 
+/** The runs of digits of a text, in order: numbers, prices, sizes and codes. */
+function digitRuns(text: string): string[] {
+  return text.match(/\d+/gu) ?? [];
+}
+
+/** Whether a translation keeps every number of its source as written, in order (7). */
+function sameNumbers(source: string, translated: string): boolean {
+  const before = digitRuns(source);
+  const after = digitRuns(translated);
+  return before.length === after.length && before.every((run, index) => run === after[index]);
+}
+
 function answerJson(text: string): unknown {
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
@@ -49,7 +61,8 @@ function answerJson(text: string): unknown {
 
 /**
  * Translate a batch of storefront strings (7): one call, a JSON map back. Answers for ids not
- * asked for, and implausibly long ones, are dropped; what is missing is asked again next run.
+ * asked for, implausibly long ones, and ones whose numbers differ from the source's are dropped;
+ * what is missing is asked again next run.
  */
 export async function translateStrings(input: {
   provider: LlmProvider;
@@ -83,11 +96,11 @@ export async function translateStrings(input: {
   });
   const cost = costOf(response.usage, input.price);
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
-    throw new LlmError(`translation stopped: ${response.stopReason}`);
+    throw new LlmError(`translation stopped: ${response.stopReason}`, undefined, cost);
   }
   const answer = AnswerSchema.safeParse(answerJson(response.text));
   if (!answer.success) {
-    throw new LlmError('translation answer is not the JSON asked for');
+    throw new LlmError('translation answer is not the JSON asked for', undefined, cost);
   }
   const texts = new Map<string, string>();
   for (const [id, text] of Object.entries(answer.data.translations)) {
@@ -96,7 +109,9 @@ export async function translateStrings(input: {
     if (
       source !== undefined &&
       trimmed.length > 0 &&
-      trimmed.length <= source.length * MAX_GROWTH + 40
+      trimmed.length <= source.length * MAX_GROWTH + 40 &&
+      // Numbers and units are never translated: a changed number keeps the source text (7).
+      sameNumbers(source, trimmed)
     ) {
       texts.set(id, trimmed);
     }

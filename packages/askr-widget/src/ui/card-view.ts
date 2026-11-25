@@ -262,6 +262,12 @@ export interface CardContext {
 }
 
 /**
+ * A `d` of `.` or `..` is a dot segment once in a path: `/s/x/p/..` is `/s/x`, so such a product
+ * has no storefront page to link to (2.3).
+ */
+const DOT_SEGMENT_RE = /^\.\.?$/;
+
+/**
  * The product page: the first `r` on one of the store's `origin`/`link-origin` entries (K12),
  * else its page on the store's storefront (2.3).
  */
@@ -273,7 +279,7 @@ export function cardPageUrl(
   return httpsUrl(
     productPageUrl(item, {
       origins: [...config.origins, ...config.linkOrigins],
-      ...(storefrontBase === undefined ? {} : { storefrontBase }),
+      ...(storefrontBase === undefined || DOT_SEGMENT_RE.test(item.d) ? {} : { storefrontBase }),
     }),
   );
 }

@@ -165,8 +165,10 @@ describe('QR codes (3)', () => {
     await settle(() => (container.textContent ?? '').includes('3 opens, 1 conversations'));
     expect(calls).toContainEqual(['createQrCode', 'Table 5']);
     expect(container.querySelectorAll('svg[role="img"]').length).toBeGreaterThan(0);
-    // The print sheet holds the code too, hidden on screen.
-    expect(container.querySelector('.print-sheet .print-label')?.textContent).toBe('Table 5');
+    // The print sheet holds the code too, hidden on screen, as a child of body of its own.
+    expect(document.body.querySelector(':scope > .print-sheet .print-label')?.textContent).toBe(
+      'Table 5',
+    );
     await click(buttonNamed(container, 'Archive'));
     await settle(() => buttonNamed(container, 'Restore') !== undefined);
     expect(calls).toContainEqual(['archiveQrCode', 'abcdefg0', true]);
@@ -294,13 +296,9 @@ describe('translations (7, m7)', () => {
     await settle(() => (container.textContent ?? '').includes('machine translated'));
     const tea = container.querySelector('[aria-label="Translation of Tea"]') as HTMLElement;
     await typeInto(tea, 'Tee');
-    const [, teaSave] = [...container.querySelectorAll('button')].filter(
-      (button) => button.textContent === 'Save',
-    );
-    if (teaSave === undefined) {
-      throw new Error('no save');
-    }
-    await click(teaSave);
+    // The machine one is approved as it is; the one typed is saved.
+    expect(buttonNamed(container, 'Approve').disabled).toBe(false);
+    await click(buttonNamed(container, 'Save'));
     await settle(() => saved.length > 0);
     expect(saved[0]).toEqual(['de', 'b'.repeat(64), 'Tee']);
     // A storefront with no other language shows nothing.

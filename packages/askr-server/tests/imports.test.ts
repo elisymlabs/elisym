@@ -21,6 +21,7 @@ import { BlobStore } from '../src/state/blobs';
 import { IMPORT_EXPIRES_SECS, IMPORT_LEASE_SECS, ImportDirectory } from '../src/state/imports';
 import { JobBudget } from '../src/state/job-budget';
 import { StorefrontDirectory } from '../src/state/storefront';
+import { TranslationDirectory } from '../src/state/translations';
 import { MemoryRelay } from './connectors/helpers';
 import { HOLDER, NOW, stateWith, storeRecord, syntheticStore } from './fixtures';
 
@@ -49,6 +50,8 @@ async function setup() {
   const store = syntheticStore();
   const seeded = await stateWith([storeRecord(store)]);
   await seeded.db.query('update tiers set job_budget_usd = 1');
+  // This instance holds the store: only then are its import jobs claimed (R6).
+  await seeded.state.acquireLeases(HOLDER, NOW, 3_600);
   const blobs = new BlobStore(seeded.db);
   return {
     store,
@@ -95,6 +98,9 @@ describe('import jobs in the database (5.3)', () => {
     const { imports, store } = data;
     const created = await imports.create(store.owner, [await data.upload(text('a'))], NOW);
     const id = 'id' in created ? created.id : '';
+    const leaseTo = (holder: string) =>
+      data.seeded.db.query('update leases set holder = $1 where owner = $2', [holder, store.owner]);
+    await leaseTo('one');
     const job = await imports.claim('one', NOW);
     expect(job).toMatchObject({ id, attempt: 1 });
     expect(await imports.claim('two', NOW)).toBeUndefined();
@@ -102,6 +108,7 @@ describe('import jobs in the database (5.3)', () => {
       throw new Error('no job');
     }
     // The lease lapses: another holder takes the second attempt; the first is fenced out.
+    await leaseTo('two');
     const second = await imports.claim('two', NOW + IMPORT_LEASE_SECS + 1);
     expect(second).toMatchObject({ id, attempt: 2 });
     expect(await imports.renew(job, 'one', NOW + 200)).toBe(false);
@@ -287,22 +294,21 @@ describe('import admin routes (5.4)', () => {
     const relay = new MemoryRelay();
     // The store's config and its catalog key's authorization, as the relay holds them.
     relay.events.push(...data.store.events);
-    const existing = parseCatalogItem(
-      finalizeEvent(
-        buildCatalogItemEvent({
-          d: 'latte',
-          title: 'Latte',
-          description: 'Kept.',
-          price: { amount: '4', currency: 'USD' },
-          images: ['https://cdn.example.com/latte.jpg'],
-          attrs: [{ name: 'allergens', value: 'milk' }],
-          fieldNames: ['allergens'],
-          createdAt: NOW - 50,
-        }),
-        data.store.catalogSecret,
-      ),
-      { now: NOW },
-    ) as CatalogItem;
+    const latteEvent = finalizeEvent(
+      buildCatalogItemEvent({
+        d: 'latte',
+        title: 'Latte',
+        description: 'Kept.',
+        price: { amount: '4', currency: 'USD' },
+        images: ['https://cdn.example.com/latte.jpg'],
+        attrs: [{ name: 'allergens', value: 'milk' }],
+        fieldNames: ['allergens'],
+        createdAt: NOW - 50,
+      }),
+      data.store.catalogSecret,
+    );
+    relay.events.push(latteEvent);
+    const existing = parseCatalogItem(latteEvent, { now: NOW }) as CatalogItem;
     const catalog = {
       items: new Map([['latte', existing]]),
       config: { source: { kind: source }, currency: 'USD' },
@@ -328,8 +334,10 @@ describe('import admin routes (5.4)', () => {
         reloadStore: () => undefined,
         catalogFor: () => catalog,
         media: new MediaDirectory(data.seeded.db, data.blobs),
+        encodeMedia: async () => undefined,
         blobs: data.blobs,
         imports: data.imports,
+        translations: new TranslationDirectory(data.seeded.db),
       },
       now: () => NOW,
       syncPace: 1_000,
@@ -431,6 +439,14 @@ describe('import admin routes (5.4)', () => {
     expect(latte?.images).toEqual(['https://cdn.example.com/latte.jpg']);
     expect(latte?.rawAttrs.map((attr) => attr.value).sort()).toEqual(['milk', 'nuts']);
     expect(published.some((item) => item?.title === 'Muffin')).toBe(true);
+    // Closed once the sync it started has published everything.
+    const closing = Date.now() + 5_000;
+    while (
+      Date.now() < closing &&
+      (await call('GET', `/v1/admin/imports/${id}`)).body.status !== 'applied'
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     expect((await call('GET', `/v1/admin/imports/${id}`)).body.status).toBe('applied');
     expect((await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [] })).status).toBe(409);
   });

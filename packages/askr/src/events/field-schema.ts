@@ -19,12 +19,26 @@ import type { CatalogAttr, CatalogItem } from './catalog-item';
 export const FIELD_SCHEMA_VERSION = 1;
 
 export const FIELD_VALUE_ID_RE = /^[a-z0-9-]{1,32}$/;
-const ATTR_NAME_RE = /^[^\s].{0,31}$/u;
+/** An attr name: no leading space, no line break; its length is checked apart, in UTF-16 units. */
+const ATTR_NAME_RE = /^\S[^\n\r\u2028\u2029]*$/u;
 /** A number field value: a plain decimal, an optional sign, no exponent. */
 export const FIELD_NUMBER_RE = /^-?(0|[1-9]\d{0,17})(\.\d{1,18})?$/;
 /** A date field value or bound: `YYYY-MM-DD`. */
 export const FIELD_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const BOOL_VALUES: readonly string[] = ['yes', 'no'];
+
+/**
+ * Whether `name` is a usable attr name: counted in UTF-16 units like every other attr length
+ * (`LIMITS.ATTR_NAME_CHARS`, the listing parser), so an astral character counts as two.
+ */
+function isAttrName(name: string): boolean {
+  return name.length <= LIMITS.ATTR_NAME_CHARS && ATTR_NAME_RE.test(name);
+}
+
+/** A name as a reader compares it with a schema name, so a case variant cannot shadow a field. */
+function foldName(name: string): string {
+  return name.normalize('NFKC').toLowerCase();
+}
 
 export interface FieldValueDefinition {
   id: string;
@@ -48,6 +62,12 @@ export interface FieldDefinition {
   onCard: boolean;
   /** A wrong answer is costly: unknown is never read as "no" (4.3). */
   strict: boolean;
+  /**
+   * Set by readers only: a strict field whose definition could not be read as published (an
+   * unknown type, an enum with no usable value, a name defined twice in different ways). Every
+   * value of it reads as unknown (4.1), as for a sticky strict name with no definition.
+   */
+  degraded?: true;
 }
 
 export interface FieldSchema {
@@ -70,7 +90,7 @@ const fieldInput = /* @__PURE__ */ z
   .object({
     name: z
       .string()
-      .regex(ATTR_NAME_RE)
+      .refine(isAttrName, 'an attribute name: up to 32 characters, no leading space')
       .refine((name) => !RESERVED_ATTRS.includes(name), 'a reserved attribute name'),
     label: z.string().min(1).max(LIMITS.FIELD_LABEL_CHARS),
     type: z.enum(FIELD_TYPES),
@@ -152,6 +172,7 @@ function schemaContent(fields: FieldDefinition[]): string {
       facet: field.facet,
       onCard: field.onCard,
       strict: field.strict,
+      ...(field.degraded === true ? { degraded: true } : {}),
     })),
   });
 }
@@ -223,7 +244,7 @@ function readValue(raw: unknown): FieldValueDefinition | undefined {
 
 /**
  * One field as a reader takes it, or `undefined` when it is unusable (dropped alone).
- * An unknown `type` reads as `text`, keeping `strict` (4.1).
+ * An unknown `type` reads as `text`, keeping `strict` (4.1); a strict one is `degraded`.
  */
 function readField(raw: unknown): FieldDefinition | undefined {
   if (!isRecord(raw)) {
@@ -232,10 +253,11 @@ function readField(raw: unknown): FieldDefinition | undefined {
   const record = raw;
   const name = typeof record.name === 'string' ? record.name : '';
   const label = stringOf(record.label, LIMITS.FIELD_LABEL_CHARS);
-  if (!ATTR_NAME_RE.test(name) || RESERVED_ATTRS.includes(name) || !label) {
+  if (!isAttrName(name) || RESERVED_ATTRS.includes(name) || !label) {
     return undefined;
   }
   const strict = record.strict === true;
+  const knownType = isFieldType(record.type);
   const type: FieldType = isFieldType(record.type) ? record.type : 'text';
   const retired = Array.isArray(record.retired)
     ? record.retired
@@ -252,6 +274,9 @@ function readField(raw: unknown): FieldDefinition | undefined {
     onCard: record.onCard === true,
     strict,
   };
+  if (strict && (!knownType || record.degraded === true)) {
+    field.degraded = true;
+  }
   if (type === 'enum' || type === 'multi-enum') {
     const seen = new Set<string>();
     const values = Array.isArray(record.values)
@@ -270,6 +295,7 @@ function readField(raw: unknown): FieldDefinition | undefined {
         return undefined;
       }
       field.type = 'text';
+      field.degraded = true;
     }
   }
   if (type === 'number') {
@@ -302,6 +328,15 @@ export function parseFieldSchema(
   } catch {
     return undefined;
   }
+  return readFieldSchemaJson(parsed);
+}
+
+/**
+ * A field schema from its parsed JSON (`{ v, fields }`), field by field as `parseFieldSchema`
+ * reads an event's content, without the event's byte cap: for a schema the Askr server
+ * answers, whose effective form may outgrow the event it came from.
+ */
+export function readFieldSchemaJson(parsed: unknown): FieldSchema | undefined {
   if (!isRecord(parsed)) {
     return undefined;
   }
@@ -310,13 +345,26 @@ export function parseFieldSchema(
     return undefined;
   }
   const fields: FieldDefinition[] = [];
-  const names = new Set<string>();
+  const byName = new Map<string, FieldDefinition>();
   for (const rawField of record.fields.slice(0, LIMITS.MAX_SCHEMA_FIELDS)) {
     const field = readField(rawField);
-    // A repeated name is ambiguous: the first one stands.
-    if (field && !names.has(field.name)) {
-      names.add(field.name);
+    if (field === undefined) {
+      continue;
+    }
+    const first = byName.get(field.name);
+    if (first === undefined) {
+      byName.set(field.name, field);
       fields.push(field);
+      continue;
+    }
+    // A repeated name is ambiguous: the first one stands. If any of them is strict the field is
+    // strict, and unless every one is the same strict definition, every value reads as unknown.
+    if (first.strict || field.strict) {
+      const same = schemaContent([first]) === schemaContent([field]);
+      first.strict = true;
+      if (!same) {
+        first.degraded = true;
+      }
     }
   }
   return { fields };
@@ -440,7 +488,8 @@ function readFieldOn(
   dropped: boolean,
   undefinedStrict: boolean,
 ): FieldReading {
-  if (undefinedStrict || rawValues.length === 0 || (dropped && field.strict)) {
+  const degraded = field.strict && field.degraded === true;
+  if (undefinedStrict || degraded || rawValues.length === 0 || (dropped && field.strict)) {
     return unknownReading(field);
   }
   const unique = [...new Set(rawValues)];
@@ -485,6 +534,11 @@ function readFieldOn(
       return first === undefined ? unknownReading(field) : readingOf(field, [first], [first], true);
     }
     case 'text':
+      // A reserved id in strict text is no text anyone typed: `none` or `all-listed` meant for
+      // an enum the field no longer is.
+      if (field.strict && unique.some((value) => RESERVED_FIELD_VALUE_IDS.includes(value))) {
+        return unknownReading(field);
+      }
       return readingOf(field, unique, unique, true);
   }
 }
@@ -514,7 +568,7 @@ export function applySchema(
   schema: EffectiveFieldSchema | undefined,
 ): SchemaView {
   const fields = schema?.fields ?? [];
-  const fieldNames = new Set(fields.map((field) => field.name));
+  const fieldNames = new Set(fields.map((field) => foldName(field.name)));
   const undefinedStrict = new Set(schema?.undefinedStrict ?? []);
   const dropped = new Set(item.droppedAttrNames);
   const readings = fields.map((field) =>
@@ -525,8 +579,10 @@ export function applySchema(
       undefinedStrict.has(field.name),
     ),
   );
+  // A free attr whose name is a field's in another case would sit beside the field and contradict
+  // it ("Allergens: none" next to "allergens: ?"): it is left out.
   const freeAttrs = item.rawAttrs
-    .filter((attr) => !fieldNames.has(attr.name))
+    .filter((attr) => !fieldNames.has(foldName(attr.name)))
     .slice(0, LIMITS.MAX_ATTRS);
   return { fields: readings, freeAttrs };
 }
@@ -626,6 +682,17 @@ export function attrProblems(
 ): string[] {
   const undefinedStrict = new Set('undefinedStrict' in schema ? schema.undefinedStrict : []);
   const problems: string[] = [];
+  const byFolded = new Map(schema.fields.map((field) => [foldName(field.name), field]));
+  const shadows = new Set<string>();
+  for (const attr of attrs) {
+    const field = byFolded.get(foldName(attr.name));
+    if (field !== undefined && field.name !== attr.name && !shadows.has(attr.name)) {
+      shadows.add(attr.name);
+      problems.push(
+        `"${attr.name}" is the field ${field.label} (${field.name}) in another case: use "${field.name}"`,
+      );
+    }
+  }
   for (const field of schema.fields) {
     const values = [
       ...new Set(attrs.filter((attr) => attr.name === field.name).map((attr) => attr.value)),
@@ -637,6 +704,12 @@ export function attrProblems(
     if (undefinedStrict.has(field.name)) {
       problems.push(
         `${where} is strict but has no definition: define it in the field schema or unstrict it`,
+      );
+      continue;
+    }
+    if (field.strict && field.degraded === true) {
+      problems.push(
+        `${where} is strict but its definition cannot be read: publish the field schema again`,
       );
       continue;
     }
@@ -682,4 +755,30 @@ export function attrProblems(
     }
   }
   return problems;
+}
+
+/**
+ * Strict fields of `schema` that lost tags on the listing (`droppedAttrNames`: past the 90th tag,
+ * empty or over length) and that a read-modify-write writer would republish without rewriting
+ * (R2). Copying `rawAttrs` back would drop the lost tags for good and turn the field from unknown
+ * into a list that reads as stated, maybe complete: the writer refuses instead, and the merchant
+ * sets the field again.
+ */
+export function lostStrictFields(
+  item: Pick<CatalogItem, 'droppedAttrNames'>,
+  schema: FieldSchema,
+  rewritten: ReadonlySet<string>,
+): string[] {
+  const strict = new Set(schema.fields.filter((field) => field.strict).map((field) => field.name));
+  return item.droppedAttrNames.filter((name) => strict.has(name) && !rewritten.has(name));
+}
+
+/** A writer would republish a strict field part of whose tags the listing lost (R2). */
+export class LostStrictFieldError extends Error {
+  constructor(readonly names: string[]) {
+    super(
+      `The listing lost part of the strict field${names.length === 1 ? '' : 's'} ${names.join(', ')}: the merchant must set ${names.length === 1 ? 'it' : 'them'} again`,
+    );
+    this.name = 'LostStrictFieldError';
+  }
 }

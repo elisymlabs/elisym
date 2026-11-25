@@ -54,6 +54,12 @@ const CODES: Readonly<Record<string, string>> = {
   value_not_in_draft:
     'Confirm only values the import found. Edit the product afterwards to add others.',
   no_price: 'A new product needs a price. Add it, or skip the row.',
+  d_taken:
+    'A new product would take the ID of a product you already have. Have the row update that product, or skip it.',
+  strict_lost:
+    'A product this import updates lost part of a safety field. Set that field in the product, then apply again, or skip the row.',
+  language_not_shown:
+    'Your storefront does not show that language. Add it in Settings, Storefront, first.',
   media_in_use:
     'This image is still used by a product or as your logo. Remove it there first, then delete it.',
   not_an_image: 'That file is not an image we can read. Use a JPEG, PNG or WebP photo.',

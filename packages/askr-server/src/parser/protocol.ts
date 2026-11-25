@@ -3,6 +3,8 @@ import * as z from 'zod';
 
 /** What the parent asks a child to read (5.7). */
 export type ParserFileType = 'image' | 'pdf' | 'xlsx' | 'text';
+/** What a child is asked to do: read an import file, or re-encode a media image (5.6). */
+export type ChildTask = ParserFileType | 'media';
 
 /** Caps of what a child reads and writes (5.7). */
 export const MAX_PDF_PAGES = 10;
@@ -35,6 +37,19 @@ export const ParsedFileSchema = z.object({
 export type ParsedUnit = z.infer<typeof ParsedUnitSchema>;
 export type ParsedImage = z.infer<typeof ParsedImageSchema>;
 export type ParsedFile = z.infer<typeof ParsedFileSchema>;
+
+/** A media image the child re-encoded (5.6): WebP, its longest side at most 2048 px. */
+export const EncodedMediaSchema = z.object({
+  data: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/u),
+  width: z.number().int().min(1).max(2_048),
+  height: z.number().int().min(1).max(2_048),
+});
+
+/** The line a child writes for a media image. */
+export const MediaAnswerSchema = z.union([
+  z.object({ ok: z.literal(true), oomAdjusted: z.boolean(), media: EncodedMediaSchema }),
+  z.object({ ok: z.literal(false), oomAdjusted: z.boolean(), error: z.string().max(64) }),
+]);
 
 /** One line a child writes on stdout. */
 export const ChildAnswerSchema = z.union([

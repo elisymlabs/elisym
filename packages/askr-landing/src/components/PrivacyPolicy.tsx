@@ -275,20 +275,22 @@ export function PrivacyPolicy() {
         </p>
         <ul>
           <li>
-            In the chat, on the store&apos;s site: your random chat key for that store
-            (localStorage, &quot;askr:v:&quot; and the Store ID), kept until you clear the
-            site&apos;s data; product cards already shown, for 5 minutes (sessionStorage,
-            &quot;askr:card:&quot;); and whether the chat is open (sessionStorage,
-            &quot;askr:open:&quot;); the store&apos;s field labels (localStorage,
-            &quot;askr:schema:&quot;); and, after a QR code, which code opened the chat
-            (sessionStorage, &quot;askr:src:&quot;). sessionStorage is cleared when the tab is
-            closed.
+            In the chat, on the store&apos;s site and on its storefront page on askr.elisym.network:
+            your random chat key for that store (localStorage, &quot;askr:v:&quot; and the Store
+            ID), kept until you clear the site&apos;s data; product cards already shown, for 5
+            minutes (sessionStorage, &quot;askr:card:&quot;); whether the chat is open
+            (sessionStorage, &quot;askr:open:&quot;); the store&apos;s field labels, one copy per
+            store, replaced when the store changes its fields (localStorage,
+            &quot;askr:schema:&quot; and the Store ID); and, after a QR code on the store&apos;s
+            site, which code opened the chat (sessionStorage, &quot;askr:src:&quot;). sessionStorage
+            is cleared when the tab is closed.
           </li>
           <li>
-            On a storefront page: your list for that store and the language you picked
-            (localStorage, &quot;askr:sf:&quot; and the Store ID), kept until you clear the list or
-            the site&apos;s data; and which QR code opened the page (sessionStorage, the same
-            prefix).
+            On a storefront page: your list for that store (localStorage, &quot;askr:sf:&quot; and
+            the Store ID) and the language you picked (localStorage, &quot;askr:sf:&quot; and the
+            page&apos;s name in its address), both kept until you clear the site&apos;s data
+            (clearing the list empties it but keeps it, empty, in your browser); and which QR code
+            opened the page (sessionStorage, &quot;askr:sf:&quot; and the Store ID).
           </li>
           <li>
             In the admin: if you choose to remember your key, it is kept encrypted (localStorage,

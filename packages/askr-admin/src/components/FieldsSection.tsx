@@ -34,6 +34,8 @@ interface FieldDraft {
   unit: string;
   values: ValueDraft[];
   retired: string[];
+  /** Published already: its name is the attribute products carry, so it cannot change. */
+  published: boolean;
 }
 
 const TYPE_LABELS: Readonly<Record<FieldType, string>> = {
@@ -62,6 +64,7 @@ function draftOf(field: FieldDefinition): FieldDraft {
       aliases: value.aliases.join(', '),
     })),
     retired: field.retired,
+    published: true,
   };
 }
 
@@ -111,9 +114,12 @@ export function FieldsSection({ storefront, config }: Props) {
   const [drafts, setDrafts] = useState<FieldDraft[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ tone: 'error' | 'success'; text: string }>();
+  /** The read of the fields failed: nothing can be edited or published until one gets through. */
+  const [readFailed, setReadFailed] = useState(false);
 
   const load = useCallback(async () => {
     try {
+      setReadFailed(false);
       const view = await storefront.schema();
       setLoaded(view);
       setDrafts(
@@ -122,6 +128,7 @@ export function FieldsSection({ storefront, config }: Props) {
           .map(draftOf),
       );
     } catch (failure) {
+      setReadFailed(true);
       setStatus({ tone: 'error', text: errorMessage(failure) });
     }
   }, [storefront]);
@@ -155,8 +162,37 @@ export function FieldsSection({ storefront, config }: Props) {
       return next;
     });
 
+  if (loaded === undefined) {
+    return (
+      <Section title="Fields">
+        {readFailed ? (
+          <Notice tone="error">
+            Your fields could not be read{status === undefined ? '' : `: ${status.text}`}{' '}
+            <button type="button" className="underline" onClick={() => void load()}>
+              Retry
+            </button>
+          </Notice>
+        ) : (
+          <p className="text-14 text-text-2">Reading your fields...</p>
+        )}
+      </Section>
+    );
+  }
+
+  const nameCounts = new Map<string, number>();
+  for (const draft of drafts) {
+    const name = draft.name.trim();
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const duplicated = (draft: FieldDraft) =>
+    draft.name.trim() !== '' && (nameCounts.get(draft.name.trim()) ?? 0) > 1;
+  const anyDuplicate = drafts.some(duplicated);
+
   const save = async () => {
-    const fields = loaded?.schema.fields ?? [];
+    if (anyDuplicate) {
+      return;
+    }
+    const fields = loaded.schema.fields;
     const input = inputOf(drafts, fields);
     const checked = FieldSchemaInputSchema.safeParse(input);
     if (!checked.success) {
@@ -167,7 +203,7 @@ export function FieldsSection({ storefront, config }: Props) {
     // A strict field removed, or made plain, on purpose stops being strict (4.5).
     const strictNow = new Set(drafts.filter((draft) => draft.strict).map((draft) => draft.name));
     const unstrict = fields
-      .filter((field) => field.strict && !loaded?.undefinedStrict.includes(field.name))
+      .filter((field) => field.strict && !loaded.undefinedStrict.includes(field.name))
       .map((field) => field.name)
       .filter((name) => !strictNow.has(name));
     setBusy(true);
@@ -200,7 +236,7 @@ export function FieldsSection({ storefront, config }: Props) {
       title="Fields"
       description="What your products can say, like allergens, size or area. Strict fields are safety data: the assistant never guesses them, and shows “not specified” when a product does not say."
     >
-      {loaded === undefined || loaded.undefinedStrict.length === 0 ? null : (
+      {loaded.undefinedStrict.length === 0 ? null : (
         <Notice tone="warn">
           {loaded.undefinedStrict.length} strict field
           {loaded.undefinedStrict.length === 1 ? ' has' : 's have'} no definition, so every value
@@ -218,177 +254,195 @@ export function FieldsSection({ storefront, config }: Props) {
           ))}
         </Notice>
       )}
-      {drafts.map((draft, index) => (
-        <fieldset key={index} className="card flex flex-col gap-8">
-          <div className="flex flex-wrap gap-8">
-            <input
-              className="input"
-              aria-label="Name (the attribute)"
-              placeholder="allergens"
-              value={draft.name}
-              readOnly={loaded?.schema.fields.some((field) => field.name === draft.name) === true}
-              onChange={(event) => change(index, { name: event.target.value })}
-            />
-            <input
-              className="input"
-              aria-label="Label"
-              placeholder="Allergens"
-              value={draft.label}
-              onChange={(event) => change(index, { label: event.target.value })}
-            />
-            <select
-              className="input w-auto"
-              aria-label="Type"
-              value={draft.type}
-              onChange={(event) => {
-                const type = FIELD_TYPES.find((entry) => entry === event.target.value);
-                if (type !== undefined) {
-                  change(index, { type });
-                }
-              }}
-            >
-              {FIELD_TYPES.map((type) => (
-                <option key={type} value={type}>
-                  {TYPE_LABELS[type]}
-                </option>
-              ))}
-            </select>
-            {draft.type === 'number' ? (
+      {drafts.map((draft, index) => {
+        const about = draft.name.trim() === '' ? `field ${index + 1}` : draft.name.trim();
+        return (
+          <fieldset key={index} className="card flex flex-col gap-8">
+            <div className="flex flex-wrap gap-8">
               <input
+                className="input"
+                aria-label={`Name (the attribute) of field ${index + 1}`}
+                placeholder="allergens"
+                value={draft.name}
+                readOnly={draft.published}
+                onChange={(event) => change(index, { name: event.target.value })}
+              />
+              <input
+                className="input"
+                aria-label={`Label of ${about}`}
+                placeholder="Allergens"
+                value={draft.label}
+                onChange={(event) => change(index, { label: event.target.value })}
+              />
+              <select
                 className="input w-auto"
-                aria-label="Unit"
-                placeholder="g"
-                value={draft.unit}
-                onChange={(event) => change(index, { unit: event.target.value })}
-              />
+                aria-label={`Type of ${about}`}
+                value={draft.type}
+                onChange={(event) => {
+                  const type = FIELD_TYPES.find((entry) => entry === event.target.value);
+                  if (type !== undefined) {
+                    change(index, { type });
+                  }
+                }}
+              >
+                {FIELD_TYPES.map((type) => (
+                  <option key={type} value={type}>
+                    {TYPE_LABELS[type]}
+                  </option>
+                ))}
+              </select>
+              {draft.type === 'number' ? (
+                <input
+                  className="input w-auto"
+                  aria-label={`Unit of ${about}`}
+                  placeholder="g"
+                  value={draft.unit}
+                  onChange={(event) => change(index, { unit: event.target.value })}
+                />
+              ) : null}
+            </div>
+            {duplicated(draft) ? (
+              <p className="text-13 text-error" role="alert">
+                Another field is called {draft.name.trim()}: each field needs its own name.
+              </p>
             ) : null}
-          </div>
-          <div className="text-13 flex flex-wrap gap-16">
-            <label className="flex items-center gap-6">
-              <input
-                type="checkbox"
-                checked={draft.strict}
-                onChange={(event) => change(index, { strict: event.target.checked })}
-              />
-              Strict (safety data)
-            </label>
-            <label className="flex items-center gap-6">
-              <input
-                type="checkbox"
-                checked={draft.onCard}
-                onChange={(event) => change(index, { onCard: event.target.checked })}
-              />
-              On product cards
-            </label>
-            <label className="flex items-center gap-6">
-              <input
-                type="checkbox"
-                checked={draft.facet}
-                onChange={(event) => change(index, { facet: event.target.checked })}
-              />
-              Filter on the storefront
-            </label>
-          </div>
-          {isListType(draft.type) ? (
-            <div className="flex flex-col gap-6">
-              {draft.values.map((value, valueIndex) => (
-                <div key={valueIndex} className="flex flex-wrap gap-6">
-                  <input
-                    className="input w-auto"
-                    aria-label="Value id"
-                    placeholder="nuts"
-                    value={value.id}
-                    onChange={(event) =>
-                      change(index, {
-                        values: draft.values.map((entry, position) =>
-                          position === valueIndex ? { ...entry, id: event.target.value } : entry,
-                        ),
-                      })
-                    }
-                  />
-                  <input
-                    className="input"
-                    aria-label="Value label"
-                    placeholder="Nuts"
-                    value={value.label}
-                    onChange={(event) =>
-                      change(index, {
-                        values: draft.values.map((entry, position) =>
-                          position === valueIndex ? { ...entry, label: event.target.value } : entry,
-                        ),
-                      })
-                    }
-                  />
-                  <input
-                    className="input"
-                    aria-label="Other words for it"
-                    placeholder="peanuts, walnuts"
-                    value={value.aliases}
-                    onChange={(event) =>
-                      change(index, {
-                        values: draft.values.map((entry, position) =>
-                          position === valueIndex
-                            ? { ...entry, aliases: event.target.value }
-                            : entry,
-                        ),
-                      })
-                    }
-                  />
+            <div className="text-13 flex flex-wrap gap-16">
+              <label className="flex items-center gap-6">
+                <input
+                  type="checkbox"
+                  checked={draft.strict}
+                  onChange={(event) => change(index, { strict: event.target.checked })}
+                />
+                Strict (safety data)
+              </label>
+              <label className="flex items-center gap-6">
+                <input
+                  type="checkbox"
+                  checked={draft.onCard}
+                  onChange={(event) => change(index, { onCard: event.target.checked })}
+                />
+                On product cards
+              </label>
+              <label className="flex items-center gap-6">
+                <input
+                  type="checkbox"
+                  checked={draft.facet}
+                  onChange={(event) => change(index, { facet: event.target.checked })}
+                />
+                Filter on the storefront
+              </label>
+            </div>
+            {isListType(draft.type) ? (
+              <div className="flex flex-col gap-6">
+                {draft.values.map((value, valueIndex) => (
+                  <div key={valueIndex} className="flex flex-wrap gap-6">
+                    <input
+                      className="input w-auto"
+                      aria-label={`Value ${valueIndex + 1} id of ${about}`}
+                      placeholder="nuts"
+                      value={value.id}
+                      onChange={(event) =>
+                        change(index, {
+                          values: draft.values.map((entry, position) =>
+                            position === valueIndex ? { ...entry, id: event.target.value } : entry,
+                          ),
+                        })
+                      }
+                    />
+                    <input
+                      className="input"
+                      aria-label={`Value ${valueIndex + 1} label of ${about}`}
+                      placeholder="Nuts"
+                      value={value.label}
+                      onChange={(event) =>
+                        change(index, {
+                          values: draft.values.map((entry, position) =>
+                            position === valueIndex
+                              ? { ...entry, label: event.target.value }
+                              : entry,
+                          ),
+                        })
+                      }
+                    />
+                    <input
+                      className="input"
+                      aria-label={`Other words for value ${valueIndex + 1} of ${about}`}
+                      placeholder="peanuts, walnuts"
+                      value={value.aliases}
+                      onChange={(event) =>
+                        change(index, {
+                          values: draft.values.map((entry, position) =>
+                            position === valueIndex
+                              ? { ...entry, aliases: event.target.value }
+                              : entry,
+                          ),
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-label={`Remove value ${value.id.trim() === '' ? valueIndex + 1 : value.id.trim()} of ${about}`}
+                      onClick={() =>
+                        change(index, {
+                          values: draft.values.filter(
+                            (_entry, position) => position !== valueIndex,
+                          ),
+                        })
+                      }
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+                <div>
                   <button
                     type="button"
                     className="btn"
                     onClick={() =>
                       change(index, {
-                        values: draft.values.filter((_entry, position) => position !== valueIndex),
+                        values: [...draft.values, { id: '', label: '', aliases: '' }],
                       })
                     }
                   >
-                    Remove
+                    Add a value
                   </button>
                 </div>
-              ))}
-              <div>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    change(index, { values: [...draft.values, { id: '', label: '', aliases: '' }] })
-                  }
-                >
-                  Add a value
-                </button>
               </div>
+            ) : null}
+            <div className="flex gap-6">
+              <button
+                type="button"
+                className="btn"
+                aria-label={`Move ${about} up`}
+                disabled={index === 0}
+                onClick={() => move(index, -1)}
+              >
+                Up
+              </button>
+              <button
+                type="button"
+                className="btn"
+                aria-label={`Move ${about} down`}
+                disabled={index === drafts.length - 1}
+                onClick={() => move(index, 1)}
+              >
+                Down
+              </button>
+              <button
+                type="button"
+                className="btn"
+                aria-label={`Delete field ${about}`}
+                onClick={() =>
+                  setDrafts((current) => current.filter((_draft, position) => position !== index))
+                }
+              >
+                Delete field
+              </button>
             </div>
-          ) : null}
-          <div className="flex gap-6">
-            <button
-              type="button"
-              className="btn"
-              disabled={index === 0}
-              onClick={() => move(index, -1)}
-            >
-              Up
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={index === drafts.length - 1}
-              onClick={() => move(index, 1)}
-            >
-              Down
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                setDrafts((current) => current.filter((_draft, position) => position !== index))
-              }
-            >
-              Delete field
-            </button>
-          </div>
-        </fieldset>
-      ))}
+          </fieldset>
+        );
+      })}
       {status === undefined ? null : <Notice tone={status.tone}>{status.text}</Notice>}
       <div className="flex flex-wrap gap-8">
         <button
@@ -407,6 +461,7 @@ export function FieldsSection({ storefront, config }: Props) {
                 unit: '',
                 values: [],
                 retired: [],
+                published: false,
               },
             ])
           }
@@ -416,7 +471,7 @@ export function FieldsSection({ storefront, config }: Props) {
         <button
           type="button"
           className="btn btn-primary"
-          disabled={busy}
+          disabled={busy || anyDuplicate}
           onClick={() => void save()}
         >
           {busy ? 'Publishing...' : 'Publish fields'}

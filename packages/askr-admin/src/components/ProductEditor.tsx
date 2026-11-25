@@ -22,6 +22,7 @@ import { Notice } from './Notice';
 import { type OptionRow, OptionsEditor } from './OptionsEditor';
 import { SelectField } from './SelectField';
 import {
+  NOT_SPECIFIED,
   type StrictChoice,
   StrictFieldsEditor,
   choiceOf,
@@ -91,6 +92,20 @@ function optionsOf(rows: readonly OptionRow[]) {
   return rows.map((row) => ({ name: row.name.trim(), values: row.values }));
 }
 
+/** The values of `name`, in order. */
+function valuesNamed(attrs: readonly { name: string; value: string }[], name: string): string[] {
+  return attrs.filter((attr) => attr.name === name).map((attr) => attr.value);
+}
+
+function sameList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => right[index] === value);
+}
+
+/** The same values however ordered, each as many times. */
+function sameValues(left: readonly string[], right: readonly string[]): boolean {
+  return sameList([...left].sort(), [...right].sort());
+}
+
 /**
  * One product's fields, attributes, options and variants. Its connector source
  * id and anything else the form does not show are kept as they are.
@@ -146,13 +161,14 @@ export function ProductEditor({
       strictFields.map((field) => [
         field.name,
         choiceOf(
-          [...(filled?.attrs ?? []), ...(filled?.preservedAttrs ?? [])]
-            .filter((attr) => attr.name === field.name)
-            .map((attr) => attr.value),
+          field,
+          valuesNamed([...(filled?.attrs ?? []), ...(filled?.preservedAttrs ?? [])], field.name),
         ),
       ]),
     ),
   );
+  /** Strict fields the merchant changed here: the rest are written back exactly as they were. */
+  const [touchedStrict, setTouchedStrict] = useState<ReadonlySet<string>>(() => new Set());
   const [optionRows, setOptionRows] = useState<OptionRow[]>(optionRowsOf(filled));
   const [rowsMade, setRowsMade] = useState(filled?.options?.length ?? 0);
   // Every variant's values follow the option rows, in row order.
@@ -316,6 +332,9 @@ export function ProductEditor({
       if (attrName === 'sku') {
         return [`Attribute ${index + 1}: use the SKU field for the SKU.`];
       }
+      if (strictNames.has(attrName)) {
+        return [`Attribute ${index + 1}: set ${attrName} with its safety data boxes above.`];
+      }
       return RESERVED_ATTRS.includes(attrName)
         ? [`Attribute ${index + 1}: ${attrName} is kept for connectors, pick another name.`]
         : [];
@@ -329,16 +348,37 @@ export function ProductEditor({
       setErrors(problems);
       return;
     }
-    const editedAttrs = [
-      ...attrs
-        .map((attr) => ({ name: attr.name.trim(), value: attr.value.trim() }))
-        .filter((attr) => attr.name !== '' || attr.value !== ''),
-      ...strictFields.flatMap((field) =>
-        valuesOfChoice(
-          strictChoices[field.name] ?? { values: [], none: false, complete: false },
-        ).map((value) => ({ name: field.name, value })),
+    // Each name is judged on its own (R2): one whose values the editor leaves as they were is
+    // written back exactly, its tags past the 30th included; one the merchant changed is written
+    // as edited, and its tags past the 30th go with the old values.
+    const shownAttrs = filled?.attrs ?? [];
+    const preservedBefore = initial?.preservedAttrs ?? [];
+    const freeRows = attrs
+      .map((attr) => ({ name: attr.name.trim(), value: attr.value.trim() }))
+      .filter((attr) => attr.name !== '' || attr.value !== '');
+    const freeNames = new Set(
+      [...freeRows, ...shownAttrs]
+        .map((attr) => attr.name)
+        .filter((name) => !strictNames.has(name)),
+    );
+    const changedNames = new Set(
+      [...freeNames].filter(
+        (name) => !sameList(valuesNamed(freeRows, name), valuesNamed(shownAttrs, name)),
       ),
-    ];
+    );
+    const strictWrites = strictFields.flatMap((field) => {
+      const before = valuesNamed([...shownAttrs, ...preservedBefore], field.name);
+      const after = valuesOfChoice(strictChoices[field.name] ?? NOT_SPECIFIED);
+      if (!touchedStrict.has(field.name) || sameValues(after, before)) {
+        return valuesNamed(shownAttrs, field.name).map((value) => ({ name: field.name, value }));
+      }
+      changedNames.add(field.name);
+      return after.map((value) => ({ name: field.name, value }));
+    });
+    const editedAttrs =
+      changedNames.size === 0
+        ? shownAttrs.map((attr) => ({ name: attr.name, value: attr.value }))
+        : [...freeRows, ...strictWrites];
     const candidate: Record<string, unknown> = {
       ...initial,
       d: id,
@@ -364,9 +404,7 @@ export function ProductEditor({
       variants,
       visibility,
     };
-    // Attrs past what the editor shows stay as they were, unless the merchant set that name here (R2).
-    const editedNames = new Set([...editedAttrs.map((attr) => attr.name), ...strictNames]);
-    const preserved = (initial?.preservedAttrs ?? []).filter((attr) => !editedNames.has(attr.name));
+    const preserved = preservedBefore.filter((attr) => !changedNames.has(attr.name));
     candidate.preservedAttrs = preserved.length > 0 ? preserved : undefined;
     candidate.preservedSource = preserved.length > 0 ? initial?.preservedSource : undefined;
     // A connector's "from" price stood for variants it could not list; edited variants say it themselves.
@@ -529,9 +567,10 @@ export function ProductEditor({
         <StrictFieldsEditor
           fields={strictFields}
           choices={strictChoices}
-          onChange={(name, choice) =>
-            setStrictChoices((current) => ({ ...current, [name]: choice }))
-          }
+          onChange={(name, choice) => {
+            setStrictChoices((current) => ({ ...current, [name]: choice }));
+            setTouchedStrict((current) => new Set([...current, name]));
+          }}
         />
         <AttrsEditor rows={attrs} onChange={setAttrs} />
         <OptionsEditor rows={optionRows} onChange={changeOptions} onValuesDone={valuesDone} />

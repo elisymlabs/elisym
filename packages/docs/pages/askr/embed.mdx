@@ -68,7 +68,7 @@ A sold-out product, or a sold-out variant, shows a label instead of the button.
 
 ## Open the chat from a link
 
-Add `?askr=open` to any page address with the widget, and the chat opens as the page loads: for a "Chat with us" link in an email, or a [QR code](/askr/qr-codes) that points at your site. A QR code also adds `src=<code id>`, which the widget passes to the server so the code's chats are counted; you never need to add it yourself.
+Add `?askr=open` to any page address with the widget, and the chat opens as the page loads: for a "Chat with us" link in an email, or a [QR code](/askr/qr-codes) that points at your site. A QR code also adds `askr_src=<code id>` (not `src`, so your own `?src=` tracking is left alone), which the widget passes to the server so the code's chats are counted; you never need to add it yourself.
 
 ## Content Security Policy
 

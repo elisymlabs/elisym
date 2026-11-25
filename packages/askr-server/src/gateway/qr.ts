@@ -75,11 +75,12 @@ async function targetOf(deps: QrRouteDeps, owner: string, id: string): Promise<s
     return undefined;
   }
   if (config.storefront !== undefined && record.storefrontSlug !== undefined) {
-    return `${storefrontBaseOf(record.storefrontSlug)}?src=${id}`;
+    return `${storefrontBaseOf(record.storefrontSlug)}?askr_src=${id}`;
   }
   const verified = await deps.verifiedOrigins(owner);
   const origin = verified.find((entry) => config.origins.includes(entry));
-  return origin === undefined ? undefined : `${origin}/?askr=open&src=${id}`;
+  // `askr_src`, not `src`: sites use `?src=` for their own tracking (facebook, whatsapp...).
+  return origin === undefined ? undefined : `${origin}/?askr=open&askr_src=${id}`;
 }
 
 /** `GET /q/<id>` (3): the stable printed link of a QR code. Undefined for other paths. */
@@ -110,7 +111,8 @@ export function createQrRoute(
       .update(`askr-qr:${ipKey(clientAddress)}`)
       .digest('hex')
       .slice(0, 32);
-    if (await deps.recordOpen(code.owner, id, ipHash, now())) {
+    // A HEAD (a link preview, a checker) is answered alike but is no scan: never counted.
+    if (request.method === 'GET' && (await deps.recordOpen(code.owner, id, ipHash, now()))) {
       await deps.touch(code.owner, now());
     }
     return redirect(target);

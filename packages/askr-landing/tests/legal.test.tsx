@@ -250,6 +250,28 @@ describe('the privacy policy says what the code does', () => {
     }
   });
 
+  it('the storage the storefront and its chat use, and how long it stays', async () => {
+    const page = textOf(await render(<PrivacyPolicy />));
+    const widget = read('askr-widget/src/constants.ts');
+    expect(widget).toContain('export const SCHEMA_CACHE_PREFIX = `${STORAGE_PREFIX}schema:`;');
+    // One copy per store: the key is the prefix and the Store ID, the hash is inside it.
+    expect(read('askr-widget/src/client.ts')).toContain(
+      'const key = `${SCHEMA_CACHE_PREFIX}${this.owner}`;',
+    );
+    expect(page).toContain('"askr:schema:" and the Store ID');
+    expect(page).toContain('one copy per store, replaced when the store changes its fields');
+    expect(page).toContain('on its storefront page on askr.elisym.network');
+    expect(read('askr-widget/src/list.ts')).toContain(
+      'return `${STORAGE_PREFIX}sf:${owner}:list`;',
+    );
+    expect(read('askr-landing/src/storefront/StorefrontApp.tsx')).toContain(
+      'return `askr:sf:${slug}:lang`;',
+    );
+    expect(page).toContain('"askr:sf:" and the page\'s name in its address');
+    expect(page).toContain('clearing the list empties it but keeps it, empty, in your browser');
+    expect(page).not.toContain('kept until you clear the list');
+  });
+
   it('the page address without its query or fragment, and no China-hosted model host', async () => {
     const page = textOf(await render(<PrivacyPolicy />));
     expect(read('askr-widget/src/client.ts')).toContain(

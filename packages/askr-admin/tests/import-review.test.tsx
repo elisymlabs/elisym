@@ -1,0 +1,285 @@
+// @vitest-environment happy-dom
+import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
+import { act } from 'react';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ImportReviewRow,
+  type RowChoice,
+  conflictsWith,
+  currentValues,
+} from '../src/components/ImportReviewRow';
+import type { DraftRow } from '../src/lib/storefront';
+import { type Mounted, buttonNamed, click, mount } from './mount';
+
+let mounted: Mounted | undefined;
+afterEach(async () => {
+  await mounted?.unmount();
+  mounted = undefined;
+});
+
+const ALLERGENS: FieldDefinition = {
+  name: 'allergens',
+  label: 'Allergens',
+  type: 'multi-enum',
+  values: [
+    { id: 'milk', label: 'Milk', aliases: [] },
+    { id: 'nuts', label: 'Nuts', aliases: [] },
+  ],
+  retired: [],
+  facet: false,
+  onCard: false,
+  strict: true,
+};
+
+function product(
+  d: string,
+  title: string,
+  extra: Partial<CatalogItemInput> = {},
+): CatalogItemInput {
+  return {
+    d,
+    title,
+    description: '',
+    price: { amount: '4', currency: 'USD' },
+    images: [],
+    topics: [],
+    attrs: [],
+    options: [],
+    variants: [],
+    visibility: 'on-sale',
+    ...extra,
+  };
+}
+
+function draftRow(overrides: Partial<DraftRow['item']> = {}): DraftRow {
+  return {
+    item: {
+      title: 'Latte',
+      price: '4.5',
+      topics: [],
+      attrs: [{ name: 'allergens', values: ['milk', 'nuts'], evidence: 'contains milk, nuts' }],
+      sourceRef: { kind: 'row', file: 0, row: 1 },
+      ...overrides,
+    },
+    accepted: { allergens: ['milk'] },
+  };
+}
+
+const CHOICE: RowChoice = {
+  skip: false,
+  match: undefined,
+  strictValues: { allergens: ['milk'] },
+  complete: [],
+  conflicts: {},
+};
+
+const UPDATE_LATTE: ImportAction = { kind: 'update', d: 'latte' };
+
+interface RowOptions {
+  row?: DraftRow;
+  plan?: ImportAction;
+  choice?: RowChoice;
+  products?: CatalogItemInput[];
+  index?: number;
+}
+
+/** One row mounted alone; every choice it hands back is recorded. */
+async function row(options: RowOptions = {}) {
+  const changes: RowChoice[] = [];
+  mounted = await mount(
+    <ul>
+      <ImportReviewRow
+        index={options.index ?? 0}
+        row={options.row ?? draftRow()}
+        plan={options.plan}
+        choice={options.choice ?? CHOICE}
+        products={options.products ?? []}
+        strictFields={[ALLERGENS]}
+        onChange={(next) => changes.push(next)}
+      />
+    </ul>,
+  );
+  return { container: mounted.container, changes };
+}
+
+function labelled(container: HTMLElement, text: string): HTMLInputElement {
+  const found = [...container.querySelectorAll('label')]
+    .find((label) => label.textContent?.startsWith(text) === true)
+    ?.querySelector('input');
+  if (!(found instanceof HTMLInputElement)) {
+    throw new Error(`no input ${text}`);
+  }
+  return found;
+}
+
+async function search(container: HTMLElement, text: string) {
+  const field = container.querySelector('input[type="search"]');
+  if (!(field instanceof HTMLInputElement)) {
+    throw new Error('no search');
+  }
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(field, text);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+describe('strict conflicts as the server reads them (5.4, F3)', () => {
+  it('counts none as a current value, leaves all-listed out, reads preserved tags too', () => {
+    const latte = product('latte', 'Latte', {
+      attrs: [
+        { name: 'allergens', value: 'none' },
+        { name: 'allergens', value: 'all-listed' },
+        { name: 'other', value: 'x' },
+      ],
+      preservedAttrs: [{ name: 'allergens', value: 'soy' }],
+    });
+    expect(currentValues(latte, 'allergens')).toEqual(['none', 'soy']);
+    expect(currentValues(undefined, 'allergens')).toEqual([]);
+  });
+
+  it('meets a conflict only when the draft writes something different', () => {
+    expect(conflictsWith(['none'], ['milk'])).toBe(true);
+    // Nothing chosen: the server writes nothing, so nothing conflicts.
+    expect(conflictsWith(['milk'], [])).toBe(false);
+    expect(conflictsWith([], ['milk'])).toBe(false);
+    expect(conflictsWith(['milk'], ['milk', 'all-listed'])).toBe(false);
+    expect(conflictsWith(['milk', 'nuts'], ['nuts', 'milk', 'milk'])).toBe(false);
+    expect(conflictsWith(['milk'], ['milk', 'nuts'])).toBe(true);
+    expect(conflictsWith(['milk', 'soy'], ['milk', 'nuts'])).toBe(true);
+  });
+
+  it('shows an existing none as None, with keep ticked by default', async () => {
+    const latte = product('latte', 'Latte', { attrs: [{ name: 'allergens', value: 'none' }] });
+    const { container, changes } = await row({ plan: UPDATE_LATTE, products: [latte] });
+    expect(container.textContent).toContain('The product says None now.');
+    expect(labelled(container, 'Keep it').checked).toBe(true);
+    expect(labelled(container, 'Use the import').checked).toBe(false);
+    await click(labelled(container, 'Use the import'));
+    expect(changes.at(-1)?.conflicts).toEqual({ allergens: 'draft' });
+  });
+
+  it('sees a conflict in a value past the 30th tag', async () => {
+    const latte = product('latte', 'Latte', {
+      preservedAttrs: [{ name: 'allergens', value: 'nuts' }],
+    });
+    const { container } = await row({ plan: UPDATE_LATTE, products: [latte] });
+    expect(container.textContent).toContain('The product says Nuts now.');
+  });
+
+  it('shows no conflict while nothing is ticked', async () => {
+    const latte = product('latte', 'Latte', { attrs: [{ name: 'allergens', value: 'nuts' }] });
+    const { container } = await row({
+      plan: UPDATE_LATTE,
+      products: [latte],
+      choice: { ...CHOICE, strictValues: {} },
+    });
+    expect(container.textContent).not.toContain('The product says');
+  });
+
+  it('names the radios of each row apart, even for two rows of the same title (F15)', async () => {
+    const latte = product('latte', 'Latte', { attrs: [{ name: 'allergens', value: 'nuts' }] });
+    mounted = await mount(
+      <ul>
+        {[0, 1].map((index) => (
+          <ImportReviewRow
+            key={index}
+            index={index}
+            row={draftRow()}
+            plan={UPDATE_LATTE}
+            choice={CHOICE}
+            products={[latte]}
+            strictFields={[ALLERGENS]}
+            onChange={() => undefined}
+          />
+        ))}
+      </ul>,
+    );
+    const names = [...mounted.container.querySelectorAll('input[type="radio"]')].map((radio) =>
+      radio.getAttribute('name'),
+    );
+    expect(names).toHaveLength(4);
+    expect(new Set(names).size).toBe(2);
+  });
+});
+
+describe('what a draft row becomes (5.4, F13)', () => {
+  const many = Array.from({ length: 12 }, (_unused, index) =>
+    product(`cake-${index}`, `Cake ${index}`),
+  );
+
+  it('makes a matched row new with null, never an empty id', async () => {
+    const { container, changes } = await row({
+      plan: UPDATE_LATTE,
+      products: [product('latte', 'Latte')],
+    });
+    expect(container.textContent).toContain('Updates Latte');
+    await click(buttonNamed(container, 'Make it new'));
+    expect(changes.at(-1)?.match).toBeNull();
+    expect(changes.some((choice) => choice.match === '')).toBe(false);
+  });
+
+  it('a new row offers no Make it new', async () => {
+    const { container } = await row({ plan: { kind: 'new', d: 'imp-latte' } });
+    expect(container.textContent).toContain('A new product');
+    expect(container.textContent).not.toContain('Make it new');
+  });
+
+  it('finds products by title or id, at most 8, and matches the one picked', async () => {
+    const { container, changes } = await row({
+      products: [...many, product('tea-1', 'Green tea')],
+    });
+    // No search, no list: the review stays light with a big catalog.
+    expect(container.querySelectorAll('li li')).toHaveLength(0);
+    await search(container, 'cake');
+    expect(container.querySelectorAll('li li')).toHaveLength(8);
+    await search(container, 'TEA-1');
+    await click(buttonNamed(container, 'Update Green tea (tea-1)'));
+    expect(changes.at(-1)?.match).toBe('tea-1');
+    // The search is cleared once one is picked.
+    expect(container.querySelectorAll('li li')).toHaveLength(0);
+    await search(container, '   ');
+    expect(container.querySelectorAll('li li')).toHaveLength(0);
+  });
+
+  it('notes that a product with variants keeps its own price (F14)', async () => {
+    const latte = product('latte', 'Latte', {
+      variants: [{ id: '1', price: '4', available: true, values: [] }],
+    });
+    const { container } = await row({ plan: UPDATE_LATTE, products: [latte] });
+    expect(container.textContent).toContain('has variants: its price comes from them and stays 4');
+    await mounted?.unmount();
+    mounted = undefined;
+    const plain = await row({ plan: UPDATE_LATTE, products: [product('latte', 'Latte')] });
+    expect(plain.container.textContent).not.toContain('has variants');
+  });
+
+  it('flags a low-confidence read and shows the evidence (F14)', async () => {
+    const { container } = await row({ row: draftRow({ confidence: 0.5 }) });
+    expect(container.textContent).toContain('check this one');
+    expect(container.textContent).toContain('Read from: “contains milk, nuts”');
+    await mounted?.unmount();
+    mounted = undefined;
+    const sure = await row({ row: draftRow({ confidence: 0.6 }) });
+    expect(sure.container.textContent).not.toContain('check this one');
+  });
+
+  it('the skip box skips the row and takes it back', async () => {
+    const { container, changes } = await row();
+    await click(labelled(container, 'Skip'));
+    expect(changes.at(-1)?.skip).toBe(true);
+    await mounted?.unmount();
+    mounted = undefined;
+    const skipped = await row({ choice: { ...CHOICE, skip: true } });
+    await click(labelled(skipped.container, 'Skip'));
+    expect(skipped.changes.at(-1)?.skip).toBe(false);
+  });
+
+  it('ticking a value takes back the complete mark', async () => {
+    const { container, changes } = await row({ choice: { ...CHOICE, complete: ['allergens'] } });
+    await click(labelled(container, 'Nuts'));
+    expect(changes.at(-1)).toEqual(
+      expect.objectContaining({ strictValues: { allergens: ['milk', 'nuts'] }, complete: [] }),
+    );
+  });
+});

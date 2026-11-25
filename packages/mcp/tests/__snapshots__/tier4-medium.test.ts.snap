@@ -309,7 +309,6 @@ exports[`tool input schemas are what clients have always been sent > every tool 
               "type": "string",
             },
             "name": {
-              "pattern": "^[^\\s].{0,31}$",
               "type": "string",
             },
             "onCard": {

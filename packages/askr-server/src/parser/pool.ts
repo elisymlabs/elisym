@@ -1,9 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import type { ZodType } from 'zod';
+import type { EncodedMedia } from '../media/media';
 import {
   ChildAnswerSchema,
+  type ChildTask,
   MAX_OUTPUT_BYTES,
+  MediaAnswerSchema,
   type ParsedFile,
   type ParserFileType,
 } from './protocol';
@@ -21,6 +25,14 @@ export type ParseOutcome =
       /** `timeout`, `memory`, `oom_adjust` (the child could not offer itself to the OOM killer), or the child's own reason. */
       reason: string;
     };
+
+/** A child's answer of the agreed shape, or why there is none. */
+type ChildOutcome<Answer> = { ok: true; value: Answer } | { ok: false; reason: string };
+
+/** The environment a child runs with: `PATH` only, never the server's secrets. */
+export function childEnv(): Record<string, string> {
+  return { PATH: process.env.PATH ?? '' };
+}
 
 export interface ParserPoolOptions {
   /** The child entry; the built `parser-child.js` next to this module by default. */
@@ -86,29 +98,73 @@ export class ParserPool {
     return this.waiting.length;
   }
 
+  /** Children running now: never more than `concurrency`. */
+  get active(): number {
+    return this.running;
+  }
+
   async parse(bytes: Uint8Array, type: ParserFileType, file: number): Promise<ParseOutcome> {
-    if (this.running >= this.concurrency) {
-      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    const answer = await this.withSlot(() => this.runChild(bytes, type, file, ChildAnswerSchema));
+    if (!answer.ok) {
+      return answer;
     }
-    this.running += 1;
+    return answer.value.ok
+      ? { ok: true, file: answer.value.result }
+      : { ok: false, reason: answer.value.error };
+  }
+
+  /**
+   * Re-encode a media image in a child (5.6, 5.7, N15): a hostile image is decoded there, never
+   * in the server. Undefined for anything that is not a readable image within the caps.
+   */
+  async encodeMedia(bytes: Uint8Array): Promise<EncodedMedia | undefined> {
+    const answer = await this.withSlot(() => this.runChild(bytes, 'media', 0, MediaAnswerSchema));
+    if (!answer.ok || !answer.value.ok) {
+      return undefined;
+    }
+    const { data, width, height } = answer.value.media;
+    return { data: new Uint8Array(Buffer.from(data, 'base64')), width, height };
+  }
+
+  /**
+   * Run `work` in one of the `concurrency` slots, in order. A finished job hands its slot straight
+   * to the next waiter, so a caller arriving in between never finds a slot free that is promised.
+   */
+  private async withSlot<Result>(work: () => Promise<Result>): Promise<Result> {
+    if (this.running >= this.concurrency) {
+      // Woken with the slot already counted for it.
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    } else {
+      this.running += 1;
+    }
     try {
-      return await this.runChild(bytes, type, file);
+      return await work();
     } finally {
-      this.running -= 1;
-      this.waiting.shift()?.();
+      const next = this.waiting.shift();
+      if (next === undefined) {
+        this.running -= 1;
+      } else {
+        next();
+      }
     }
   }
 
-  private runChild(bytes: Uint8Array, type: ParserFileType, file: number): Promise<ParseOutcome> {
+  private runChild<Answer extends { oomAdjusted: boolean }>(
+    bytes: Uint8Array,
+    task: ChildTask,
+    file: number,
+    schema: ZodType<Answer>,
+  ): Promise<ChildOutcome<Answer>> {
     return new Promise((resolve) => {
-      const child = spawn(this.runtime, [this.entry, type, String(file)], {
+      // The child gets no secret of the server: its path to find nothing else, and nothing more.
+      const child = spawn(this.runtime, [this.entry, task, String(file)], {
         stdio: ['pipe', 'pipe', 'ignore'],
-        env: { PATH: process.env.PATH ?? '' },
+        env: childEnv(),
       });
       let settled = false;
       let output = '';
       let outputBytes = 0;
-      const finish = (outcome: ParseOutcome) => {
+      const finish = (outcome: ChildOutcome<Answer>) => {
         if (settled) {
           return;
         }
@@ -150,7 +206,7 @@ export class ParserPool {
           finish({ ok: false, reason: 'unreadable' });
           return;
         }
-        const answer = ChildAnswerSchema.safeParse(parsed);
+        const answer = schema.safeParse(parsed);
         if (!answer.success) {
           finish({ ok: false, reason: 'unreadable' });
           return;
@@ -159,11 +215,7 @@ export class ParserPool {
           finish({ ok: false, reason: 'oom_adjust' });
           return;
         }
-        finish(
-          answer.data.ok
-            ? { ok: true, file: answer.data.result }
-            : { ok: false, reason: answer.data.error },
-        );
+        finish({ ok: true, value: answer.data });
       });
       child.stdin.on('error', () => undefined);
       child.stdin.end(Buffer.from(bytes));

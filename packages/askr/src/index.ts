@@ -42,13 +42,16 @@ export {
   FIELD_SCHEMA_VERSION,
   FIELD_VALUE_ID_RE,
   FieldSchemaInputSchema,
+  LostStrictFieldError,
   applySchema,
   attrProblems,
   buildFieldSchemaEvent,
   canonicalFieldSchema,
   effectiveFieldSchema,
+  lostStrictFields,
   matchFieldFilter,
   parseFieldSchema,
+  readFieldSchemaJson,
 } from './events/field-schema';
 export {
   type StorefrontConfig,

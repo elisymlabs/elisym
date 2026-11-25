@@ -128,6 +128,9 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       process.env.ASKR_PARSER_CONCURRENCY ?? '1',
     ),
   });
+  // Media images are decoded in a child of their own (5.7, N15), never in this process, and never
+  // queued behind an import's parse.
+  const mediaEncoder = new ParserPool({ concurrency: 1 });
   // Refuses to start on a bad model setting or a max_tokens the reservation cannot pay for.
   const config = serveConfigFromEnv(process.env);
   // Refuses to start on a bad Free setting or an old ASKR_AUTO_TIER* name; unset, Free answers
@@ -279,7 +282,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     connectors.stop();
     return;
   }
-  // Import jobs (5.3): one at a time per instance, any instance may take any store's job it serves.
+  // Import jobs (5.3): one at a time per instance, each of a store this instance leases.
   importRunner = new ImportRunner({
     imports,
     blobs,
@@ -305,6 +308,9 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
             currency: catalog.config.currency,
           };
     },
+    // Only jobs of stores whose catalog is loaded here are claimed; one claimed in a race with an
+    // unload goes back to the queue, its attempt unspent.
+    servedOwners: () => [...catalogs.keys()].filter((owner) => worker.sides.has(owner)),
     holder: worker.holderId,
     log,
   });
@@ -420,6 +426,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
       sideFor: (owner) => worker.sides.get(owner),
       catalogFor: (owner) => catalogs.get(owner),
       media,
+      encodeMedia: (bytes) => mediaEncoder.encodeMedia(bytes),
       blobs,
       imports,
       translations,

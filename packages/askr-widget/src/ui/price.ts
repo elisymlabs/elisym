@@ -14,11 +14,14 @@ function currencyDigits(currency: string): number {
   }
 }
 
-/** A price string from a signed listing, exact: padded to the currency's minor units, never rounded. */
+/**
+ * A price string from a signed listing, exact: padded to the currency's minor units, never rounded,
+ * and never in exponent notation (a sum of many lines, a tiny unit price).
+ */
 export function formatAmount(amount: string, currency: string): string {
   const value = new Decimal(amount);
   const digits = currencyDigits(currency);
-  const text = value.decimalPlaces() <= digits ? value.toFixed(digits) : value.toString();
+  const text = value.decimalPlaces() <= digits ? value.toFixed(digits) : value.toFixed();
   return `${text} ${currency}`;
 }
 

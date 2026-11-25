@@ -5,6 +5,7 @@ import {
   translateStrings,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
+import { chargeOf, keepLease } from '../imports/job-run';
 import type { JobBudget } from '../state/job-budget';
 import {
   type ClaimedTranslation,
@@ -33,6 +34,8 @@ export interface TranslationRunnerDeps {
   /** The storefront languages a store may have translated: its config's, capped by its plan (Q1). */
   languagesFor: (owner: string) => Promise<string[]>;
   holder: string;
+  /** How often a running job renews its lease; `JOB_RENEW_MS` by default (tests: shorter). */
+  renewMs?: number;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -81,6 +84,9 @@ export class TranslationRunner {
     if (catalog === undefined) {
       return [];
     }
+    if (new Decimal(await this.deps.jobs.room(owner, this.now())).lessThanOrEqualTo(0)) {
+      return [];
+    }
     const strings = catalogStrings(catalog);
     const queued: string[] = [];
     for (const lang of await this.deps.languagesFor(owner)) {
@@ -124,6 +130,16 @@ export class TranslationRunner {
     };
     let spent = new Decimal(0);
     let status: 'done' | 'failed' = 'done';
+    // The lease (and the reservation's deadline with it) is renewed while a model call runs.
+    const lease = keepLease(
+      (now) =>
+        this.deps.translations.renew(job, holder, now, (tx, leaseUntil) =>
+          this.deps.jobs.extend(attempt, leaseUntil, tx),
+        ),
+      this.now,
+      this.log,
+      this.deps.renewMs,
+    );
     try {
       for (;;) {
         const catalog = this.deps.catalogFor(job.owner);
@@ -162,7 +178,7 @@ export class TranslationRunner {
         ) {
           break;
         }
-        let cost = new Decimal(0);
+        let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
         let texts = new Map<string, string>();
         try {
           const result = await translateStrings({
@@ -172,13 +188,19 @@ export class TranslationRunner {
             from: catalog.config.language,
             to: job.lang,
           });
-          cost = result.cost;
+          outcome = { cost: result.cost };
           texts = result.texts;
+        } catch (error) {
+          outcome = { error };
+          throw error;
         } finally {
-          await this.deps.jobs.settle(attempt, (cost.lessThan(room) ? cost : room).toString());
+          // The call's own price (a failed one's too), never more than its reservation.
+          const charged = chargeOf(outcome, room);
+          await this.deps.jobs.settle(attempt, charged.toString());
+          spent = spent.plus(charged);
         }
-        spent = spent.plus(cost);
         if (
+          lease.lost() ||
           texts.size === 0 ||
           !(await this.deps.translations.put(job, holder, texts, this.now()))
         ) {
@@ -191,6 +213,12 @@ export class TranslationRunner {
       this.log(
         `translation ${job.id} failed: ${error instanceof Error ? error.message : 'unknown'}`,
       );
+    } finally {
+      lease.stop();
+    }
+    if (lease.lost()) {
+      // Another holder runs it now: nothing more is written here.
+      return;
     }
     await this.deps.translations.finish(job, holder, status, spent.toString());
   }

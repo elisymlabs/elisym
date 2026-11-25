@@ -174,6 +174,11 @@ export class LlmError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    /**
+     * What the call cost when it was paid for and still failed (a cut-off or unreadable answer):
+     * the caller charges it, never zero. Unset: the cost is not known.
+     */
+    readonly cost?: Decimal,
   ) {
     super(message);
     this.name = 'LlmError';

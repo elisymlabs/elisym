@@ -22,13 +22,15 @@ const current: { relay: FakeRelay; gateway: FakeGateway | undefined; client?: Ch
   gateway: undefined,
 };
 const owners: string[] = [];
+const sources: (string | undefined)[] = [];
 
-defineAskrElement(window, (owner) => {
+defineAskrElement(window, (owner, options) => {
   const gateway = current.gateway;
   if (gateway === undefined) {
     throw new Error('no gateway set');
   }
   owners.push(owner);
+  sources.push(options?.src);
   current.client = new ChatClient({
     owner,
     connect: current.relay.connect,
@@ -43,6 +45,9 @@ defineAskrElement(window, (owner) => {
 afterEach(() => {
   document.body.replaceChildren();
   owners.splice(0);
+  sources.splice(0);
+  sessionStorage.clear();
+  history.replaceState(null, '', '/');
 });
 
 function open(owner: string): HTMLElement {
@@ -71,6 +76,22 @@ describe('<askr-chat> after a move (K21)', () => {
       moved.owner.pubkey,
     ]);
     expect(widget.hasAttribute('open')).toBe(true);
+  });
+
+  it('carries the QR code the visitor came by to the store it moved to (3)', async () => {
+    const store = makeStore();
+    const moved = makeStore({ assistant: store.assistant.pubkey });
+    current.relay = new FakeRelay();
+    publishStore(current.relay, store);
+    publishStore(current.relay, moved);
+    const gateway = new FakeGateway(store.gatewayKey, store.assistant.pubkey);
+    gateway.movedTo = moved.owner.pubkey;
+    current.gateway = gateway;
+    history.replaceState(null, '', '/?askr_src=abcdefgh');
+    open(store.owner.pubkey);
+    await waitFor(() => current.client?.snapshot().phase === 'ready');
+    expect(owners).toEqual([store.owner.pubkey, moved.owner.pubkey]);
+    expect(sources).toEqual(['abcdefgh', 'abcdefgh']);
   });
 
   it('follows one move per page at most', async () => {

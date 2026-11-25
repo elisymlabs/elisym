@@ -221,6 +221,8 @@ export class FakeGateway implements Gateway {
   schemaHash: string | undefined;
   readonly schemas = new Map<string, EffectiveFieldSchema>();
   readonly schemaReads: string[] = [];
+  /** The next this many schema reads fail (a network error). */
+  schemaErrors = 0;
   storefrontBase: string | undefined;
   readonly clicks: { ticket: NostrEvent; address: string; kind: ClickKind }[] = [];
   mode: 'grant' | 'unavailable' | 'error' = 'grant';
@@ -273,6 +275,10 @@ export class FakeGateway implements Gateway {
 
   async fetchSchema(_store: string, hash: string): Promise<SchemaResult> {
     this.schemaReads.push(hash);
+    if (this.schemaErrors > 0) {
+      this.schemaErrors -= 1;
+      return { kind: 'error' };
+    }
     const schema = this.schemas.get(hash);
     return schema === undefined ? { kind: 'missing' } : { kind: 'found', schema };
   }

@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import type { QrCode } from '../lib/storefront';
 import { QrImage } from './QrImage';
 
@@ -9,12 +10,12 @@ interface Props {
 
 /**
  * What the browser prints (3, N4): table tents, one A6 page per code, or an A4 sheet of
- * stickers. Hidden on screen; the print stylesheet shows only this. Any script prints, as the
- * browser draws the text.
+ * stickers. Hidden on screen; a child of body of its own, so the print stylesheet shows only this,
+ * in normal flow. Any script prints, as the browser draws the text.
  */
 export function QrPrintSheet({ codes, layout, storeName }: Props) {
-  return (
-    <div className={`print-sheet print-${layout}`} aria-hidden="true">
+  return createPortal(
+    <div className={`print-root print-sheet print-${layout}`} aria-hidden="true">
       {codes.map((code) => (
         <div key={code.id} className="print-code">
           {layout === 'tents' ? <p className="print-store">{storeName}</p> : null}
@@ -25,6 +26,7 @@ export function QrPrintSheet({ codes, layout, storeName }: Props) {
           ) : null}
         </div>
       ))}
-    </div>
+    </div>,
+    document.body,
   );
 }

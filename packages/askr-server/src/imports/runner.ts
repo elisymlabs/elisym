@@ -12,9 +12,8 @@ import type { ParserFileType } from '../parser/protocol';
 import type { BlobStore } from '../state/blobs';
 import { type ClaimedImport, IMPORT_LEASE_SECS, type ImportDirectory } from '../state/imports';
 import type { JobBudget } from '../state/job-budget';
+import { chargeOf, keepLease } from './job-run';
 
-/** How often a running job renews its lease (5.3). */
-export const IMPORT_RENEW_MS = 30_000;
 /** How often an idle runner looks for a job. */
 const POLL_MS = 5_000;
 /** Text units per extraction call. */
@@ -55,7 +54,14 @@ export interface ImportRunnerDeps {
   storeFor: (
     owner: string,
   ) => { schema: EffectiveFieldSchema; language: string; currency: string } | undefined;
+  /**
+   * The stores whose catalog this instance has loaded: only their jobs are claimed. Unset: any
+   * store this holder leases.
+   */
+  servedOwners?: () => readonly string[];
   holder: string;
+  /** How often a running job renews its lease; `JOB_RENEW_MS` by default (tests: shorter). */
+  renewMs?: number;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -113,7 +119,11 @@ export class ImportRunner {
     }
     this.busy = true;
     try {
-      const job = await this.deps.imports.claim(this.deps.holder, this.now());
+      const job = await this.deps.imports.claim(
+        this.deps.holder,
+        this.now(),
+        this.deps.servedOwners?.(),
+      );
       if (job === undefined) {
         return false;
       }
@@ -135,29 +145,27 @@ export class ImportRunner {
       owner: job.owner,
       kind: 'import' as const,
     };
-    let lost = false;
-    const renewal = setInterval(() => {
-      const now = this.now();
-      void this.deps.imports.renew(job, holder, now).then(
-        async (held) => {
-          if (!held) {
-            lost = true;
-            return;
-          }
-          await this.deps.jobs.extend(attempt, now + IMPORT_LEASE_SECS);
-        },
-        () => undefined,
-      );
-    }, IMPORT_RENEW_MS);
-    let spent = new Decimal(0);
+    const store = this.deps.storeFor(job.owner);
+    if (store === undefined) {
+      // Not loaded here (yet): back to the queue, its attempt unspent, for when it is.
+      await this.deps.imports.requeue(job, holder);
+      return;
+    }
+    const lease = keepLease(
+      (now) =>
+        this.deps.imports.renew(job, holder, now, (tx, leaseUntil) =>
+          this.deps.jobs.extend(attempt, leaseUntil, tx),
+        ),
+      this.now,
+      this.log,
+      this.deps.renewMs,
+    );
+    const lost = lease.lost;
+    const tally = { spent: new Decimal(0) };
     try {
-      const store = this.deps.storeFor(job.owner);
-      if (store === undefined) {
-        throw new JobStop('store_not_served');
-      }
       const draft: ImportDraft = { rows: [], dropped: 0, files: [] };
       for (const [index, uploadId] of job.uploads.entries()) {
-        if (lost) {
+        if (lost()) {
           throw new JobStop('lease_lost');
         }
         const info = await this.deps.blobs.info(uploadId);
@@ -192,20 +200,28 @@ export class ImportRunner {
           sources.push({ kind: 'text', units: units.slice(start, start + UNITS_PER_CALL) });
         }
         sources.push(...images);
+        const items: DraftItem[] = [];
         for (const source of sources) {
-          if (lost) {
+          if (lost()) {
             throw new JobStop('lease_lost');
           }
-          spent = await this.extractOne(model, attempt, spent, store, source, texts, draft);
+          items.push(...(await this.extractOne(model, attempt, tally, store, source, draft)));
+        }
+        // Each item's strict values are judged with the file's other items known (5.5).
+        for (const [position, item] of items.entries()) {
+          const otherTitles = items
+            .filter((_other, otherPosition) => otherPosition !== position)
+            .map((other) => other.title);
+          draft.rows.push(this.rowOf(item, store, texts, otherTitles));
         }
       }
-      if (lost) {
+      if (lost()) {
         throw new JobStop('lease_lost');
       }
       await this.deps.imports.finish(job, holder, {
         status: 'ready',
         draft,
-        cost: spent.toString(),
+        cost: tally.spent.toString(),
       });
     } catch (error) {
       const reason = error instanceof JobStop ? error.message : 'extraction_failed';
@@ -216,27 +232,29 @@ export class ImportRunner {
         await this.deps.imports.finish(job, holder, {
           status: 'failed',
           error: reason,
-          cost: spent.toString(),
+          cost: tally.spent.toString(),
         });
       }
     } finally {
-      clearInterval(renewal);
+      lease.stop();
     }
   }
 
-  /** One model call within the job's cap and the store's job budget; the new total spent. */
+  /**
+   * One model call within the job's cap and the store's job budget: its items. What it charged
+   * is added to `tally.spent`, a failed call's too.
+   */
   private async extractOne(
     model: ImportModel,
     attempt: { jobId: string; attempt: number; owner: string; kind: 'import' },
-    spent: Decimal,
+    tally: { spent: Decimal },
     store: { schema: EffectiveFieldSchema; language: string; currency: string },
     source:
       | { kind: 'text'; units: TextUnit[] }
       | { ref: SourceRef; mediaType: 'image/jpeg'; data: string },
-    texts: Map<string, string>,
     draft: ImportDraft,
-  ): Promise<Decimal> {
-    const room = new Decimal(model.maxUsd).minus(spent);
+  ): Promise<DraftItem[]> {
+    const room = new Decimal(model.maxUsd).minus(tally.spent);
     if (room.lessThanOrEqualTo(0)) {
       throw new JobStop('budget');
     }
@@ -244,7 +262,7 @@ export class ImportRunner {
     if (!(await this.deps.jobs.reserve(attempt, room.toString(), now + IMPORT_LEASE_SECS, now))) {
       throw new JobStop('budget');
     }
-    let cost = new Decimal(0);
+    let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     try {
       const result = await extractItems({
         provider: model.provider,
@@ -257,16 +275,19 @@ export class ImportRunner {
         language: store.language,
         currency: store.currency,
       });
-      cost = result.cost;
+      outcome = { cost: result.cost };
       draft.dropped += result.dropped;
-      for (const item of result.items) {
-        draft.rows.push(this.rowOf(item, store, texts));
+      return result.items;
+    } catch (error) {
+      if (!('cost' in outcome)) {
+        outcome = { error };
       }
+      throw error;
     } finally {
-      // The call's own price, never more than the room reserved for it.
-      await this.deps.jobs.settle(attempt, (cost.lessThan(room) ? cost : room).toString());
+      const charged = chargeOf(outcome, room);
+      await this.deps.jobs.settle(attempt, charged.toString());
+      tally.spent = tally.spent.plus(charged);
     }
-    return spent.plus(cost);
   }
 
   /** The strict values the evidence rule accepts for one item (5.5). */
@@ -274,6 +295,7 @@ export class ImportRunner {
     item: DraftItem,
     store: { schema: EffectiveFieldSchema; language: string },
     texts: Map<string, string>,
+    otherTitles: readonly string[],
   ): DraftRow {
     const sourceText = texts.get(refKey(item.sourceRef));
     const accepted: Record<string, string[]> = {};
@@ -289,6 +311,8 @@ export class ImportRunner {
           evidence: attr.evidence,
           sourceRef: item.sourceRef,
           sourceText,
+          title: item.title,
+          otherTitles,
           language: store.language,
         }),
       );

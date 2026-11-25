@@ -100,6 +100,7 @@ export function QrCodesSection({ storefront, storeName }: Props) {
               <button
                 type="button"
                 className="btn"
+                aria-label={`Restore ${code.label}`}
                 disabled={busy}
                 onClick={() => void run(() => storefront.archiveQrCode(code.id, false))}
               >
@@ -149,7 +150,7 @@ function QrRow({ code, busy, onRename, onArchive }: RowProps) {
       <div className="flex grow flex-col gap-4">
         <input
           className="input"
-          aria-label="Code name"
+          aria-label={`Name of code ${code.label}`}
           value={name}
           maxLength={LABEL_CHARS}
           onChange={(event) => setName(event.target.value)}
@@ -162,6 +163,7 @@ function QrRow({ code, busy, onRename, onArchive }: RowProps) {
         <button
           type="button"
           className="btn"
+          aria-label={`Rename ${code.label}`}
           disabled={busy || name.trim() === '' || name.trim() === code.label}
           onClick={() => onRename(name.trim())}
         >
@@ -170,6 +172,7 @@ function QrRow({ code, busy, onRename, onArchive }: RowProps) {
         <button
           type="button"
           className="btn"
+          aria-label={`SVG of ${code.label}`}
           onClick={() =>
             download(new Blob([qrSvgText(code.url)], { type: 'image/svg+xml' }), `${file}.svg`)
           }
@@ -179,6 +182,7 @@ function QrRow({ code, busy, onRename, onArchive }: RowProps) {
         <button
           type="button"
           className="btn"
+          aria-label={`PNG of ${code.label}`}
           onClick={() =>
             void qrPngBlob(code.url).then((blob) => {
               if (blob !== null) {
@@ -189,7 +193,13 @@ function QrRow({ code, busy, onRename, onArchive }: RowProps) {
         >
           PNG
         </button>
-        <button type="button" className="btn" disabled={busy} onClick={onArchive}>
+        <button
+          type="button"
+          className="btn"
+          aria-label={`Archive ${code.label}`}
+          disabled={busy}
+          onClick={onArchive}
+        >
           Archive
         </button>
       </div>

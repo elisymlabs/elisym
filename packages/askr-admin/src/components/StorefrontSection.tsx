@@ -1,5 +1,6 @@
 import type { StoreConfig } from '@elisym/askr';
 import { useCallback, useEffect, useState } from 'react';
+import { ApiError } from '../lib/api';
 import { errorMessage } from '../lib/errors';
 import { npubOf } from '../lib/signer';
 import type { StorefrontApi, StorefrontView } from '../lib/storefront';
@@ -36,6 +37,28 @@ function slugError(failure: unknown): string {
     : errorMessage(failure);
 }
 
+/** Why a site check did not prove the site (the server's `site_not_proven` reason). */
+const SITE_REASONS: Readonly<Record<string, (origin: string) => string>> = {
+  not_found: (origin) =>
+    `Neither the tag on the home page of ${origin} nor ${origin}/.well-known/askr names your Store ID. Add one, wait a minute if your site caches pages, and check again.`,
+  fetch_failed: (origin) =>
+    `${origin} could not be read. Check that it is up and open to everyone, then check again.`,
+  blocked: (origin) =>
+    `${origin} refused the check, most often a bot check in front of the site. Let Askr read the home page or /.well-known/askr, then check again.`,
+  not_configured: (origin) =>
+    `${origin} is not one of your store's sites in the published settings. Add it in Settings first.`,
+};
+
+function siteError(failure: unknown, origin: string): string {
+  if (failure instanceof ApiError && failure.code === 'site_not_proven') {
+    const explain = SITE_REASONS[failure.reason ?? ''];
+    if (explain !== undefined) {
+      return explain(origin);
+    }
+  }
+  return errorMessage(failure);
+}
+
 /**
  * The storefront's address (2.4) and the sites a QR code may lead to when there is no storefront
  * (3): the page lives at askr.elisym.network/s/<address>.
@@ -59,16 +82,24 @@ export function StorefrontSection({ storefront, config, owner }: Props) {
     void load();
   }, [load]);
 
-  const act = async (work: () => Promise<StorefrontView>, done: string) => {
+  /** Releasing the live address waits for a second press. */
+  const [releasing, setReleasing] = useState(false);
+
+  const act = async (
+    work: () => Promise<StorefrontView>,
+    done: string,
+    explain: (failure: unknown) => string = slugError,
+  ) => {
     setBusy(true);
     setStatus(undefined);
+    setReleasing(false);
     try {
       const next = await work();
       setView(next);
       setTyped(next.slug ?? '');
       setStatus({ tone: 'success', text: done });
     } catch (failure) {
-      setStatus({ tone: 'error', text: slugError(failure) });
+      setStatus({ tone: 'error', text: explain(failure) });
     } finally {
       setBusy(false);
     }
@@ -116,17 +147,33 @@ export function StorefrontSection({ storefront, config, owner }: Props) {
         >
           Save address
         </button>
-        {view?.slug === null || view?.slug === undefined ? null : (
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => void act(() => storefront.releaseSlug(), 'Address let go.')}
-          >
+        {view?.slug === null || view?.slug === undefined || releasing ? null : (
+          <button type="button" className="btn" disabled={busy} onClick={() => setReleasing(true)}>
             Let it go
           </button>
         )}
       </div>
+      {releasing && view?.slug !== null && view?.slug !== undefined ? (
+        <Notice tone="warn">
+          <span className="flex flex-col gap-8">
+            Let {view.slug} go? Your page stops opening at this address, and links shared with it
+            stop working. It is held for you for a while; after that another store can take it.
+            <span className="flex flex-wrap gap-8">
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busy}
+                onClick={() => void act(() => storefront.releaseSlug(), 'Address let go.')}
+              >
+                Yes, let it go
+              </button>
+              <button type="button" className="btn" onClick={() => setReleasing(false)}>
+                Keep it
+              </button>
+            </span>
+          </span>
+        </Notice>
+      ) : null}
       {view === undefined || view.held.length === 0 ? null : (
         <p className="text-13 text-text-2">
           Kept for you for a year: {view.held.map((entry) => entry.slug).join(', ')}
@@ -158,8 +205,13 @@ export function StorefrontSection({ storefront, config, owner }: Props) {
                     type="button"
                     className="btn"
                     disabled={busy}
+                    aria-label={`Check this site: ${origin}`}
                     onClick={() =>
-                      void act(() => storefront.verifySite(origin), `${origin} proven.`)
+                      void act(
+                        () => storefront.verifySite(origin),
+                        `${origin} proven.`,
+                        (failure) => siteError(failure, origin),
+                      )
                     }
                   >
                     Check this site

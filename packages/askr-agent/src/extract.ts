@@ -111,11 +111,25 @@ function answerJson(text: string): unknown {
   }
 }
 
+/** A comma read as the decimal separator: digits, one comma, one or two digits ("4,50"). */
+const DECIMAL_COMMA_RE = /^\d+,\d{1,2}$/u;
+
+/**
+ * A price as a plain decimal. A comma is read only as the one decimal separator ("4,50"); a
+ * thousands separator ("1,250", "1.250,00", "1,250.00") is ambiguous: no price, the merchant
+ * enters it.
+ */
 function plainPrice(value: string | number | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
-  const text = typeof value === 'number' ? String(value) : value.trim().replace(',', '.');
+  let text = typeof value === 'number' ? String(value) : value.trim();
+  if (text.includes(',')) {
+    if (!DECIMAL_COMMA_RE.test(text)) {
+      return undefined;
+    }
+    text = text.replace(',', '.');
+  }
   try {
     const amount = new Decimal(text);
     return amount.isNegative() ? undefined : amount.toString();
@@ -173,11 +187,11 @@ export async function extractItems(input: {
   });
   const cost = costOf(response.usage, input.price);
   if (!ANSWER_STOP_REASONS.includes(response.stopReason)) {
-    throw new LlmError(`extraction stopped: ${response.stopReason}`);
+    throw new LlmError(`extraction stopped: ${response.stopReason}`, undefined, cost);
   }
   const answer = ModelAnswerSchema.safeParse(answerJson(response.text));
   if (!answer.success) {
-    throw new LlmError('extraction answer is not the JSON asked for');
+    throw new LlmError('extraction answer is not the JSON asked for', undefined, cost);
   }
   const items: DraftItem[] = [];
   let dropped = Math.max(0, answer.data.items.length - MAX_ITEMS_PER_CALL);

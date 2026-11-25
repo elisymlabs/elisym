@@ -32,16 +32,23 @@ import {
   MAX_QUERY_ATTEMPTS,
   SCHEMA_CACHE_PREFIX,
 } from './constants';
-import type { ClickKind, Gateway } from './gateway';
+import { type ClickKind, type Gateway, readSchema } from './gateway';
 
-/** A cached schema read back: an object with a list of fields, as the gateway wrote it. */
-function isSchema(value: unknown): value is EffectiveFieldSchema {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    Array.isArray(Reflect.get(value, 'fields')) &&
-    Array.isArray(Reflect.get(value, 'undefinedStrict'))
-  );
+/**
+ * The cached schema for `hash`, read through the same parser as the server's answer: a copy an
+ * older widget wrote, or a damaged one, is never trusted as it is.
+ */
+function cachedSchema(text: string, hash: string): EffectiveFieldSchema | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Reflect.get(parsed, 'hash') !== hash) {
+    return undefined;
+  }
+  return readSchema(parsed);
 }
 import {
   type HistoryRead,
@@ -50,7 +57,7 @@ import {
   openHistoryRead,
   queryHistory,
 } from './relay';
-import { type KeyValueStorage, readItem, removeItem, writeItem } from './storage';
+import { type KeyValueStorage, readItem, writeItem } from './storage';
 import { type StoreData, loadStoreData } from './store-data';
 import { type VisitorKey, loadVisitorKey } from './visitor-key';
 import { type OutgoingWrap, wrapOutgoing } from './wrap-outgoing';
@@ -606,7 +613,15 @@ export class ChatClient {
     this.branding = branding;
     this.storefrontBase = storefrontBase;
     if (schemaHash !== this.schemaHash) {
-      await this.loadSchema(schemaHash, schemaRetry);
+      const loaded = await this.loadSchema(schemaHash, schemaRetry);
+      if (this.stopped) {
+        return 'error';
+      }
+      if (loaded === 'retry') {
+        // The hash went stale between the session and the read: one new session, whose outcome
+        // (moved, unavailable, a new assistant) is this renewal's.
+        return this.renewTicket(true);
+      }
     }
     if (assistant !== this.assistant) {
       let reread: StoreData | undefined;
@@ -628,44 +643,40 @@ export class ChatClient {
 
   /**
    * The schema at `hash` (4.1, N25): from this browser's copy when it has one, else from the
-   * server (immutable by hash). A hash no longer current (the schema changed between the session
-   * and the read) asks for a new session once; a second miss shows cards without fields.
+   * server (immutable by hash). One copy per store, replaced when the hash changes, so old
+   * schemas never pile up. A hash no longer current (the schema changed between the session and
+   * the read) asks for a new session once (`retry`); a second miss shows cards without fields. A
+   * failed read forgets the hash, so the next renewal tries again.
    */
-  private async loadSchema(hash: string | undefined, retried: boolean): Promise<void> {
+  private async loadSchema(hash: string | undefined, retried: boolean): Promise<'ok' | 'retry'> {
     this.schemaHash = hash;
     if (hash === undefined) {
       this.schema = undefined;
       this.emit();
-      return;
+      return 'ok';
     }
-    const key = `${SCHEMA_CACHE_PREFIX}${this.owner}:${hash}`;
+    const key = `${SCHEMA_CACHE_PREFIX}${this.owner}`;
     const cached = readItem(this.localStorage, key);
-    if (cached !== undefined) {
-      try {
-        const parsed: unknown = JSON.parse(cached);
-        if (isSchema(parsed)) {
-          this.schema = parsed;
-          this.emit();
-          return;
-        }
-      } catch {
-        removeItem(this.localStorage, key);
-      }
+    const kept = cached === undefined ? undefined : cachedSchema(cached, hash);
+    if (kept !== undefined) {
+      this.schema = kept;
+      this.emit();
+      return 'ok';
     }
     const result = await this.gateway.fetchSchema(this.owner, hash);
     if (result.kind === 'found') {
       this.schema = result.schema;
-      writeItem(this.localStorage, key, JSON.stringify(result.schema));
+      writeItem(this.localStorage, key, JSON.stringify({ hash, schema: result.schema }));
       this.emit();
-      return;
+      return 'ok';
     }
     this.schema = undefined;
+    this.schemaHash = undefined;
     if (result.kind === 'missing' && !retried) {
-      this.schemaHash = undefined;
-      await this.renewTicket(true);
-      return;
+      return 'retry';
     }
     this.emit();
+    return 'ok';
   }
 
   /**

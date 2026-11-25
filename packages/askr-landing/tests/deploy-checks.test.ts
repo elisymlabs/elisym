@@ -76,4 +76,115 @@ describe('the deploy checks', () => {
       'no redirect /storefront.html -> /',
     ]);
   });
+
+  const STOREFRONT_RULE = '/s/(.*)';
+  /** The real vercel.json with the header rules changed by `change`. */
+  function withHeaders(change: (rules: HeaderRule[]) => HeaderRule[]) {
+    const config = vercel();
+    return { ...config, headers: change(config.headers) };
+  }
+  interface HeaderRule {
+    source: string;
+    headers: { key: string; value: string }[];
+  }
+  const cspOf = (rules: HeaderRule[], source: string) =>
+    rules.find((rule) => rule.source === source)?.headers[0]?.value ?? '';
+  const withCsp = (rules: HeaderRule[], source: string, value: string) =>
+    rules.map((rule) =>
+      rule.source === source
+        ? { ...rule, headers: [{ key: 'Content-Security-Policy', value }] }
+        : rule,
+    );
+
+  it('fail a directive the storefront CSP does not expect, or one set twice (F1)', () => {
+    const appended = withHeaders((rules) =>
+      withCsp(
+        rules,
+        STOREFRONT_RULE,
+        `${cspOf(rules, STOREFRONT_RULE)}; script-src-elem https: 'unsafe-inline'; frame-src *`,
+      ),
+    );
+    expect(problems(appended)).toEqual([
+      'script-src-elem on /s/(.*) is not allowed',
+      'frame-src on /s/(.*) is not allowed',
+    ]);
+    // A browser takes the first of a repeated directive: a widening one first is not hidden.
+    const repeated = withHeaders((rules) =>
+      withCsp(rules, STOREFRONT_RULE, `script-src *; ${cspOf(rules, STOREFRONT_RULE)}`),
+    );
+    expect(problems(repeated)).toEqual([
+      'script-src on /s/(.*) is set more than once',
+      `script-src on /s/(.*) is "*", must be "'self'"`,
+    ]);
+    const landing = withHeaders((rules) =>
+      withCsp(rules, '/((?!s/).*)', `${cspOf(rules, '/((?!s/).*)')}; worker-src *`),
+    );
+    expect(problems(landing)).toEqual(['worker-src on /((?!s/).*) is not allowed']);
+  });
+
+  it('fail any other rule that sets a CSP, and a second rule or CSP for the two (F1)', () => {
+    const extra = (source: string, key = 'Content-Security-Policy') =>
+      withHeaders((rules) => [...rules, { source, headers: [{ key, value: 'default-src *' }] }]);
+    const only = 'only /((?!s/).*) and /s/(.*) may set one';
+    expect(problems(extra('/s/:path*'))).toEqual([`a CSP on /s/:path*: ${only}`]);
+    expect(problems(extra('/(.*)', 'content-security-policy'))).toEqual([
+      `a CSP on /(.*): ${only}`,
+    ]);
+    expect(problems(extra(STOREFRONT_RULE))).toEqual([
+      '2 header rules for /s/(.*), must be one',
+      '2 CSPs on /s/(.*), must be one',
+    ]);
+    const twoInOne = withHeaders((rules) =>
+      rules.map((rule) =>
+        rule.source === STOREFRONT_RULE
+          ? {
+              ...rule,
+              headers: [...rule.headers, { key: 'Content-Security-Policy', value: 'img-src *' }],
+            }
+          : rule,
+      ),
+    );
+    expect(problems(twoInOne)).toEqual(['2 CSPs on /s/(.*), must be one']);
+    // A rule for the same paths that sets no CSP is still a second rule for them.
+    expect(
+      problems(
+        withHeaders((rules) => [
+          ...rules,
+          { source: STOREFRONT_RULE, headers: [{ key: 'X-Frame-Options', value: 'DENY' }] },
+        ]),
+      ),
+    ).toEqual(['2 header rules for /s/(.*), must be one']);
+  });
+
+  it('fail a storefront CSP that is missing, or without object-src', () => {
+    const missing = withHeaders((rules) =>
+      rules.map((rule) => (rule.source === STOREFRONT_RULE ? { ...rule, headers: [] } : rule)),
+    );
+    expect(problems(missing)).toEqual(['no Content-Security-Policy on /s/(.*)']);
+    const swapped = JSON.parse(
+      JSON.stringify(vercel()).replace(
+        "form-action 'none'; base-uri 'none'; object-src 'none'",
+        "form-action 'none'; base-uri 'none'",
+      ),
+    );
+    expect(problems(swapped)).toEqual([`object-src on /s/(.*) is "(missing)", must be "'none'"`]);
+  });
+
+  it('fail a missing /storefront redirect, and a rewrite to anywhere but the shell', () => {
+    const config = vercel();
+    expect(
+      problems({
+        ...config,
+        redirects: config.redirects.filter(
+          (rule: { source: string }) => rule.source !== '/storefront',
+        ),
+      }),
+    ).toEqual(['no redirect /storefront -> /']);
+    expect(
+      problems({
+        ...config,
+        rewrites: [{ source: '/s/:path*', destination: '/index.html' }],
+      }),
+    ).toEqual(['no rewrite /s/:path* -> /storefront.html']);
+  });
 });

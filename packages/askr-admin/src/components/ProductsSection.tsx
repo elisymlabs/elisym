@@ -54,6 +54,11 @@ function byId(items: readonly CatalogItemInput[]): CatalogItemInput[] {
   return [...items].sort((left, right) => left.d.localeCompare(right.d));
 }
 
+function withoutFieldNames(item: CatalogItemInput): CatalogItemInput {
+  const { fieldNames: _fieldNames, ...rest } = item;
+  return rest;
+}
+
 function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
@@ -348,6 +353,42 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     return queue.subscribe(() => look(true));
   }, [queue]);
 
+  const storeActive = view.status === 'active';
+  /**
+   * The store's fields, for the editor's strict controls (4.3). Until they are read, no editor
+   * opens: without them a strict field would show as plain attributes, and a save could cut its
+   * values past the 30th tag (R2).
+   */
+  const [schema, setSchema] = useState<{ fields: FieldDefinition[]; hash: string }>();
+  const [schemaFailed, setSchemaFailed] = useState(false);
+  const [schemaTry, setSchemaTry] = useState(0);
+  const storefrontApi = deps.storefront;
+  useEffect(() => {
+    if (storefrontApi === undefined || !storeActive || !isAdminSource) {
+      return;
+    }
+    let live = true;
+    setSchemaFailed(false);
+    storefrontApi.schema().then(
+      (read) => {
+        if (live) {
+          setSchema({ fields: read.schema.fields, hash: read.hash });
+        }
+      },
+      () => {
+        if (live) {
+          setSchemaFailed(true);
+        }
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [storefrontApi, storeActive, isAdminSource, schemaTry]);
+  const schemaFields = schema?.fields;
+  /** Editing waits for the schema; a session without the storefront API never reads one. */
+  const schemaReady = storefrontApi === undefined || schema !== undefined;
+
   if (!isAdminSource) {
     return (
       <Section title="Products">
@@ -411,7 +452,11 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
       return;
     }
     const before = products?.find((existing) => existing.d === item.d);
-    if (before !== undefined && changesOf([before], [item]).items.length === 0) {
+    // The schema's field names only tell the server which tags are fields: not a change.
+    if (
+      before !== undefined &&
+      changesOf([withoutFieldNames(before)], [withoutFieldNames(item)]).items.length === 0
+    ) {
       // A failure shown for this editor goes with it, so it does not reopen later.
       if (editing.entryId !== undefined) {
         queue?.dismiss(editing.entryId);
@@ -432,27 +477,6 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     );
     await queued.done;
   };
-
-  /** The store's fields, for the editor's strict controls (4.3); unread: plain attributes only. */
-  const [schemaFields, setSchemaFields] = useState<FieldDefinition[]>();
-  const storefrontApi = deps.storefront;
-  useEffect(() => {
-    if (storefrontApi === undefined || !active) {
-      return;
-    }
-    let live = true;
-    storefrontApi.schema().then(
-      (read) => {
-        if (live) {
-          setSchemaFields(read.schema.fields);
-        }
-      },
-      () => undefined,
-    );
-    return () => {
-      live = false;
-    };
-  }, [storefrontApi, active]);
 
   /** The quick availability switch (8): the product as it is, with only its visibility changed. */
   const setAvailability = (d: string, visibility: Visibility) => {
@@ -785,20 +809,40 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
       )}
       {notice === '' ? null : <Notice tone="success">{notice}</Notice>}
       {error === '' ? null : <Notice tone="error">{error}</Notice>}
+      {!schemaFailed && !schemaReady && active ? (
+        <p className="text-14 text-text-2" role="status">
+          Reading your store&apos;s fields: products can be edited in a moment.
+        </p>
+      ) : null}
+      {schemaFailed && !schemaReady && active ? (
+        <Notice tone="error">
+          Your store&apos;s fields could not be read, so products cannot be edited yet: without them
+          safety data could be cut.{' '}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => setSchemaTry((count) => count + 1)}
+          >
+            Retry
+          </button>
+        </Notice>
+      ) : null}
       {storefrontApi === undefined ||
+      schemaFields === undefined ||
       products === undefined ||
       !active ||
       config?.source.kind !== 'admin' ? null : (
         <ImportPanel
           storefront={storefrontApi}
+          store={view.owner}
           products={products}
-          schemaFields={schemaFields ?? []}
+          schemaFields={schemaFields}
           onApplied={() => void read()}
         />
       )}
-      {products === undefined || editing === undefined || !active ? null : (
+      {products === undefined || editing === undefined || !active || !schemaReady ? null : (
         <ProductEditor
-          key={editing.mode === 'edit' ? editing.item.d : 'new'}
+          key={`${editing.mode === 'edit' ? editing.item.d : 'new'}:${schema?.hash ?? ''}`}
           initial={editing.mode === 'edit' ? editing.item : undefined}
           {...(editing.mode === 'new' && editing.draft !== undefined
             ? { draft: editing.draft }
@@ -831,7 +875,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
               type="button"
               className="btn btn-primary"
               ref={addButton}
-              disabled={locked}
+              disabled={locked || !schemaReady}
               onClick={() => openEditor({ mode: 'new' })}
             >
               Add a product
@@ -859,7 +903,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
               rows={rows}
               lockedIds={lockedIds}
               locked={locked}
-              editLocked={editorBusy}
+              editLocked={editorBusy || !schemaReady}
               readOnly={!active}
             />
             <p className="border-line text-12 text-text-3 border-t px-20 py-10">

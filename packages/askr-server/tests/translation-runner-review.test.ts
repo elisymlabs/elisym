@@ -1,0 +1,262 @@
+import type { CatalogItem } from '@elisym/askr';
+import {
+  type LlmProvider,
+  StoreCatalog,
+  type TurnRequest,
+  type TurnResponse,
+} from '@elisym/askr-agent';
+import { describe, expect, it } from 'vitest';
+import { JobBudget } from '../src/state/job-budget';
+import { TranslationDirectory } from '../src/state/translations';
+import { type TranslationRunnerDeps, TranslationRunner } from '../src/translations/runner';
+import {
+  DESCRIPTION_TRANSLATED_CHARS,
+  catalogStrings,
+  contentHash,
+  itemStrings,
+} from '../src/translations/strings';
+import { HOLDER, NOW, stateWith, storeRecord, syntheticStore } from './fixtures';
+import { CONFIG_FOR_TESTS, itemFor } from './translation-fixtures';
+
+const PRICE = { input: '1', cachedInput: '0.1', cacheWrite: '1', output: '1' };
+/** 1 000 input and 100 output tokens at 1 USD a million each. */
+const CALL_COST = '0.0011';
+
+type Answer = (
+  asked: Record<string, string>,
+  request: TurnRequest,
+) => Promise<Partial<TurnResponse>> | Partial<TurnResponse>;
+
+/** A model that "translates" by putting DE in front, unless `answer` says otherwise. */
+function translator(answer: Answer = () => ({})): LlmProvider & { asked: string[][] } {
+  const asked: string[][] = [];
+  return {
+    model: 'stub',
+    asked,
+    async turn(request) {
+      const block = request.messages[0]?.content[0];
+      const text = block?.type === 'text' ? block.text : '';
+      const sources = JSON.parse(text.slice(text.indexOf('{'))) as Record<string, string>;
+      asked.push(Object.values(sources));
+      return {
+        text: JSON.stringify({
+          translations: Object.fromEntries(
+            Object.entries(sources).map(([id, value]) => [id, `DE ${value}`]),
+          ),
+        }),
+        toolCalls: [],
+        usage: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 100 },
+        stopReason: 'end_turn',
+        ...(await answer(sources, request)),
+      };
+    },
+  };
+}
+
+function catalogOf(items: CatalogItem[]): StoreCatalog {
+  return new StoreCatalog(CONFIG_FOR_TESTS, undefined, items, [], {});
+}
+
+async function setup(items: CatalogItem[], budget = '1') {
+  const store = syntheticStore();
+  const seeded = await stateWith([storeRecord(store)]);
+  await seeded.db.query('update tiers set job_budget_usd = $1', [budget]);
+  await seeded.state.acquireLeases(HOLDER, NOW, 3_600);
+  const translations = new TranslationDirectory(seeded.db);
+  const jobs = new JobBudget(seeded.db);
+  const catalog = catalogOf(items);
+  const runner = (
+    provider: LlmProvider,
+    overrides: Partial<TranslationRunnerDeps> & { maxUsd?: string } = {},
+  ) =>
+    new TranslationRunner({
+      translations,
+      jobs,
+      model: { provider, price: PRICE, maxUsd: overrides.maxUsd ?? '0.5' },
+      catalogFor: () => catalog,
+      languagesFor: async () => ['de'],
+      holder: HOLDER,
+      now: () => NOW,
+      ...overrides,
+    });
+  const job = async () =>
+    (
+      await seeded.db.query<{ status: string; cost: string; lease_holder: string | null }>(
+        'select status, cost, lease_holder from translation_jobs',
+      )
+    )[0];
+  const owner = store.owner;
+  return { seeded, owner, translations, jobs, catalog, runner, job };
+}
+
+const titles = (count: number, prefix = 'Dish') =>
+  Array.from({ length: count }, (_unused, index) => itemFor(`d${index}`, `${prefix} ${index}`, ''));
+
+describe('the translation runner batches (7)', () => {
+  it('asks at most 40 strings a call, then only what is still missing', async () => {
+    const data = await setup(titles(45));
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([40, 5]);
+    expect(new Set([...(provider.asked[0] ?? []), ...(provider.asked[1] ?? [])]).size).toBe(45);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('asks at most 12 000 characters a call', async () => {
+    const long = (index: number) =>
+      itemFor(`l${index}`, `T${index}`, String.fromCharCode(97 + index).repeat(3_998));
+    const data = await setup([long(0), long(1), long(2), long(3)]);
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    const sizes = provider.asked.map((batch) => batch.join('').length);
+    expect(sizes.every((size) => size <= 12_000)).toBe(true);
+    // T0 a… T1 b… T2 c… is 12 000 characters exactly: T3 waits for the next call.
+    expect(provider.asked[0]).toHaveLength(6);
+    expect(provider.asked).toHaveLength(2);
+  });
+
+  it('a dropped language is not translated; a store with no job budget left is not queued', async () => {
+    const data = await setup(titles(2));
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { languagesFor: async () => [] }).tick();
+    expect(provider.asked).toEqual([]);
+    expect((await data.job())?.status).toBe('done');
+    const broke = await setup(titles(2), '0');
+    expect(await broke.runner(provider).enqueueFor(broke.owner)).toEqual([]);
+    const spent = await setup(titles(2), '0.01');
+    await spent.seeded.db.query('insert into job_days (owner, day, spent) values ($1, $2, 0.01)', [
+      spent.owner,
+      Math.floor(NOW / 86_400),
+    ]);
+    expect(await spent.runner(provider).enqueueFor(spent.owner)).toEqual([]);
+  });
+});
+
+describe('the translation runner charges what a call cost (5.8, F1)', () => {
+  it('settles at most the reservation, and stops at its cap', async () => {
+    const data = await setup(titles(45));
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.001' }).tick();
+    expect(provider.asked).toHaveLength(1);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.001');
+    expect(Number((await data.job())?.cost)).toBe(0.001);
+  });
+
+  it('a cut-off answer is charged its price and the job fails', async () => {
+    const data = await setup(titles(2));
+    const provider = translator(() => ({ stopReason: 'max_tokens' }));
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    const job = await data.job();
+    expect([job?.status, Number(job?.cost)]).toEqual(['failed', Number(CALL_COST)]);
+  });
+
+  it('a call whose price is unknown is charged its whole reservation', async () => {
+    const data = await setup(titles(2));
+    const provider = translator(() => {
+      throw new Error('socket hang up');
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.2' }).tick();
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.2');
+    expect((await data.job())?.status).toBe('failed');
+  });
+});
+
+describe('the translation runner and its lease (7, R7, F7)', () => {
+  it('stops before a call once its lease is gone', async () => {
+    const data = await setup(titles(2));
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    const original = data.translations.renew.bind(data.translations);
+    data.translations.renew = async () => false;
+    await data.runner(provider).tick();
+    data.translations.renew = original;
+    expect(provider.asked).toEqual([]);
+  });
+
+  it('renews its lease and moves the reservation deadline while a call runs', async () => {
+    const data = await setup(titles(2));
+    const clock = { now: NOW };
+    const deadlines: number[] = [];
+    const provider = translator(async () => {
+      for (let tick = 0; tick < 4; tick += 1) {
+        clock.now += 30;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const [reservation] = await data.seeded.db.query<{ deadline: number }>(
+          'select deadline from job_reservations',
+        );
+        deadlines.push(Number(reservation?.deadline));
+      }
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { renewMs: 10, now: () => clock.now }).tick();
+    expect(deadlines.at(-1)).toBeGreaterThan(deadlines[0] ?? Number.POSITIVE_INFINITY);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it('a lease lost during a call writes nothing: no translation, no end of the job', async () => {
+    const data = await setup(titles(45));
+    const provider = translator(async () => {
+      await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return {};
+    });
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { renewMs: 10 }).tick();
+    expect(provider.asked).toHaveLength(1);
+    expect(await data.translations.translated(data.owner, 'de')).toEqual(new Set());
+    expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
+    // The call is still charged.
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+  });
+
+  it('a put refused (the lease fenced it out) ends the run', async () => {
+    const data = await setup(titles(45));
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    data.translations.put = async () => false;
+    await data.runner(provider).tick();
+    expect(provider.asked).toHaveLength(1);
+  });
+});
+
+describe('the strings a storefront translates (7)', () => {
+  it('title, summary, the description cut at 4 KiB, and topics', () => {
+    const item = {
+      title: 'Soup',
+      summary: 'Hot',
+      description: 'é'.repeat(DESCRIPTION_TRANSLATED_CHARS + 10),
+      topics: ['Starters', 'Warm'],
+    } as unknown as CatalogItem;
+    const strings = itemStrings(item);
+    expect(strings).toEqual([
+      'Soup',
+      'Hot',
+      'é'.repeat(DESCRIPTION_TRANSLATED_CHARS),
+      'Starters',
+      'Warm',
+    ]);
+    expect(itemStrings({ ...item, description: '', summary: undefined })).toEqual([
+      'Soup',
+      'Starters',
+      'Warm',
+    ]);
+  });
+
+  it('trims each string and skips empty ones, keyed by the hash of the trimmed text', () => {
+    const catalog = {
+      items: new Map([
+        ['a', { title: '  Soup ', description: '   ', topics: [' '] } as unknown as CatalogItem],
+      ]),
+      schema: undefined,
+    } as unknown as StoreCatalog;
+    expect([...catalogStrings(catalog)]).toEqual([[contentHash('Soup'), 'Soup']]);
+  });
+});

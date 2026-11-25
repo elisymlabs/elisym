@@ -2,12 +2,35 @@ import type { StoreConfig } from '@elisym/askr';
 import { useCallback, useEffect, useState } from 'react';
 import { errorMessage } from '../lib/errors';
 import type { StorefrontApi, TranslationString } from '../lib/storefront';
+import type { Tier } from '../lib/types';
 import { Notice } from './Notice';
 import { Section } from './Section';
+import { TranslationRow } from './TranslationRow';
 
 interface Props {
   storefront: StorefrontApi;
   config: StoreConfig | undefined;
+  /** The store's plan: it caps how many languages are translated (Q1). */
+  tier?: Tier | null;
+}
+
+/**
+ * Storefront languages besides the catalog's each plan translates (Q1), as migration `0013` of
+ * `packages/askr-server/src/db/migrations.ts` sets them; the server applies its own number and
+ * ignores the rest. Enterprise is set by the operator: no number here, nothing flagged.
+ */
+const PLAN_LANGUAGES: Readonly<Record<string, number>> = {
+  free: 1,
+  starter: 3,
+  growth: 5,
+  pro: 8,
+  scale: 8,
+};
+
+/** The merchant's own text of a string once a save went through: `null` takes it back. */
+function withOverride(entry: TranslationString, text: string | null): TranslationString {
+  const { override: _override, ...rest } = entry;
+  return text === null ? rest : { ...rest, override: text };
 }
 
 /**
@@ -15,8 +38,13 @@ interface Props {
  * (marked as such until reviewed) and the merchant's own, which always wins and is never
  * replaced. Safety labels are worth a look first.
  */
-export function TranslationsSection({ storefront, config }: Props) {
-  const languages = config?.storefront?.languages.filter((lang) => lang !== config.language) ?? [];
+export function TranslationsSection({ storefront, config, tier }: Props) {
+  const chosen = [
+    ...new Set(config?.storefront?.languages.filter((lang) => lang !== config.language) ?? []),
+  ];
+  const cap = PLAN_LANGUAGES[tier?.name ?? ''];
+  const languages = cap === undefined ? chosen : chosen.slice(0, cap);
+  const beyondPlan = cap === undefined ? [] : chosen.slice(cap);
   const [lang, setLang] = useState(languages[0] ?? '');
   const [strings, setStrings] = useState<TranslationString[]>();
   const [typed, setTyped] = useState<Record<string, string>>({});
@@ -42,15 +70,24 @@ export function TranslationsSection({ storefront, config }: Props) {
     void load();
   }, [load]);
 
-  if (languages.length === 0) {
+  if (chosen.length === 0) {
     return null;
   }
+  /** Only the saved string changes: what is typed in every other one stays. */
   const save = async (entry: TranslationString) => {
     setError('');
-    const text = (typed[entry.hash] ?? '').trim();
+    const trimmed = (typed[entry.hash] ?? '').trim();
+    const text = trimmed === '' ? null : trimmed;
     try {
-      await storefront.setTranslation(lang, entry.hash, text === '' ? null : text);
-      await load();
+      await storefront.setTranslation(lang, entry.hash, text);
+      const saved = withOverride(entry, text);
+      setStrings((current) =>
+        current?.map((candidate) => (candidate.hash === entry.hash ? saved : candidate)),
+      );
+      setTyped((current) => ({
+        ...current,
+        [entry.hash]: saved.override ?? saved.machine ?? '',
+      }));
     } catch (failure) {
       setError(errorMessage(failure));
     }
@@ -58,49 +95,41 @@ export function TranslationsSection({ storefront, config }: Props) {
   return (
     <Section
       title="Translations"
-      description="What visitors see in other languages. Machine translations appear on their own; yours always win."
+      description="What visitors see in other languages. Machine translations appear on their own; yours always win. Approve a machine translation to make it yours."
     >
-      <select
-        className="input w-auto"
-        aria-label="Language"
-        value={lang}
-        onChange={(event) => setLang(event.target.value)}
-      >
-        {languages.map((code) => (
-          <option key={code} value={code}>
-            {code}
-          </option>
-        ))}
-      </select>
+      {beyondPlan.length === 0 ? null : (
+        <Notice tone="warn">
+          Your plan translates {cap} language{cap === 1 ? '' : 's'} besides your catalog&apos;s:{' '}
+          {beyondPlan.join(', ')} {beyondPlan.length === 1 ? 'is' : 'are'} not translated or offered
+          to visitors. Choose a bigger plan, or take {beyondPlan.length === 1 ? 'it' : 'them'} out
+          in Settings.
+        </Notice>
+      )}
+      {languages.length === 0 ? null : (
+        <select
+          className="input w-auto"
+          aria-label="Language"
+          value={lang}
+          onChange={(event) => setLang(event.target.value)}
+        >
+          {languages.map((code) => (
+            <option key={code} value={code}>
+              {code}
+            </option>
+          ))}
+        </select>
+      )}
       {error === '' ? null : <Notice tone="error">{error}</Notice>}
       {strings === undefined ? null : (
         <ul className="flex flex-col gap-8">
           {strings.map((entry) => (
-            <li key={entry.hash} className="flex flex-col gap-4">
-              <span className="text-13">{entry.text}</span>
-              <div className="flex flex-wrap items-center gap-8">
-                <input
-                  className="input grow"
-                  aria-label={`Translation of ${entry.text}`}
-                  value={typed[entry.hash] ?? ''}
-                  placeholder="Not translated yet"
-                  onChange={(event) =>
-                    setTyped((current) => ({ ...current, [entry.hash]: event.target.value }))
-                  }
-                />
-                {entry.override === undefined && entry.machine !== undefined ? (
-                  <span className="text-12 text-text-3">machine translated</span>
-                ) : null}
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={(typed[entry.hash] ?? '') === (entry.override ?? entry.machine ?? '')}
-                  onClick={() => void save(entry)}
-                >
-                  Save
-                </button>
-              </div>
-            </li>
+            <TranslationRow
+              key={entry.hash}
+              entry={entry}
+              typed={typed[entry.hash] ?? ''}
+              onType={(text) => setTyped((current) => ({ ...current, [entry.hash]: text }))}
+              onSave={() => void save(entry)}
+            />
           ))}
         </ul>
       )}

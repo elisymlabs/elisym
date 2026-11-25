@@ -619,6 +619,15 @@ create table translation_overrides (
 );
 `,
   },
+  {
+    id: '0014_slug_history_set_at',
+    sql: `
+-- When a held slug was first set (R3): a store taking it back keeps that time, so a long-used
+-- slug renamed away again is held, not freed. Null on rows from before this column: taken back,
+-- such a slug counts from the take-back.
+alter table slug_history add column slug_set_at bigint;
+`,
+  },
 ];
 
 const LOCK_ID = 7_301_995;

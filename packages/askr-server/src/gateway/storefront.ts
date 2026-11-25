@@ -31,6 +31,8 @@ const REPORTS_PER_IP_PER_HOUR = 5;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const MAX_AGE_SECS = 60;
+/** How long a browser may reuse the answer to a preflight. */
+const PREFLIGHT_MAX_AGE_SECS = 600;
 const MAX_BODY_BYTES = 1024;
 const SLUG_PATH_RE = /^\/v1\/storefront\/([a-z0-9-]{1,64})(?:\/(p\/[^/]+|report))?$/;
 
@@ -59,6 +61,35 @@ const CORS = {
   'access-control-allow-origin': STOREFRONT_ORIGIN,
   vary: 'origin',
 };
+
+/**
+ * The answer to the browser's preflight: the SPA posts its report as JSON, so the browser
+ * asks first. Only the storefront origin, only the route's own method.
+ */
+function preflight(method: 'GET' | 'POST'): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...CORS,
+      'access-control-allow-methods': method,
+      'access-control-allow-headers': 'content-type',
+      'access-control-max-age': String(PREFLIGHT_MAX_AGE_SECS),
+    },
+  });
+}
+
+/** A catalog's items in cursor order: sorted once per loaded catalog, which never changes. */
+const SORTED = new WeakMap<StoreCatalog, CatalogItem[]>();
+
+function sortedItems(catalog: StoreCatalog): CatalogItem[] {
+  const known = SORTED.get(catalog);
+  if (known !== undefined) {
+    return known;
+  }
+  const sorted = [...catalog.items.values()].sort(byD);
+  SORTED.set(catalog, sorted);
+  return sorted;
+}
 
 function json(body: unknown, status: number, cache = false): Response {
   return new Response(JSON.stringify(body), {
@@ -220,7 +251,8 @@ function product(catalog: StoreCatalog, item: CatalogItem, translate: Translate 
     links: item.links.slice(0, MAX_PRODUCT_LINKS),
     attrs: catalog.viewOf(item).freeAttrs,
   };
-  const room = STOREFRONT_PRODUCT_BYTES - bytesOf(body);
+  // Room for the description, the `truncated` flag a cut adds counted in.
+  const room = STOREFRONT_PRODUCT_BYTES - bytesOf({ ...body, truncated: true });
   if (room <= 2) {
     return { ...body, truncated: description.length > 0 };
   }
@@ -314,7 +346,7 @@ export function createStorefrontApi(
     languages: readonly string[],
   ): Promise<Response> => {
     const cursor = url.searchParams.get('cursor') ?? '';
-    const sorted = [...catalog.items.values()].sort(byD);
+    const sorted = sortedItems(catalog);
     const after = sorted.filter((item) => item.d > cursor);
     const schemaFields = deps.sideFor(record.owner)?.schema.schema.fields ?? [];
     const candidates = after.slice(0, STOREFRONT_PAGE_ITEMS);
@@ -354,6 +386,9 @@ export function createStorefrontApi(
     const [, slug = '', rest] = match;
     const method = request.method;
     const isReport = rest === 'report';
+    if (method === 'OPTIONS') {
+      return preflight(isReport ? 'POST' : 'GET');
+    }
     if (isReport ? method !== 'POST' : method !== 'GET') {
       return json({ error: 'not_found' }, 404);
     }

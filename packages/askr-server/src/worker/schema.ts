@@ -2,13 +2,15 @@ import { createHash } from 'node:crypto';
 import {
   type EffectiveFieldSchema,
   FIELD_SCHEMA_D_TAG,
+  type FieldSchema,
   KIND_FIELD_SCHEMA,
+  LIMITS,
   canonicalFieldSchema,
   effectiveFieldSchema,
   parseFieldSchema,
 } from '@elisym/askr';
-import { newestDeletion, newestSigned } from '@elisym/commerce';
-import type { NostrEvent } from 'nostr-tools';
+import { KIND_DELETION, newestDeletion, newestSigned } from '@elisym/commerce';
+import type { Filter, NostrEvent } from 'nostr-tools';
 import { verifyEvent } from 'nostr-tools/pure';
 
 /** What the database remembers about a store's schema (4.1): read before a catalog is built. */
@@ -93,4 +95,73 @@ export function readSchema(
     ...(accepted === undefined ? {} : { accepted }),
     newStrictNames,
   };
+}
+
+/** The relay reads of a key's schema and of its deletions (4.1). */
+export function schemaFilters(catalogKey: string): Filter[] {
+  return [
+    { kinds: [KIND_FIELD_SCHEMA], authors: [catalogKey], '#d': [FIELD_SCHEMA_D_TAG] },
+    { kinds: [KIND_DELETION], authors: [catalogKey], '#a': [schemaAddress(catalogKey)] },
+  ];
+}
+
+/**
+ * The time a new schema of `catalogKey` must be dated after (4.1): its newest schema or deletion
+ * on the relay, and the last valid one stored. One dated at or before it would read as older than
+ * the accepted one, or as deleted, and be lost. Undefined: the key has written none.
+ */
+export function schemaDatedAt(
+  events: readonly NostrEvent[],
+  catalogKey: string,
+  stored: StoredSchema,
+  now: number,
+): number | undefined {
+  const times = [
+    newestSigned(events, KIND_FIELD_SCHEMA, catalogKey, now, FIELD_SCHEMA_D_TAG)?.created_at,
+    newestDeletion(events, schemaAddress(catalogKey), catalogKey, now)?.created_at,
+    stored.lastValid?.catalogKey === catalogKey ? stored.lastValid.event.created_at : undefined,
+  ].filter((time): time is number => time !== undefined);
+  return times.length === 0 ? undefined : Math.max(...times);
+}
+
+interface RetiringField {
+  name: string;
+  values: readonly { id: string }[];
+  retired: string[];
+}
+
+/**
+ * A new schema's fields with the current schema's value ids kept out of reuse (4.1): a value id
+ * the current field has and the new one drops is retired, and a retired id stays retired, so an
+ * old id never comes back with a new meaning. Issues: a retired id dropped from `retired`, or more
+ * retired ids than a field holds. A field the new schema deletes takes nothing along (4.5).
+ */
+export function keepRetired<Field extends RetiringField>(
+  current: FieldSchema,
+  fields: readonly Field[],
+): { fields: Field[] } | { issues: string[] } {
+  const currentByName = new Map(current.fields.map((field) => [field.name, field]));
+  const issues: string[] = [];
+  const kept = fields.map((field) => {
+    const before = currentByName.get(field.name);
+    if (before === undefined) {
+      return field;
+    }
+    const dropped = before.retired.filter((id) => !field.retired.includes(id));
+    if (dropped.length > 0) {
+      issues.push(
+        `${field.name}: retired value ids stay retired, never used again: ${dropped.join(', ')}`,
+      );
+    }
+    const ids = new Set(field.values.map((value) => value.id));
+    const removed = before.values
+      .map((value) => value.id)
+      .filter((id) => !ids.has(id) && !field.retired.includes(id));
+    const retired = [...field.retired, ...removed];
+    if (retired.length > LIMITS.MAX_RETIRED_VALUES) {
+      issues.push(`${field.name}: at most ${LIMITS.MAX_RETIRED_VALUES} retired value ids`);
+    }
+    return removed.length === 0 ? field : { ...field, retired };
+  });
+  return issues.length > 0 ? { issues } : { fields: kept };
 }

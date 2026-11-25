@@ -1,32 +1,68 @@
-import { STRINGS } from '@elisym/askr-widget';
+import type { CatalogVariant } from '@elisym/askr';
+import { STRINGS, pickState } from '@elisym/askr-widget';
+import { useState } from 'react';
 import type { Product } from './api';
 import { Description } from './Description';
 import { FieldLines } from './FieldLines';
-import { priceText } from './price';
+import { OptionSelect } from './OptionSelect';
+import { amountText, priceText } from './price';
+import type { StorefrontStrings } from './strings';
 
 interface Props {
   product: Product;
   strictNote: string | null;
+  strings: StorefrontStrings;
   onBack: () => void;
-  /** "Add to my list" (6); absent when the store hands off to product pages. */
-  onAdd?: (product: Product) => void;
+  /** "Add to my list" (6), with the picked variant; absent when the store hands off to pages. */
+  onAdd?: (product: Product, variant: CatalogVariant | undefined) => void;
 }
 
-function hostOf(url: string): string {
+interface ShownLink {
+  url: string;
+  host: string;
+}
+
+/** An https link with the host it leads to, shown next to it (2.6); anything else is dropped. */
+function shownLink(url: string): ShownLink | undefined {
   try {
-    return new URL(url).host;
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' ? { url: parsed.href, host: parsed.host } : undefined;
   } catch {
-    return url;
+    return undefined;
   }
 }
 
-/** One product (2.2): photos, price, description, fields, variants and the store's action. */
-export function ProductView({ product, strictNote, onBack, onAdd }: Props) {
+/**
+ * One product (2.2): photos, price, description, fields, options to pick a variant by, the
+ * variants, the store's action and its other links, each with its host.
+ */
+export function ProductView({ product, strictNote, strings, onBack, onAdd }: Props) {
+  const [pick, setPick] = useState<Readonly<Record<string, string>>>({});
+  const state = pickState(product, pick);
+  const { currency, frequency } = product.price;
+  const price =
+    state.variant === undefined
+      ? product.price
+      : {
+          amount: state.variant.price,
+          currency,
+          ...(frequency === undefined ? {} : { frequency }),
+        };
+  const page = product.page === undefined ? undefined : shownLink(product.page);
+  const links = product.links
+    .filter((link) => link !== product.page)
+    .map(shownLink)
+    .filter((link) => link !== undefined);
+  const choose = (name: string, value: string) =>
+    setPick((current) => {
+      const rest = Object.fromEntries(Object.entries(current).filter(([key]) => key !== name));
+      return value === '' ? rest : { ...rest, [name]: value };
+    });
   return (
     <article className="flex flex-col gap-16">
       <div>
         <button type="button" className="sf-btn" onClick={onBack}>
-          Back
+          {strings.back}
         </button>
       </div>
       <h1 className="text-24 font-semibold">{product.title}</h1>
@@ -43,7 +79,7 @@ export function ProductView({ product, strictNote, onBack, onAdd }: Props) {
           ))}
         </div>
       )}
-      <p className="text-18 font-semibold">{priceText(product.price)}</p>
+      <p className="text-18 font-semibold">{priceText(price)}</p>
       {product.visibility === 'sold-out' ? <p className="text-text-2">{STRINGS.soldOut}</p> : null}
       {product.visibility === 'pre-order' ? (
         <p className="text-text-2">{STRINGS.preOrder}</p>
@@ -55,28 +91,57 @@ export function ProductView({ product, strictNote, onBack, onAdd }: Props) {
       />
       {product.summary === undefined ? null : <p className="text-15">{product.summary}</p>}
       <Description text={product.description} />
+      {state.selectors.length === 0 ? null : (
+        <div className="flex flex-wrap gap-12">
+          {state.selectors.map((selector) => (
+            <OptionSelect
+              key={selector.name}
+              name={selector.name}
+              values={selector.values}
+              value={pick[selector.name] ?? ''}
+              onChange={(value) => choose(selector.name, value)}
+            />
+          ))}
+        </div>
+      )}
       {product.variants.length === 0 ? null : (
         <ul className="text-14 flex flex-col gap-4">
           {product.variants.map((variant) => (
             <li key={variant.id}>
-              {variant.values.join(', ')}: {variant.price} {product.price.currency}
+              {variant.values.join(', ')}: {amountText(variant.price, currency)}
               {variant.available ? '' : ` (${STRINGS.soldOut})`}
             </li>
           ))}
         </ul>
       )}
       <div className="flex flex-wrap gap-8">
-        {onAdd === undefined || product.visibility === 'sold-out' ? null : (
-          <button type="button" className="sf-btn sf-btn-primary" onClick={() => onAdd(product)}>
+        {onAdd === undefined || state.soldOut ? null : (
+          <button
+            type="button"
+            className="sf-btn sf-btn-primary"
+            disabled={!state.complete}
+            onClick={() => onAdd(product, state.variant)}
+          >
             {STRINGS.addToList}
           </button>
         )}
-        {product.page === undefined ? null : (
-          <a className="sf-btn" href={product.page} target="_blank" rel="noopener noreferrer">
-            {STRINGS.viewProduct} ({hostOf(product.page)})
+        {page === undefined ? null : (
+          <a className="sf-btn" href={page.url} target="_blank" rel="noopener noreferrer">
+            {`${strings.viewOn} ${page.host}`}
           </a>
         )}
       </div>
+      {links.length === 0 ? null : (
+        <ul className="text-14 flex flex-col gap-4">
+          {links.map((link) => (
+            <li key={link.url}>
+              <a href={link.url} target="_blank" rel="noopener noreferrer" className="underline">
+                {`${strings.viewOn} ${link.host}`}
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
     </article>
   );
 }

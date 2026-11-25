@@ -46,6 +46,7 @@ const accept = (input: {
   language?: string;
   sourceRef?: SourceRef;
   field?: FieldDefinition;
+  title?: string;
 }) =>
   autoAcceptStrict({
     field: input.field ?? ALLERGENS,
@@ -53,6 +54,9 @@ const accept = (input: {
     evidence: input.evidence,
     sourceText: input.sourceText,
     sourceRef: input.sourceRef ?? ROW,
+    // The row's first word stands for the item's title unless the test names one.
+    title: input.title ?? /^[\p{L}\p{N}]+/u.exec(input.sourceText ?? '')?.[0] ?? '',
+    otherTitles: [],
     language: input.language ?? 'en',
   });
 

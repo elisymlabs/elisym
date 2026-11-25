@@ -2,6 +2,7 @@ import {
   ASKR_RELAYS,
   CONNECTOR_PLATFORMS,
   type CatalogItemInput,
+  type CatalogAttr,
   CatalogItemInputSchema,
   DraftItemSchema,
   FieldSchemaInputSchema,
@@ -20,6 +21,7 @@ import {
   decryptPrivateConfig,
   type ImportAction,
   importItemD,
+  LostStrictFieldError,
   mergeDraftItem,
   parseConfig,
   planImport,
@@ -41,7 +43,8 @@ import { SYNC_HOLD_SECS, SYNC_RENEW_MS } from '../constants';
 import type { GatewayRequest } from '../gateway/gateway';
 import { BINARY_PATHS } from '../gateway/http';
 import { WindowLimiter, ipKey } from '../gateway/limits';
-import { type MediaDirectory, encodeMedia } from '../media/media';
+import { catalogListings } from '../imports/listings';
+import type { EncodedMedia, MediaDirectory } from '../media/media';
 import { MAX_PENDING_UPLOAD_BYTES, sniffUpload } from '../media/uploads';
 import type { BlobStore } from '../state/blobs';
 import { budgetReached } from '../state/budget';
@@ -53,6 +56,7 @@ import type { TranslationDirectory } from '../state/translations';
 import type { StoreRecord } from '../state/types';
 import { catalogStrings } from '../translations/strings';
 import type { StoreSide } from '../worker/catalog-loader';
+import { keepRetired, readSchema, schemaDatedAt, schemaFilters } from '../worker/schema';
 import { AUTH_WINDOW_SECS, checkNip98 } from './nip98';
 
 export const ADMIN_PREFIX = '/v1/admin/';
@@ -126,6 +130,19 @@ const CatalogRequestSchema = z.object({
   mode: z.enum(['replace', 'upsert']).optional(),
   hide: z.array(z.string().regex(D_TAG_RE)).max(MAX_HIDE).optional(),
 });
+
+/** An item with the server's field names (4.2), or none: a client's own list is never taken. */
+function withFieldNames(item: unknown, fieldNames: string[] | undefined): unknown {
+  if (typeof item !== 'object' || item === null) {
+    return item;
+  }
+  const record: Record<string, unknown> = { ...item };
+  delete record.fieldNames;
+  if (fieldNames !== undefined) {
+    record.fieldNames = fieldNames;
+  }
+  return record;
+}
 
 /**
  * Every product ID K lists on the relay, hidden ones included (a replace
@@ -203,6 +220,8 @@ export interface StorefrontAccess {
   /** A loaded store's catalog: what uses a media file (5.6). */
   catalogFor: (owner: string) => StoreCatalog | undefined;
   media: MediaDirectory;
+  /** Re-encode an uploaded image in the parser child (5.6, 5.7); undefined: not an image. */
+  encodeMedia: (bytes: Uint8Array) => Promise<EncodedMedia | undefined>;
   blobs: BlobStore;
   imports: ImportDirectory;
   translations: TranslationDirectory;
@@ -230,8 +249,6 @@ const OverrideRequestSchema = z.object({
   text: z.string().min(1).max(LIMITS.DESCRIPTION_CHARS).nullable(),
 });
 const IMPORT_PATH_RE = /^\/v1\/admin\/imports\/([0-9a-f]{24})(?:\/(apply|discard))?$/;
-/** Imports waiting or running on every instance before new ones wait (R11). */
-const MAX_QUEUED_IMPORTS = 20;
 const ImportRequestSchema = z.object({
   uploads: z
     .array(z.string().regex(/^[0-9a-f]{32}$/))
@@ -674,33 +691,79 @@ export function createAdminApi(
     return json({ ...(await view(current)), activation }, 200);
   };
 
-  const catalog = async (store: StoreRecord, body: string): Promise<Response> => {
+  /**
+   * Items with `preservedSource` set to the `rawAttrs` of the listing being republished as the
+   * server reads it (none for a new product): the loaded catalog's, else, for a product it does
+   * not hold (hidden, expired, another currency), the relay's, read once and only when needed.
+   */
+  const withServedSources = async (store: StoreRecord, given: unknown[]): Promise<unknown[]> => {
+    const served = deps.storefront?.catalogFor(store.owner);
+    let relay: Map<string, CatalogAttr[]> | undefined;
+    const sourceOf = async (d: unknown): Promise<CatalogAttr[]> => {
+      if (typeof d !== 'string') {
+        return [];
+      }
+      const loaded = served?.items.get(d);
+      if (loaded !== undefined) {
+        return loaded.rawAttrs;
+      }
+      if (relay === undefined) {
+        const listings = await catalogListings(deps.syncClient, store.catalogKey);
+        relay = new Map(
+          [...listings.items].map(([listed, item]) => [listed, item.rawAttrs] as const),
+        );
+      }
+      return relay.get(d) ?? [];
+    };
+    const sourced: unknown[] = [];
+    for (const item of given) {
+      if (typeof item !== 'object' || item === null) {
+        sourced.push(item);
+        continue;
+      }
+      const record: Record<string, unknown> = { ...item };
+      delete record.preservedSource;
+      if (Array.isArray(record.preservedAttrs) && record.preservedAttrs.length > 0) {
+        record.preservedSource = await sourceOf(record.d);
+      }
+      sourced.push(record);
+    }
+    return sourced;
+  };
+
+  /** `onEnd`: told how a started sync ended (an import closes its draft once it is done). */
+  const catalog = async (
+    store: StoreRecord,
+    body: string,
+    onEnd?: (state: 'done' | 'failed') => Promise<void>,
+  ): Promise<Response> => {
     const parsed = CatalogRequestSchema.safeParse(parseJson(body));
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
     }
     // A loaded store's schema (4.2): its field names lift the free-attr cap, and every value
-    // must read back as stated. Not loaded yet: the protocol's own checks only.
+    // must read back as stated. Not loaded yet: the protocol's own checks only. The names and the
+    // listing preserved attrs come from are the server's, never the client's: a client list
+    // could lift the cap, or pass made-up tags off as preserved ones.
     const schema = deps.storefront?.sideFor(store.owner)?.schema.schema;
     const fieldNames = schema?.fields.map((field) => field.name);
-    const given: unknown[] = parsed.data.items;
+    let given: unknown[];
+    try {
+      given = await withServedSources(store, parsed.data.items);
+    } catch {
+      return json({ error: 'not_ready' }, 503);
+    }
     const items = z
       .array(CatalogItemInputSchema)
-      .safeParse(
-        fieldNames === undefined
-          ? given
-          : given.map((item) =>
-              typeof item === 'object' && item !== null && !('fieldNames' in item)
-                ? { ...item, fieldNames }
-                : item,
-            ),
-      );
+      .safeParse(given.map((item) => withFieldNames(item, fieldNames)));
     if (!items.success) {
       return json({ error: 'invalid_items', issues: items.error.issues.slice(0, 20) }, 400);
     }
     if (schema !== undefined) {
       const problems = items.data.flatMap((item) =>
-        attrProblems(schema, item.attrs).map((problem) => `${item.d}: ${problem}`),
+        attrProblems(schema, [...item.attrs, ...(item.preservedAttrs ?? [])]).map(
+          (problem) => `${item.d}: ${problem}`,
+        ),
       );
       if (problems.length > 0) {
         return json({ error: 'invalid_values', problems: problems.slice(0, 20) }, 400);
@@ -718,7 +781,7 @@ export function createAdminApi(
     const dryRun = parsed.data.dryRun === true;
     const change = upsert ? { mode: 'upsert' as const, hide } : {};
     const started = await withSyncGuard(store.owner, (holder, release) =>
-      startSync(store, items.data, change, dryRun, holder, release),
+      startSync(store, items.data, change, dryRun, holder, release, onEnd),
     );
     return started ?? json({ error: 'sync_running' }, 409);
   };
@@ -765,6 +828,7 @@ export function createAdminApi(
     dryRun: boolean,
     holder: string,
     release: (ended?: CatalogSyncEnd) => Promise<void>,
+    onEnd?: (state: 'done' | 'failed') => Promise<void>,
   ): Promise<Response> => {
     const refused = await overTier(store, items, change);
     if (refused !== undefined) {
@@ -796,8 +860,14 @@ export function createAdminApi(
     await deps.directory.startCatalogSync(store.owner, holder, syncId, diff, now());
     void syncCatalog(options)
       .then(
-        (done) => release({ state: 'done', diff: done }),
-        (error: unknown) => release({ state: 'failed', diff, error: errorText(error) }),
+        async (done) => {
+          await release({ state: 'done', diff: done });
+          await onEnd?.('done');
+        },
+        async (error: unknown) => {
+          await release({ state: 'failed', diff, error: errorText(error) });
+          await onEnd?.('failed');
+        },
       )
       .catch((error: unknown) => log(`catalog sync status not saved: ${errorText(error)}`));
     return json({ diff, started: true, syncId }, 202);
@@ -956,13 +1026,24 @@ export function createAdminApi(
     const deleted = MEDIA_PATH_RE.exec(pathname);
     if (method === 'DELETE' && deleted !== null) {
       const [, sha256 = ''] = deleted;
+      // Whether anything uses it is known only with the config loaded and every product K
+      // lists read, hidden and other-currency ones included: else nothing is removed.
       const catalog = storefront.catalogFor(owner);
+      if (catalog === undefined) {
+        return json({ error: 'not_ready' }, 503);
+      }
+      let listings: Awaited<ReturnType<typeof catalogListings>>;
+      try {
+        listings = await catalogListings(deps.syncClient, store.catalogKey);
+      } catch {
+        return json({ error: 'not_ready' }, 503);
+      }
       const publicId = await storefront.media.existingPublicId(owner);
       const url = publicId === undefined ? '' : storefront.media.urlOf(publicId, sha256);
-      const products = [...(catalog?.items.values() ?? [])]
+      const products = [...listings.items.values()]
         .filter((item) => item.images.includes(url))
         .map((item) => item.d);
-      const logo = catalog?.config.storefront?.logo === sha256;
+      const logo = catalog.config.storefront?.logo === sha256;
       if (products.length > 0 || logo) {
         return json({ error: 'media_in_use', products: products.slice(0, 50), logo }, 409);
       }
@@ -979,7 +1060,7 @@ export function createAdminApi(
       if (!mediaPerStore.hit(owner, now() * 1000)) {
         return json({ error: 'rate_limited' }, 429);
       }
-      const encoded = await encodeMedia(bytes);
+      const encoded = await storefront.encodeMedia(bytes);
       if (encoded === undefined) {
         return json({ error: 'not_an_image' }, 400);
       }
@@ -1035,12 +1116,12 @@ export function createAdminApi(
       if (!parsed.success) {
         return json({ error: 'bad_request' }, 400);
       }
-      if ((await storefront.imports.pendingCount()) >= MAX_QUEUED_IMPORTS) {
-        return json({ error: 'busy' }, 503);
-      }
       const created = await storefront.imports.create(owner, parsed.data.uploads, now());
       if ('refused' in created) {
-        return json({ error: created.refused === 'busy' ? 'busy' : created.refused }, 409);
+        // Every instance's queue full (R11): try again later.
+        return created.refused === 'queue_full'
+          ? json({ error: 'busy' }, 503)
+          : json({ error: created.refused }, 409);
       }
       return json({ id: created.id }, 200);
     }
@@ -1055,13 +1136,20 @@ export function createAdminApi(
     }
     if (method === 'GET' && action === undefined) {
       const draft = DraftSchema.safeParse(view.draft);
-      const plan =
-        draft.success && catalogNow !== undefined
-          ? await planImport(
-              draft.data.rows.map((row) => row.item),
-              [...catalogNow.items.values()],
-            )
-          : [];
+      let plan: ImportAction[] = [];
+      if (draft.success && catalogNow !== undefined) {
+        // Planned against every product K lists, hidden ones included, as Apply merges (5.4).
+        const listings = await catalogListings(deps.syncClient, store.catalogKey).catch(
+          () => undefined,
+        );
+        plan =
+          listings === undefined
+            ? []
+            : await planImport(
+                draft.data.rows.map((row) => row.item),
+                [...listings.items.values()],
+              );
+      }
       return json(
         {
           id: view.id,
@@ -1099,14 +1187,21 @@ export function createAdminApi(
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
     }
-    const existing = [...catalogNow.items.values()];
+    // Every product K lists, hidden and other-currency ones included: a hidden product the draft
+    // names is updated in place (and stays hidden), never republished whole as a new one (5.4).
+    let listings: Awaited<ReturnType<typeof catalogListings>>;
+    try {
+      listings = await catalogListings(deps.syncClient, store.catalogKey);
+    } catch {
+      return json({ error: 'not_ready' }, 503);
+    }
     const planned = await planImport(
       draft.data.rows.map((row) => row.item),
-      existing,
+      [...listings.items.values()],
     );
     const chosen = new Map(parsed.data.rows.map((row) => [row.index, row]));
     const items: CatalogItemInput[] = [];
-    const problems: { index: number; error: string }[] = [];
+    const problems: { index: number; error: string; names?: string[] }[] = [];
     const written = new Set<string>();
     for (const [index, row] of draft.data.rows.entries()) {
       const choice = chosen.get(index);
@@ -1123,9 +1218,7 @@ export function createAdminApi(
               : await importItemD(row.item.title, row.item.topics[0] ?? '', index),
         };
       } else if (choice?.match !== undefined) {
-        action = catalogNow.items.has(choice.match)
-          ? { kind: 'update', d: choice.match }
-          : undefined;
+        action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;
       }
       if (action === undefined) {
         problems.push({ index, error: 'no_such_product' });
@@ -1151,12 +1244,18 @@ export function createAdminApi(
         problems.push({ index, error: 'no_price' });
         continue;
       }
+      if (action.kind === 'new' && listings.items.has(action.d)) {
+        // A new product is never written over one K already lists (it would lose its images).
+        problems.push({ index, error: 'd_taken' });
+        continue;
+      }
       written.add(action.d);
-      items.push(
-        mergeDraftItem({
+      let merged: CatalogItemInput;
+      try {
+        merged = mergeDraftItem({
           draft: row.item,
           action,
-          ...(action.kind === 'update' ? { existing: catalogNow.items.get(action.d) } : {}),
+          ...(action.kind === 'update' ? { existing: listings.items.get(action.d) } : {}),
           currency: catalogNow.config.currency,
           schema: side.schema.schema,
           decisions: {
@@ -1168,26 +1267,38 @@ export function createAdminApi(
               ? {}
               : { conflicts: choice.decisions.conflicts }),
           },
-        }),
-      );
+        });
+      } catch (error) {
+        if (error instanceof LostStrictFieldError) {
+          // Part of a strict field was cut from the listing (R2): never republished as if whole.
+          problems.push({ index, error: 'strict_lost', names: error.names });
+          continue;
+        }
+        throw error;
+      }
+      // A hidden product stays hidden: the import changes its data, never its visibility.
+      items.push(listings.hidden.has(action.d) ? { ...merged, visibility: 'hidden' } : merged);
     }
     if (problems.length > 0) {
       return json({ error: 'import_rows', problems: problems.slice(0, 50) }, 400);
     }
     const dryRun = parsed.data.dryRun === true;
     // Upsert by default: items not in the draft stay; "replace the whole catalog" hides them (5.4).
-    const response = await catalog(
+    // The draft is closed (and its text dropped) only once the sync it started has published
+    // everything: a sync that fails, or never starts, leaves it ready to apply again.
+    return catalog(
       store,
       JSON.stringify({
         items,
         ...(parsed.data.replace === true ? {} : { mode: 'upsert' }),
         ...(dryRun ? { dryRun: true } : {}),
       }),
+      async (state) => {
+        if (state === 'done') {
+          await storefront.imports.close(owner, id, 'applied');
+        }
+      },
     );
-    if (response.ok && !dryRun) {
-      await storefront.imports.close(owner, id, 'applied');
-    }
-    return response;
   };
 
   /**
@@ -1227,6 +1338,11 @@ export function createAdminApi(
         },
         200,
       );
+    }
+    // Only a language the store's storefront shows, past the catalog's own (7).
+    const own = catalogNow.config.language;
+    if (lang === own || !(catalogNow.config.storefront?.languages ?? []).includes(lang)) {
+      return json({ error: 'language_not_shown' }, 404);
     }
     const parsed = OverrideRequestSchema.safeParse(parseJson(body));
     if (!parsed.success) {
@@ -1331,10 +1447,38 @@ export function createAdminApi(
         400,
       );
     }
+    // The schema a reader takes now (4.1): its value ids stay out of reuse, and the new one is
+    // dated after it, so a second save in the same second is never read as the older one.
+    const stored = await storefront.directory.storedSchema(store.owner);
+    let events: NostrEvent[];
+    try {
+      const read = await Promise.all(
+        schemaFilters(store.catalogKey).map((filter) => deps.syncClient.query(ASKR_RELAYS, filter)),
+      );
+      events = read.flat();
+    } catch {
+      return json({ error: 'not_ready' }, 503);
+    }
+    const at = now();
+    const current = readSchema(events, store.catalogKey, stored, at).schema;
+    const kept = keepRetired(current, input.data.fields);
+    if ('issues' in kept) {
+      return json(
+        {
+          error: 'bad_schema',
+          issues: kept.issues.map((message) => ({ code: 'custom', path: ['fields'], message })),
+        },
+        400,
+      );
+    }
+    const datedAt = schemaDatedAt(events, store.catalogKey, stored, at);
     let event: NostrEvent;
     try {
       event = finalizeEvent(
-        { ...buildFieldSchemaEvent(input.data), created_at: now() },
+        {
+          ...buildFieldSchemaEvent({ ...input.data, fields: kept.fields }),
+          created_at: datedAt === undefined ? at : Math.max(at, datedAt + 1),
+        },
         store.catalogSecretKey,
       );
       await deps.syncClient.publish(ASKR_RELAYS, event);

@@ -1,4 +1,11 @@
-import type { CatalogItemInput, FieldDefinition, ImportAction } from '@elisym/askr';
+import {
+  type CatalogItemInput,
+  FIELD_VALUE_ALL_LISTED,
+  FIELD_VALUE_NONE,
+  type FieldDefinition,
+  type ImportAction,
+} from '@elisym/askr';
+import { useState } from 'react';
 import type { DraftRow } from '../lib/storefront';
 
 /** The merchant's choices for one row (5.4, 5.5). */
@@ -12,23 +19,52 @@ export interface RowChoice {
 }
 
 interface Props {
+  /** The row's place in the draft: Apply names rows by it. */
+  index: number;
   row: DraftRow;
   plan: ImportAction | undefined;
   choice: RowChoice;
   products: readonly CatalogItemInput[];
   strictFields: readonly FieldDefinition[];
+  /** Why the server refused this row on the last Apply. */
+  problem?: string;
   onChange: (choice: RowChoice) => void;
 }
 
 const LOW_CONFIDENCE = 0.6;
+/** Products a search lists at most: the review stays light with a catalog of thousands. */
+const MATCHES_SHOWN = 8;
 
-const RESERVED = new Set(['none', 'all-listed']);
-
-/** The strict values a product holds now, by field name (for conflicts). */
-function currentValues(product: CatalogItemInput | undefined, name: string): string[] {
+/**
+ * The strict values a product holds now, by field name, as the server compares them (5.4): every
+ * tag of the name, past the 30th too, `none` included, `all-listed` left out.
+ */
+export function currentValues(product: CatalogItemInput | undefined, name: string): string[] {
   return [...(product?.attrs ?? []), ...(product?.preservedAttrs ?? [])]
-    .filter((attr) => attr.name === name && !RESERVED.has(attr.value))
+    .filter((attr) => attr.name === name && attr.value !== FIELD_VALUE_ALL_LISTED)
     .map((attr) => attr.value);
+}
+
+/** Whether Apply meets a conflict for this field, by the server's own rule (`mergeDraftItem`). */
+export function conflictsWith(now: readonly string[], chosen: readonly string[]): boolean {
+  const values = [...new Set(chosen)].filter((value) => value !== FIELD_VALUE_ALL_LISTED);
+  if (values.length === 0 || now.length === 0) {
+    return false;
+  }
+  return !(now.length === values.length && now.every((value) => values.includes(value)));
+}
+
+function matchesOf(products: readonly CatalogItemInput[], query: string): CatalogItemInput[] {
+  const wanted = query.trim().toLowerCase();
+  if (wanted === '') {
+    return [];
+  }
+  return products
+    .filter(
+      (product) =>
+        product.title.toLowerCase().includes(wanted) || product.d.toLowerCase().includes(wanted),
+    )
+    .slice(0, MATCHES_SHOWN);
 }
 
 /**
@@ -36,14 +72,31 @@ function currentValues(product: CatalogItemInput | undefined, name: string): str
  * strict values (accepted by the evidence rule, or waiting for the merchant), a conflict with
  * what the product says now, and the source it was read from.
  */
-export function ImportReviewRow({ row, plan, choice, products, strictFields, onChange }: Props) {
+export function ImportReviewRow({
+  index,
+  row,
+  plan,
+  choice,
+  products,
+  strictFields,
+  problem,
+  onChange,
+}: Props) {
   const { item } = row;
+  const [query, setQuery] = useState('');
   const planned = plan?.kind === 'update' ? plan.d : undefined;
   const target = choice.match === null ? undefined : (choice.match ?? planned);
   const existing = products.find((product) => product.d === target);
   const low = item.confidence !== undefined && item.confidence < LOW_CONFIDENCE;
+  const found = matchesOf(products, query);
+  let becomes = 'A new product';
+  if (target !== undefined) {
+    becomes = `Updates ${existing?.title ?? target}`;
+  }
+  const variantPriced =
+    existing !== undefined && (existing.variants ?? []).length > 0 && item.price !== undefined;
   return (
-    <li className={`card flex flex-col gap-8 ${low ? 'border-warn' : ''}`}>
+    <li className={`card flex flex-col gap-8 ${low || problem !== undefined ? 'border-warn' : ''}`}>
       <div className="flex flex-wrap items-center justify-between gap-8">
         <div className="flex flex-col">
           <span className="text-14 font-semibold">{item.title}</span>
@@ -53,44 +106,82 @@ export function ImportReviewRow({ row, plan, choice, products, strictFields, onC
             {low ? ' · check this one' : ''}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-8">
-          <select
-            className="input w-auto"
-            aria-label={`What ${item.title} becomes`}
-            value={target ?? ''}
-            disabled={choice.skip}
-            onChange={(event) =>
-              onChange({ ...choice, match: event.target.value === '' ? null : event.target.value })
-            }
-          >
-            <option value="">A new product</option>
-            {products.map((product) => (
-              <option key={product.d} value={product.d}>
-                Update {product.title}
-              </option>
-            ))}
-          </select>
-          <label className="text-13 flex items-center gap-6">
-            <input
-              type="checkbox"
-              checked={choice.skip}
-              onChange={(event) => onChange({ ...choice, skip: event.target.checked })}
-            />
-            Skip
-          </label>
-        </div>
+        <label className="text-13 flex items-center gap-6">
+          <input
+            type="checkbox"
+            checked={choice.skip}
+            onChange={(event) => onChange({ ...choice, skip: event.target.checked })}
+          />
+          Skip
+        </label>
       </div>
+      {problem === undefined ? null : (
+        <p className="text-13 text-error" role="alert">
+          {problem}
+        </p>
+      )}
+      <fieldset disabled={choice.skip} className="text-13 flex flex-col gap-6">
+        <div className="flex flex-wrap items-center gap-8">
+          <span className="font-medium">{becomes}</span>
+          {target === undefined ? null : (
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-label={`Make ${item.title} a new product`}
+              onClick={() => onChange({ ...choice, match: null })}
+            >
+              Make it new
+            </button>
+          )}
+          <input
+            className="input w-auto"
+            type="search"
+            aria-label={`Find the product ${item.title} updates`}
+            placeholder="Find a product to update"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </div>
+        {found.length === 0 ? null : (
+          <ul className="flex flex-wrap gap-6">
+            {found.map((product) => (
+              <li key={product.d}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    onChange({ ...choice, match: product.d });
+                    setQuery('');
+                  }}
+                >
+                  Update {product.title} ({product.d})
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {variantPriced ? (
+          <p className="text-text-2">
+            {existing.title} has variants: its price comes from them and stays{' '}
+            {existing.price.amount}, not {item.price}.
+          </p>
+        ) : null}
+      </fieldset>
       {strictFields.map((field) => {
-        const offered = item.attrs.find((attr) => attr.name === field.name)?.values ?? [];
+        const read = item.attrs.find((attr) => attr.name === field.name);
+        const offered = read?.values ?? [];
         if (offered.length === 0) {
           return null;
         }
         const chosen = choice.strictValues[field.name] ?? [];
         const now = currentValues(existing, field.name);
-        const differs =
-          now.length > 0 &&
-          (now.length !== chosen.length || now.some((value) => !chosen.includes(value)));
-        const labelOf = (id: string) => field.values.find((value) => value.id === id)?.label ?? id;
+        const differs = conflictsWith(now, chosen);
+        const labelOf = (id: string) => {
+          if (id === FIELD_VALUE_NONE) {
+            return 'None';
+          }
+          return field.values.find((value) => value.id === id)?.label ?? id;
+        };
         return (
           <fieldset key={field.name} className="flex flex-col gap-4">
             <legend className="text-13 font-semibold">{field.label}</legend>
@@ -118,6 +209,9 @@ export function ImportReviewRow({ row, plan, choice, products, strictFields, onC
                 </label>
               ))}
             </div>
+            {read?.evidence === undefined ? null : (
+              <p className="text-12 text-text-3">Read from: “{read.evidence}”</p>
+            )}
             {field.type === 'multi-enum' && chosen.length > 0 ? (
               <label className="text-13 flex items-center gap-6">
                 <input
@@ -143,7 +237,7 @@ export function ImportReviewRow({ row, plan, choice, products, strictFields, onC
                 <label className="flex items-center gap-4">
                   <input
                     type="radio"
-                    name={`${item.title}-${field.name}`}
+                    name={`conflict-${index}-${field.name}`}
                     checked={(choice.conflicts[field.name] ?? 'keep') === 'keep'}
                     onChange={() =>
                       onChange({
@@ -157,7 +251,7 @@ export function ImportReviewRow({ row, plan, choice, products, strictFields, onC
                 <label className="flex items-center gap-4">
                   <input
                     type="radio"
-                    name={`${item.title}-${field.name}`}
+                    name={`conflict-${index}-${field.name}`}
                     checked={choice.conflicts[field.name] === 'draft'}
                     onChange={() =>
                       onChange({

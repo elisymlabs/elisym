@@ -58,7 +58,7 @@ const STOREFRONT_PAGES = 'https://askr.elisym.network/s/';
  * The schema the server answers, read through the event parser: one bad field is dropped alone,
  * as everywhere else, and sticky strict names without a definition stay unknown (4.1).
  */
-function readSchema(body: unknown): EffectiveFieldSchema | undefined {
+export function readSchema(body: unknown): EffectiveFieldSchema | undefined {
   const schema: unknown =
     typeof body === 'object' && body !== null ? Reflect.get(body, 'schema') : undefined;
   if (typeof schema !== 'object' || schema === null) {

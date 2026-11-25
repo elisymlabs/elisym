@@ -1,5 +1,8 @@
 import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { buildCatalogItemEvent } from '@elisym/askr';
 import type { StoreCatalog } from '@elisym/askr-agent';
+import { KIND_PRODUCT } from '@elisym/commerce';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
@@ -8,15 +11,23 @@ import { KIND_HTTP_AUTH, checkNip98, sha256Hex } from '../src/admin/nip98';
 import { ShopRateLimiter } from '../src/connectors/http';
 import { ConnectorService } from '../src/connectors/service';
 import { MAX_FILE_BODY_BYTES, bodyLimitOf, serveGateway } from '../src/gateway/http';
-import { MEDIA_MAX_SIDE, MediaDirectory, encodeMedia } from '../src/media/media';
+import { MEDIA_MAX_SIDE, MediaDirectory } from '../src/media/media';
 import { ByteLru, MEDIA_CACHE_TTL_MS, createMediaRoute } from '../src/media/route';
 import { UPLOAD_UNUSED_SECS, sniffUpload } from '../src/media/uploads';
+import { ParserPool } from '../src/parser/pool';
 import { BLOB_CHUNK_BYTES, BlobStore } from '../src/state/blobs';
+import { ImportDirectory } from '../src/state/imports';
 import { StorefrontDirectory } from '../src/state/storefront';
+import { TranslationDirectory } from '../src/state/translations';
+import { MemoryRelay } from './connectors/helpers';
 import { HOLDER, NOW, stateWith, storeRecord, syntheticStore } from './fixtures';
 
 const BASE = 'https://api.askr.test';
 const MEDIA_BASE = 'https://media.askr.test';
+const ENTRY = fileURLToPath(new URL('../dist/parser-child.js', import.meta.url));
+/** Media is decoded in the parser child (5.7, N15), as the server does. */
+const encoder = new ParserPool({ entry: ENTRY, requireOomAdjust: false });
+const encodeMedia = (bytes: Uint8Array) => encoder.encodeMedia(bytes);
 
 async function png(width: number, height: number): Promise<Uint8Array> {
   return new Uint8Array(
@@ -327,7 +338,8 @@ describe('media and upload admin routes (5.2, 5.6)', () => {
   async function admin() {
     const data = await setup();
     const catalogs = new Map<string, StoreCatalog>();
-    const client = { query: async () => [], publish: async () => undefined };
+    const relay = new MemoryRelay();
+    const client = relay;
     const api = createAdminApi({
       directory: data.seeded.directory,
       publicBase: BASE,
@@ -346,7 +358,10 @@ describe('media and upload admin routes (5.2, 5.6)', () => {
         reloadStore: () => undefined,
         catalogFor: (owner) => catalogs.get(owner),
         media: data.media,
+        encodeMedia,
         blobs: data.blobs,
+        imports: new ImportDirectory(data.seeded.db),
+        translations: new TranslationDirectory(data.seeded.db),
       },
       now: () => NOW,
     });
@@ -376,7 +391,7 @@ describe('media and upload admin routes (5.2, 5.6)', () => {
       }
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
     };
-    return { ...data, call, catalogs };
+    return { ...data, call, catalogs, relay };
   }
 
   it('takes an image, refuses a body whose hash is not the signed one and what is no image', async () => {
@@ -398,22 +413,59 @@ describe('media and upload admin routes (5.2, 5.6)', () => {
     expect((await call('GET', '/v1/admin/media')).body).toMatchObject({ max: 1 });
   });
 
-  it('refuses to delete an image a product or the logo uses', async () => {
-    const { call, catalogs, store } = await admin();
+  it('refuses to delete an image a product uses, a hidden one included, or the logo', async () => {
+    const { call, catalogs, store, relay } = await admin();
     const added = await call('POST', '/v1/admin/media', await png(32, 32));
     const entry = added.body.entry as { url: string; sha256: string };
-    catalogs.set(store.owner, {
-      items: new Map([['soup', { d: 'soup', images: [entry.url] }]]),
-      config: { storefront: { logo: entry.sha256 } },
-    } as unknown as StoreCatalog);
-    expect((await call('DELETE', `/v1/admin/media/${entry.sha256}`)).body).toEqual({
+    const path = `/v1/admin/media/${entry.sha256}`;
+    // Not loaded yet: whether anything uses it is unknown, so nothing is removed.
+    expect(await call('DELETE', path)).toEqual({ status: 503, body: { error: 'not_ready' } });
+    catalogs.set(store.owner, { items: new Map(), config: {} } as unknown as StoreCatalog);
+    // A product K hid still shows it once shown again: in use, though the catalog skips it.
+    relay.events.push(
+      finalizeEvent(
+        buildCatalogItemEvent({
+          d: 'soup',
+          title: 'Soup',
+          description: '',
+          price: { amount: '5', currency: 'EUR' },
+          images: [entry.url],
+          visibility: 'hidden',
+          createdAt: NOW - 10,
+        }),
+        store.catalogSecret,
+      ),
+    );
+    expect((await call('DELETE', path)).body).toEqual({
       error: 'media_in_use',
       products: ['soup'],
+      logo: false,
+    });
+    // Deleted on the relay (NIP-09): no longer in use by it.
+    relay.events.push(
+      finalizeEvent(
+        {
+          kind: 5,
+          created_at: NOW,
+          tags: [['a', `${KIND_PRODUCT}:${store.catalogKey}:soup`]],
+          content: '',
+        },
+        store.catalogSecret,
+      ),
+    );
+    // The logo alone.
+    catalogs.set(store.owner, {
+      items: new Map(),
+      config: { storefront: { logo: entry.sha256 } },
+    } as unknown as StoreCatalog);
+    expect((await call('DELETE', path)).body).toEqual({
+      error: 'media_in_use',
+      products: [],
       logo: true,
     });
-    catalogs.clear();
-    expect((await call('DELETE', `/v1/admin/media/${entry.sha256}`)).status).toBe(200);
-    expect((await call('DELETE', `/v1/admin/media/${entry.sha256}`)).status).toBe(404);
+    catalogs.set(store.owner, { items: new Map(), config: {} } as unknown as StoreCatalog);
+    expect((await call('DELETE', path)).status).toBe(200);
+    expect((await call('DELETE', path)).status).toBe(404);
   });
 
   it('keeps an import file by its sniffed type, within the pending cap', async () => {

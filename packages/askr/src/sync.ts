@@ -31,8 +31,10 @@ import {
   type FieldSchemaInput,
   attrProblems,
   buildFieldSchemaEvent,
+  FIELD_SCHEMA_VERSION,
   effectiveFieldSchema,
   parseFieldSchema,
+  readFieldSchemaJson,
 } from './events/field-schema';
 import { type PolicyInput, PolicyInputSchema, buildPolicyEvent } from './events/policy';
 
@@ -249,16 +251,24 @@ export async function syncCatalog(options: SyncCatalogOptions): Promise<SyncDiff
   const schemaNames = options.schema?.fields.map((field) => field.name);
   const problems: string[] = [];
   for (const given of options.items) {
+    // Only the schema names the item's attrs use: the effective schema may hold more names
+    // (sticky strict ones it lacks) than a listing takes.
+    const used = new Set((given.attrs ?? []).map((attr) => attr.name));
     const input =
       schemaNames === undefined || given.fieldNames !== undefined
         ? given
-        : { ...given, fieldNames: schemaNames };
-    const { d, attrs } = CatalogItemInputSchema.parse(input);
+        : { ...given, fieldNames: schemaNames.filter((name) => used.has(name)) };
+    const { d, attrs, preservedAttrs } = CatalogItemInputSchema.parse(input);
     if (inputs.has(d)) {
       throw new Error(`Duplicate item d: ${d}`);
     }
     if (options.schema !== undefined) {
-      problems.push(...attrProblems(options.schema, attrs).map((problem) => `${d}: ${problem}`));
+      // Preserved tags are published too: the listing reads them with the rest (4.2).
+      problems.push(
+        ...attrProblems(options.schema, [...attrs, ...(preservedAttrs ?? [])]).map(
+          (problem) => `${d}: ${problem}`,
+        ),
+      );
     }
     inputs.set(d, input);
   }
@@ -430,6 +440,11 @@ export interface StoreSchema {
   source: 'server' | 'relay';
   /** Every name the store holds strict, defined or not (server only; the relay cannot tell). */
   stickyStrictNames: string[];
+  /**
+   * Why the server's schema was not used (relay only): the relay's copy lacks the store's sticky
+   * strict names, so a writer says so (R9).
+   */
+  fallback?: string;
 }
 
 export interface SchemaAccessOptions {
@@ -473,58 +488,81 @@ function isStringArray(value: unknown): value is string[] {
 
 /**
  * The schema the store applies, for a writer to check against (4.2): the server's effective one
- * (sticky strict names included), or, when the server cannot be asked, K's newest 30498 on the
- * relay. `undefined` when the store has no schema anywhere.
+ * (sticky strict names included), or, when the server cannot be asked or its answer cannot be
+ * read, K's newest readable 30498 on the relay, with the reason in `fallback`. `undefined` when
+ * the store has no schema anywhere.
  */
 export async function readStoreSchema(
   options: SchemaAccessOptions,
 ): Promise<StoreSchema | undefined> {
+  let fallback: string;
   try {
     const response = await schemaCall(options, 'GET', '/v1/admin/schema', '');
-    if (response.ok) {
-      const body: unknown = await response.json();
-      const record = typeof body === 'object' && body !== null ? body : {};
-      const schemaEvent = {
-        kind: KIND_FIELD_SCHEMA,
-        tags: [['d', FIELD_SCHEMA_D_TAG]],
-        content: JSON.stringify({ v: 1, ...Reflect.get(record, 'schema') }),
-      };
-      const sticky: unknown = Reflect.get(record, 'stickyStrictNames');
-      const stickyStrictNames = isStringArray(sticky) ? sticky : [];
-      const undefinedNames: unknown = Reflect.get(record, 'undefinedStrict');
-      const undefinedStrict = new Set(isStringArray(undefinedNames) ? undefinedNames : []);
-      const parsed = parseFieldSchema(schemaEvent);
-      if (parsed !== undefined) {
-        // The server's schema is already effective: its undefined strict names come back as
-        // placeholders, which `effectiveFieldSchema` adds again from the sticky names.
-        const defined = parsed.fields.filter((field) => !undefinedStrict.has(field.name));
-        return {
-          schema: effectiveFieldSchema({ fields: defined }, stickyStrictNames),
-          source: 'server',
-          stickyStrictNames,
-        };
-      }
+    const server = response.ok ? serverSchema(await response.json()) : undefined;
+    if (server !== undefined) {
+      return server;
     }
-  } catch {
-    // The server is unreachable: the relay's copy below.
+    fallback = response.ok
+      ? "the server's schema could not be read"
+      : `the server answered ${response.status}`;
+  } catch (error) {
+    fallback = `the server could not be asked: ${error instanceof Error ? error.message : String(error)}`;
   }
   const key = getPublicKey(options.signer);
-  const events = await options.client.query(ASKR_RELAYS, {
+  let candidates = await options.client.query(ASKR_RELAYS, {
     kinds: [KIND_FIELD_SCHEMA],
     authors: [key],
     '#d': [FIELD_SCHEMA_D_TAG],
   });
-  const newest = newestSigned(
-    events,
-    KIND_FIELD_SCHEMA,
-    key,
-    options.now ?? nowSecs(),
-    FIELD_SCHEMA_D_TAG,
-  );
-  const parsed = newest === undefined ? undefined : parseFieldSchema(newest);
-  return parsed === undefined
-    ? undefined
-    : { schema: effectiveFieldSchema(parsed), source: 'relay', stickyStrictNames: [] };
+  const now = options.now ?? nowSecs();
+  // The newest K signed that reads: an unreadable newest one keeps the one before it (4.1).
+  for (;;) {
+    const newest = newestSigned(candidates, KIND_FIELD_SCHEMA, key, now, FIELD_SCHEMA_D_TAG);
+    if (newest === undefined) {
+      return undefined;
+    }
+    const parsed = parseFieldSchema(newest);
+    if (parsed !== undefined) {
+      return {
+        schema: effectiveFieldSchema(parsed),
+        source: 'relay',
+        stickyStrictNames: [],
+        fallback,
+      };
+    }
+    candidates = candidates.filter((event) => event !== newest);
+  }
+}
+
+/**
+ * The server's answer to `GET /v1/admin/schema`, read field by field like an event, without the
+ * event's byte cap: the effective schema (placeholders of sticky names included) may outgrow it.
+ */
+function serverSchema(body: unknown): StoreSchema | undefined {
+  if (typeof body !== 'object' || body === null) {
+    return undefined;
+  }
+  const schema: unknown = Reflect.get(body, 'schema');
+  const parsed = readFieldSchemaJson({
+    v: FIELD_SCHEMA_VERSION,
+    fields:
+      typeof schema === 'object' && schema !== null ? Reflect.get(schema, 'fields') : undefined,
+  });
+  if (parsed === undefined) {
+    return undefined;
+  }
+  const sticky: unknown = Reflect.get(body, 'stickyStrictNames');
+  const stickyStrictNames = isStringArray(sticky) ? sticky : [];
+  const undefinedNames: unknown = Reflect.get(body, 'undefinedStrict');
+  const undefinedStrict = new Set(isStringArray(undefinedNames) ? undefinedNames : []);
+  // The server's schema is already effective: its undefined strict names come back as
+  // placeholders, which `effectiveFieldSchema` adds again from the sticky names.
+  const defined = parsed.fields.filter((field) => !undefinedStrict.has(field.name));
+  return {
+    schema: effectiveFieldSchema({ fields: defined }, stickyStrictNames),
+    source: 'server',
+    stickyStrictNames,
+  };
 }
 
 export interface SetFieldSchemaResult {
@@ -579,11 +617,19 @@ export async function setFieldSchema(
       unstricted = isStringArray(removed) ? removed : [];
     }
     const read = await readStoreSchema(options);
-    const sticky = read?.source === 'server' ? read.stickyStrictNames : [];
+    if (read?.source !== 'server') {
+      // Without the server the store's strict names are unknown here: say so (R9).
+      return {
+        event,
+        unstricted,
+        undefinedStrict: [],
+        serverWarning: `strict names without a definition could not be checked: ${read?.fallback ?? 'the server could not be asked'}`,
+      };
+    }
     return {
       event,
       unstricted,
-      undefinedStrict: sticky.filter((name) => !published.has(name)),
+      undefinedStrict: read.stickyStrictNames.filter((name) => !published.has(name)),
     };
   } catch (error) {
     return {

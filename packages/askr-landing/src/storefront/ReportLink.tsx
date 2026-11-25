@@ -1,23 +1,25 @@
 import { useState } from 'react';
-import { REPORT_REASONS, report } from './api';
+import { REPORT_REASONS, type ReportReason, report } from './api';
+import type { StorefrontStrings } from './strings';
 
 interface Props {
   slug: string;
   fetcher: typeof fetch;
+  strings: StorefrontStrings;
 }
 
 /** "Report this page" (2.6): a reason, sent once; nothing about the visitor goes with it. */
-export function ReportLink({ slug, fetcher }: Props) {
+export function ReportLink({ slug, fetcher, strings }: Props) {
   const [open, setOpen] = useState(false);
-  const [reason, setReason] = useState<string>(REPORT_REASONS[0].value);
+  const [reason, setReason] = useState<ReportReason>(REPORT_REASONS[0]);
   const [state, setState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
   if (state === 'sent') {
-    return <span>Thank you, we will look at it.</span>;
+    return <span>{strings.thanks}</span>;
   }
   if (!open) {
     return (
       <button type="button" className="underline" onClick={() => setOpen(true)}>
-        Report this page
+        {strings.report}
       </button>
     );
   }
@@ -29,13 +31,17 @@ export function ReportLink({ slug, fetcher }: Props) {
     <span className="flex flex-wrap items-center gap-8">
       <select
         className="sf-input w-auto"
-        aria-label="Why"
+        aria-label={strings.why}
         value={reason}
-        onChange={(event) => setReason(event.target.value)}
+        onChange={(event) =>
+          setReason(
+            REPORT_REASONS.find((entry) => entry === event.target.value) ?? REPORT_REASONS[0],
+          )
+        }
       >
         {REPORT_REASONS.map((entry) => (
-          <option key={entry.value} value={entry.value}>
-            {entry.label}
+          <option key={entry} value={entry}>
+            {strings[entry]}
           </option>
         ))}
       </select>
@@ -45,9 +51,9 @@ export function ReportLink({ slug, fetcher }: Props) {
         disabled={state === 'sending'}
         onClick={() => void send()}
       >
-        Send
+        {strings.send}
       </button>
-      {state === 'failed' ? <span>Could not send. Try again.</span> : null}
+      {state === 'failed' ? <span role="status">{strings.sendFailed}</span> : null}
     </span>
   );
 }

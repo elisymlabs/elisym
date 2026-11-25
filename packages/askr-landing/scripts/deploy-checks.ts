@@ -4,7 +4,8 @@
  * (prerendered), and `vercel.json` serves the pages at their clean paths and sets the landing
  * CSP on every path but `/s/`, admitting no other origin. `/s/` is the storefront (one shell page
  * for every store, `storefront.html`, rewritten there): it alone talks to the Askr server and
- * relay and shows merchant images, under its own CSP, and it is not prerendered.
+ * relay and shows merchant images, under its own CSP, and it is not prerendered. No other header
+ * rule sets a CSP, and each CSP holds its expected directives and nothing else.
  * `llms.txt` is built from the page's constants and served as UTF-8 Markdown, readable from any
  * origin. `check-build.ts` runs it after the build; tests run it on a made-up `dist/`.
  */
@@ -16,6 +17,7 @@ import {
   cleanUrlProblems,
   cspOfEveryPath,
   cspProblems,
+  cspRuleProblems,
   headerProblems,
   htmlProblems,
   llmsTxtProblems,
@@ -107,7 +109,8 @@ export function deployProblems(
     ...cleanUrlProblems(vercel),
     ...cspProblems(cspOfEveryPath(vercel, LANDING_PATHS), LANDING_CSP, LANDING_PATHS),
     ...cspProblems(cspOfEveryPath(vercel, STOREFRONT_PATHS), STOREFRONT_CSP, STOREFRONT_PATHS),
-    ...(cspOfEveryPath(vercel) === undefined ? [] : ['a CSP on /(.*) would apply to /s/ too']),
+    // Only those two rules set a CSP: one on `/(.*)` or `/s/:path*` would apply to `/s/` too.
+    ...cspRuleProblems(vercel, [LANDING_PATHS, STOREFRONT_PATHS]),
     ...routeProblems(vercel.rewrites, STOREFRONT_REWRITES, 'rewrite'),
     ...routeProblems(vercel.redirects, STOREFRONT_REDIRECTS, 'redirect'),
     ...headerProblems(vercel, LANDING_HEADERS),

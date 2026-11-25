@@ -372,11 +372,12 @@ const MAX_NOTED_IDS = 40;
 function fieldNamed(catalog: StoreCatalog, name: string): FieldDefinition | undefined {
   const fields = catalog.schema?.fields ?? [];
   const lower = name.trim().toLowerCase();
+  // A name first, in any case; a label only when no name matches, so a label that equals another
+  // field's name never picks the wrong field.
   return (
     fields.find((field) => field.name === name) ??
-    fields.find(
-      (field) => field.name.toLowerCase() === lower || field.label.toLowerCase() === lower,
-    )
+    fields.find((field) => field.name.toLowerCase() === lower) ??
+    fields.find((field) => field.label.toLowerCase() === lower)
   );
 }
 

@@ -3,13 +3,22 @@
  * and `vercel.json`: `check-build.ts` runs them after `vite build`.
  */
 
-/** A CSP as directive -> sources. */
+/** A CSP's directive names in order, repeats included. */
+function directiveNames(policy: string): string[] {
+  return policy
+    .split(';')
+    .map((part) => part.trim().split(/\s+/)[0]?.toLowerCase() ?? '')
+    .filter((name) => name.length > 0);
+}
+
+/** A CSP as directive -> sources; a repeated directive keeps its first, as browsers do. */
 export function parseCsp(policy: string): Map<string, string[]> {
   const directives = new Map<string, string[]>();
   for (const part of policy.split(';')) {
     const [name, ...sources] = part.trim().split(/\s+/);
-    if (name !== undefined && name.length > 0) {
-      directives.set(name.toLowerCase(), sources);
+    const key = name?.toLowerCase();
+    if (key !== undefined && key.length > 0 && !directives.has(key)) {
+      directives.set(key, sources);
     }
   }
   return directives;
@@ -20,14 +29,47 @@ interface HeaderRule {
   headers: { key: string; value: string }[];
 }
 
+const CSP_HEADER = 'content-security-policy';
+
+function cspHeaders(rule: HeaderRule): string[] {
+  return rule.headers
+    .filter((header) => header.key.toLowerCase() === CSP_HEADER)
+    .map((header) => header.value);
+}
+
+/**
+ * Problems with which header rules set a CSP: only the rules for `sources`, one rule each with
+ * one CSP. Any other rule that sets one, a second rule for the same source, or a second CSP in a
+ * rule would add a policy the checks of each source's own never see.
+ */
+export function cspRuleProblems(
+  vercel: { headers?: HeaderRule[] },
+  sources: readonly string[],
+): string[] {
+  const rules = vercel.headers ?? [];
+  const problems = rules
+    .filter((rule) => !sources.includes(rule.source) && cspHeaders(rule).length > 0)
+    .map((rule) => `a CSP on ${rule.source}: only ${sources.join(' and ')} may set one`);
+  for (const source of sources) {
+    const own = rules.filter((rule) => rule.source === source);
+    if (own.length > 1) {
+      problems.push(`${own.length} header rules for ${source}, must be one`);
+    }
+    const policies = own.flatMap(cspHeaders);
+    if (policies.length > 1) {
+      problems.push(`${policies.length} CSPs on ${source}, must be one`);
+    }
+  }
+  return problems;
+}
+
 /** The CSP the header rule for `source` (by default every path) sets, or `undefined`. */
 export function cspOfEveryPath(
   vercel: { headers?: HeaderRule[] },
   source = '/(.*)',
 ): string | undefined {
   const rule = vercel.headers?.find((candidate) => candidate.source === source);
-  return rule?.headers.find((header) => header.key.toLowerCase() === 'content-security-policy')
-    ?.value;
+  return rule === undefined ? undefined : cspHeaders(rule)[0];
 }
 
 /** Problems with the headers the rule for `source` (by default every path) must set, by exact value. */
@@ -45,7 +87,10 @@ export function headerProblems(
   });
 }
 
-/** Problems with a CSP that must hold `expected` exactly, directive by directive. */
+/**
+ * Problems with a CSP that must hold `expected` exactly, directive by directive, and nothing
+ * else: a directive not expected (`script-src-elem`, `frame-src`...) could widen what loads.
+ */
 export function cspProblems(
   policy: string | undefined,
   expected: Record<string, string[]>,
@@ -55,7 +100,15 @@ export function cspProblems(
     return [`no Content-Security-Policy on ${source}`];
   }
   const directives = parseCsp(policy);
-  const problems: string[] = [];
+  const names = directiveNames(policy);
+  const problems: string[] = [
+    ...[...directives.keys()]
+      .filter((name) => !Object.hasOwn(expected, name))
+      .map((name) => `${name} on ${source} is not allowed`),
+    ...[...directives.keys()]
+      .filter((name) => names.filter((entry) => entry === name).length > 1)
+      .map((name) => `${name} on ${source} is set more than once`),
+  ];
   for (const [name, sources] of Object.entries(expected)) {
     const found = directives.get(name);
     if (found === undefined || found.join(' ') !== sources.join(' ')) {

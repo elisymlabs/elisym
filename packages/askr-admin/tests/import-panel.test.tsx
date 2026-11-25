@@ -3,8 +3,21 @@ import type { CatalogItemInput, FieldDefinition } from '@elisym/askr';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ImportPanel } from '../src/components/ImportPanel';
-import { importBytes } from '../src/lib/import-files';
-import type { ApplyRow, ImportView, StorefrontApi } from '../src/lib/storefront';
+import { ApiError } from '../src/lib/api';
+import {
+  MAX_FILE_BYTES,
+  MAX_IMPORT_BYTES,
+  MAX_IMPORT_FILES,
+  importBytes,
+} from '../src/lib/import-files';
+import type { ApplyRow, DraftRow, ImportView, StorefrontApi } from '../src/lib/storefront';
+import {
+  clearTabSignedIn,
+  keepImportId,
+  keptImportId,
+  markTabSignedIn,
+  tabSignedInStore,
+} from '../src/lib/tab-session';
 import { type Mounted, buttonNamed, click, mount, settle } from './mount';
 
 let mounted: Mounted | undefined;
@@ -13,6 +26,11 @@ afterEach(async () => {
   mounted = undefined;
   sessionStorage.clear();
 });
+
+const STORE = 'a'.repeat(64);
+const OTHER_STORE = 'b'.repeat(64);
+const IMPORT_ID = 'i'.repeat(24);
+const KEPT_KEY = `askr-admin:import:${STORE}`;
 
 const ALLERGENS: FieldDefinition = {
   name: 'allergens',
@@ -28,86 +46,133 @@ const ALLERGENS: FieldDefinition = {
   strict: true,
 };
 
-const PRODUCTS: CatalogItemInput[] = [
-  {
-    d: 'latte',
-    title: 'Latte',
+function product(
+  d: string,
+  title: string,
+  extra: Partial<CatalogItemInput> = {},
+): CatalogItemInput {
+  return {
+    d,
+    title,
     description: '',
     price: { amount: '4', currency: 'USD' },
-    images: [],
-    topics: [],
-    attrs: [{ name: 'allergens', value: 'milk' }],
-    options: [],
-    variants: [],
-    visibility: 'on-sale',
-  },
-  {
-    d: 'tea',
-    title: 'Tea',
-    description: '',
-    price: { amount: '2', currency: 'USD' },
     images: [],
     topics: [],
     attrs: [],
     options: [],
     variants: [],
     visibility: 'on-sale',
-  },
+    ...extra,
+  };
+}
+
+const PRODUCTS: CatalogItemInput[] = [
+  product('latte', 'Latte', { attrs: [{ name: 'allergens', value: 'milk' }] }),
+  product('tea', 'Tea'),
+  product('gone', 'Gone', { visibility: 'hidden' }),
 ];
 
-function fake(status: 'ready' | 'failed' = 'ready') {
-  const uploads: Uint8Array[] = [];
-  const applied: { rows: ApplyRow[]; replace: boolean }[] = [];
-  let reads = 0;
-  const ready: ImportView = {
-    id: 'i'.repeat(24),
-    status,
-    error: status === 'failed' ? 'budget' : null,
+const LATTE_ROW: DraftRow = {
+  item: {
+    title: 'Latte',
+    price: '4.5',
+    topics: [],
+    attrs: [{ name: 'allergens', values: ['milk', 'nuts'] }],
+    sourceRef: { kind: 'row', file: 0, row: 1 },
+  },
+  accepted: { allergens: ['milk'] },
+  source: 'Latte 4.50 allergens: milk; nuts?',
+};
+
+const SCONE_ROW: DraftRow = {
+  item: {
+    title: 'Scone',
+    price: '3',
+    topics: [],
+    attrs: [],
+    sourceRef: { kind: 'row', file: 0, row: 2 },
+  },
+  accepted: {},
+};
+
+function importView(overrides: Partial<ImportView> = {}): ImportView {
+  return {
+    id: IMPORT_ID,
+    status: 'ready',
+    error: null,
     cost: '0.01',
     expiresAt: 0,
     ahead: 0,
-    draft:
-      status === 'failed'
-        ? null
-        : {
-            rows: [
-              {
-                item: {
-                  title: 'Latte',
-                  price: '4.5',
-                  topics: [],
-                  attrs: [{ name: 'allergens', values: ['milk', 'nuts'] }],
-                  sourceRef: { kind: 'row', file: 0, row: 1 },
-                },
-                accepted: { allergens: ['milk'] },
-                source: 'Latte 4.50 allergens: milk; nuts?',
-              },
-            ],
-            dropped: 0,
-            files: [],
-          },
-    plan: [{ kind: 'update', d: 'latte' }],
+    draft: { rows: [LATTE_ROW, SCONE_ROW], dropped: 0, files: [] },
+    plan: [
+      { kind: 'update', d: 'latte' },
+      { kind: 'new', d: 'imp-scone' },
+    ],
+    ...overrides,
   };
+}
+
+const QUEUED = importView({ status: 'queued', draft: null, ahead: 2, plan: [] });
+
+/** One answer of `import()`: a view, a failure, or a promise the test settles itself. */
+type Answer = ImportView | Error | Promise<ImportView>;
+
+/**
+ * A storefront API whose `import()` answers from a script, one entry per read; the last entry
+ * answers every read after it. Records every call.
+ */
+function fake(script: Answer[], overrides: Partial<StorefrontApi> = {}) {
+  const uploads: Uint8Array[] = [];
+  const applied: { rows: ApplyRow[]; replace: boolean }[] = [];
+  const discarded: string[] = [];
+  let reads = 0;
   const api = {
     uploadFile: async (bytes: Uint8Array) => {
       uploads.push(bytes);
       return { id: 'u'.repeat(32), size: bytes.length, type: 'text/plain' };
     },
-    createImport: async () => ({ id: 'i'.repeat(24) }),
+    createImport: async () => ({ id: IMPORT_ID }),
     import: async (): Promise<ImportView> => {
+      const answer = script[Math.min(reads, script.length - 1)];
       reads += 1;
-      return reads === 1 ? { ...ready, status: 'queued', draft: null, ahead: 2 } : ready;
+      if (answer === undefined) {
+        throw new Error('empty script');
+      }
+      if (answer instanceof Error) {
+        throw answer;
+      }
+      return answer;
     },
     applyImport: async (_id: string, rows: ApplyRow[], replace: boolean) => {
       applied.push({ rows, replace });
       return { started: true };
     },
-    discardImport: async () => ({ status: 'discarded' }),
+    discardImport: async (id: string) => {
+      discarded.push(id);
+      return { status: 'discarded' };
+    },
+    ...overrides,
   } as unknown as StorefrontApi;
-  return { api, uploads, applied };
+  return { api, uploads, applied, discarded, reads: () => reads };
 }
 
-async function startPasted(container: HTMLElement, text: string) {
+async function panel(api: StorefrontApi, options: { store?: string; reloaded?: () => void } = {}) {
+  mounted = await mount(
+    <ImportPanel
+      storefront={api}
+      store={options.store ?? STORE}
+      products={PRODUCTS}
+      schemaFields={[ALLERGENS]}
+      pollMs={1}
+      onApplied={options.reloaded ?? (() => undefined)}
+    />,
+  );
+  return mounted.container;
+}
+
+const textOf = (container: HTMLElement) => container.textContent ?? '';
+
+async function paste(container: HTMLElement, text: string) {
   const area = container.querySelector('textarea');
   if (!(area instanceof HTMLTextAreaElement)) {
     throw new Error('no paste area');
@@ -117,41 +182,66 @@ async function startPasted(container: HTMLElement, text: string) {
     setter?.call(area, text);
     area.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  await click(buttonNamed(container, 'Read these'));
+}
+
+async function pick(container: HTMLElement, files: File[]) {
+  const input = container.querySelector('input[type="file"]');
+  if (!(input instanceof HTMLInputElement)) {
+    throw new Error('no file input');
+  }
+  Object.defineProperty(input, 'files', { value: files, configurable: true });
+  await act(async () => {
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+function box(container: HTMLElement, text: string): HTMLInputElement {
+  const found = [...container.querySelectorAll('label')]
+    .find((label) => label.textContent?.startsWith(text) === true)
+    ?.querySelector('input');
+  if (!(found instanceof HTMLInputElement)) {
+    throw new Error(`no box ${text}`);
+  }
+  return found;
+}
+
+/** A panel resumed on a kept import that reads ready at once. */
+async function readyPanel(api: StorefrontApi, reloaded?: () => void) {
+  keepImportId(STORE, IMPORT_ID);
+  const container = await panel(api, reloaded === undefined ? {} : { reloaded });
+  await settle(() => textOf(container).includes('2 products read'));
+  return container;
 }
 
 describe('the import panel (5)', () => {
   it('uploads pasted text, waits in the queue, then applies what the merchant confirmed', async () => {
-    const { api, uploads, applied } = fake();
+    let release: (view: ImportView) => void = () => undefined;
+    const second = new Promise<ImportView>((resolve) => {
+      release = resolve;
+    });
+    const { api, uploads, applied } = fake([QUEUED, second]);
     let reloaded = 0;
-    mounted = await mount(
-      <ImportPanel
-        storefront={api}
-        products={PRODUCTS}
-        schemaFields={[ALLERGENS]}
-        pollMs={20}
-        onApplied={() => {
-          reloaded += 1;
-        }}
-      />,
-    );
-    const { container } = mounted;
-    await startPasted(container, 'Latte 4.50');
+    const container = await panel(api, {
+      reloaded: () => {
+        reloaded += 1;
+      },
+    });
+    await paste(container, 'Latte 4.50');
+    await click(buttonNamed(container, 'Read these'));
     expect(new TextDecoder().decode(uploads[0])).toBe('Latte 4.50');
-    await settle(() => (container.textContent ?? '').includes('2 imports ahead'));
-    await settle(() => (container.textContent ?? '').includes('1 products read'), 400);
-    const box = (text: string) =>
-      [...container.querySelectorAll('label')]
-        .find((label) => label.textContent?.startsWith(text) === true)
-        ?.querySelector('input') as HTMLInputElement;
+    expect(sessionStorage.getItem(KEPT_KEY)).toBe(IMPORT_ID);
+    // The second read is held until the test lets it go: the queue is seen for sure.
+    await settle(() => textOf(container).includes('2 imports ahead'));
+    await act(async () => release(importView()));
+    await settle(() => textOf(container).includes('2 products read'));
     // Accepted by the evidence rule: ticked. The rest waits for the merchant.
-    expect(box('Milk').checked).toBe(true);
-    expect(box('Nuts (confirm)').checked).toBe(false);
-    expect(container.textContent).toContain('From: Latte 4.50 allergens: milk; nuts?');
-    expect(container.textContent).toContain('hides 1 product');
-    await click(box('Nuts (confirm)'));
+    expect(box(container, 'Milk').checked).toBe(true);
+    expect(box(container, 'Nuts (confirm)').checked).toBe(false);
+    expect(textOf(container)).toContain('From: Latte 4.50 allergens: milk; nuts?');
+    await click(box(container, 'Nuts (confirm)'));
     // The product says milk now, the import milk and nuts: the merchant picks.
-    await click(box('Use the import'));
+    await click(box(container, 'Use the import'));
+    await click(box(container, 'This list is complete'));
     await click(buttonNamed(container, 'Apply'));
     await settle(() => applied.length > 0);
     expect(applied[0]).toEqual({
@@ -160,41 +250,333 @@ describe('the import panel (5)', () => {
           index: 0,
           decisions: {
             strictValues: { allergens: ['milk', 'nuts'] },
-            complete: [],
+            complete: ['allergens'],
             conflicts: { allergens: 'draft' },
           },
         },
+        { index: 1, decisions: { strictValues: {}, complete: [], conflicts: {} } },
       ],
       replace: false,
     });
     expect(reloaded).toBe(1);
-    expect(container.textContent).toContain('being published');
+    expect(textOf(container)).toContain('being published');
+    expect(sessionStorage.getItem(KEPT_KEY)).toBeNull();
   });
 
-  it('says why an import failed, and starts over', async () => {
-    const { api } = fake('failed');
-    mounted = await mount(
-      <ImportPanel
-        storefront={api}
-        products={PRODUCTS}
-        schemaFields={[]}
-        onApplied={() => undefined}
-        pollMs={20}
-      />,
+  it('counts only shown products the import does not update as hidden by a replace (F8)', async () => {
+    const { api, applied } = fake([importView()]);
+    const container = await readyPanel(api);
+    // Latte is updated; Tea is hidden by a replace; Gone is hidden already and not counted.
+    expect(textOf(container)).toContain('hides 1 product not in this import');
+    // A skipped row updates nothing: Latte would be hidden too.
+    await click(box(container, 'Skip'));
+    expect(textOf(container)).toContain('hides 2 products not in this import');
+    await click(box(container, 'Skip'));
+    expect(textOf(container)).toContain('hides 1 product not in this import');
+    // Made new, the row updates nothing either.
+    await click(buttonNamed(container, 'Make it new'));
+    expect(textOf(container)).toContain('hides 2 products not in this import');
+    await click(box(container, 'Replace the whole catalog'));
+    await click(box(container, 'Skip'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => applied.length > 0);
+    expect(applied[0]?.replace).toBe(true);
+    expect(applied[0]?.rows[0]).toEqual(
+      expect.objectContaining({ index: 0, skip: true, match: null }),
     );
-    const { container } = mounted;
-    await startPasted(container, 'Tea 2');
-    await settle(() => (container.textContent ?? '').includes('import budget ran out'), 400);
-    await click(buttonNamed(container, 'Start over'));
+    expect(applied[0]?.rows[1]).not.toHaveProperty('skip');
+    expect(applied[0]?.rows[1]).not.toHaveProperty('match');
+  });
+
+  it('a new import after Apply starts with Replace off', async () => {
+    const { api } = fake([importView()]);
+    const container = await readyPanel(api);
+    await click(box(container, 'Replace the whole catalog'));
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('being published'));
+    await paste(container, 'More');
+    await click(buttonNamed(container, 'Read these'));
+    await settle(() => textOf(container).includes('2 products read'));
+    expect(box(container, 'Replace the whole catalog').checked).toBe(false);
+  });
+
+  it('sends one Apply for two presses before it re-renders', async () => {
+    const { api, applied } = fake([importView()]);
+    const container = await readyPanel(api);
+    const apply = buttonNamed(container, 'Apply');
+    await act(async () => {
+      apply.click();
+      apply.click();
+    });
+    await settle(() => textOf(container).includes('being published'));
+    expect(applied).toHaveLength(1);
+  });
+
+  it('discards, forgets the import and offers a new one', async () => {
+    const { api, discarded } = fake([importView()]);
+    const container = await readyPanel(api);
+    await click(buttonNamed(container, 'Discard'));
+    await settle(() => textOf(container).includes('Import discarded.'));
+    expect(discarded).toEqual([IMPORT_ID]);
+    expect(sessionStorage.getItem(KEPT_KEY)).toBeNull();
     expect(container.querySelector('textarea')).not.toBeNull();
   });
 
-  it('a HEIC photo this browser cannot read asks for a JPEG; a big file is refused', async () => {
+  it('keeps a failed discard and says why', async () => {
+    const { api } = fake([importView()], {
+      discardImport: async () => {
+        throw new ApiError(500, 'unexpected');
+      },
+    });
+    const container = await readyPanel(api);
+    await click(buttonNamed(container, 'Discard'));
+    await settle(() => textOf(container).includes('unexpected answer'));
+    expect(sessionStorage.getItem(KEPT_KEY)).toBe(IMPORT_ID);
+    expect(textOf(container)).toContain('2 products read');
+  });
+
+  it('resumes the kept import of this store only', async () => {
+    const { api, reads } = fake([importView()]);
+    keepImportId(STORE, IMPORT_ID);
+    const other = await panel(api, { store: OTHER_STORE });
+    expect(other.querySelector('textarea')).not.toBeNull();
+    expect(reads()).toBe(0);
+    await mounted?.unmount();
+    mounted = undefined;
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('2 products read'));
+    expect(reads()).toBeGreaterThan(0);
+  });
+
+  it('stops polling once unmounted', async () => {
+    const { api, reads } = fake([QUEUED]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('imports ahead'));
+    await mounted?.unmount();
+    mounted = undefined;
+    const atUnmount = reads();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(reads()).toBe(atUnmount);
+  });
+
+  it('keeps polling after a read that did not get through (F6)', async () => {
+    const { api } = fake([new Error('offline'), importView()]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('2 products read'));
+    // The error went with the read that worked.
+    expect(textOf(container)).not.toContain('offline');
+  });
+
+  it('shows the error of a read that did not get through, with Start over', async () => {
+    let fail = true;
+    const { api } = fake([importView()], {
+      import: async () => {
+        if (fail) {
+          throw new Error('offline');
+        }
+        return importView();
+      },
+    });
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('offline'));
+    expect(buttonNamed(container, 'Start over')).toBeDefined();
+    fail = false;
+    await settle(() => textOf(container).includes('2 products read'));
+  });
+
+  it('forgets an import the server no longer has', async () => {
+    const { api } = fake([new ApiError(404, 'not_found')]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('That import is gone'));
+    expect(sessionStorage.getItem(KEPT_KEY)).toBeNull();
+    expect(container.querySelector('textarea')).not.toBeNull();
+  });
+
+  it.each([
+    ['applied', importView({ status: 'applied', draft: null }), 'applied already'],
+    ['discarded', importView({ status: 'discarded', draft: null }), 'was discarded'],
+    ['expired', importView({ status: 'expired', draft: null }), 'expired before'],
+    ['ready with no draft', importView({ draft: null }), 'draft could not be read'],
+    ['failed', importView({ status: 'failed', error: 'budget', draft: null }), 'budget ran out'],
+  ])('an import %s says so and starts over (F6)', async (_state, read, text) => {
+    const { api } = fake([read]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes(text));
+    expect(container.querySelector('textarea')).toBeNull();
+    await click(buttonNamed(container, 'Start over'));
+    expect(container.querySelector('textarea')).not.toBeNull();
+    expect(sessionStorage.getItem(KEPT_KEY)).toBeNull();
+  });
+
+  it('lists the files it could not read (F7)', async () => {
+    const draft = {
+      rows: [LATTE_ROW],
+      dropped: 0,
+      files: [
+        { index: 0, units: 3, images: 0 },
+        { index: 1, units: 0, images: 0, error: 'too_many_pages' },
+        { index: 2, units: 0, images: 0, error: 'something_new' },
+      ],
+    };
+    const { api } = fake([importView({ draft })]);
+    keepImportId(STORE, IMPORT_ID);
+    const container = await panel(api);
+    await settle(() => textOf(container).includes('1 product read'));
+    expect(textOf(container)).toContain('File 2 has more than 10 pages');
+    expect(textOf(container)).toContain('File 3 could not be read.');
+    expect(textOf(container)).not.toContain('File 1 ');
+  });
+
+  it('flags the rows Apply refused, by index (F7)', async () => {
+    const { api } = fake([importView()], {
+      applyImport: async () => {
+        throw new ApiError(400, 'import_rows', { problems: [{ index: 1, error: 'no_price' }] });
+      },
+    });
+    const container = await readyPanel(api);
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => container.querySelector('[role="alert"]') !== null);
+    const flagged = [...container.querySelectorAll('li.card')];
+    expect(flagged[0]?.querySelector('[role="alert"]')).toBeNull();
+    expect(flagged[1]?.querySelector('[role="alert"]')?.textContent).toContain(
+      'A new product needs a price',
+    );
+    expect(textOf(container)).toContain('Fix or skip the rows shown');
+    expect(sessionStorage.getItem(KEPT_KEY)).toBe(IMPORT_ID);
+  });
+
+  it('says an import closed meanwhile cannot be applied (F17)', async () => {
+    let closed = false;
+    const { api } = fake([importView()], {
+      import: async () => {
+        if (closed) {
+          throw new Error('offline');
+        }
+        return importView();
+      },
+      applyImport: async () => {
+        closed = true;
+        throw new ApiError(409, 'not_ready');
+      },
+    });
+    const container = await readyPanel(api);
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('cannot be applied any more'));
+    expect(textOf(container)).not.toContain('catalog is still loading');
+  });
+
+  it('reads an import closed meanwhile again after Apply is refused (F17)', async () => {
+    let applied = false;
+    const { api } = fake([importView()], {
+      import: async () => (applied ? importView({ status: 'applied', draft: null }) : importView()),
+      applyImport: async () => {
+        applied = true;
+        throw new ApiError(409, 'not_ready');
+      },
+    });
+    const container = await readyPanel(api);
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('applied already'));
+    expect(buttonNamed(container, 'Start over')).toBeDefined();
+    // The re-read that went through does not wipe why Apply was refused.
+    expect(textOf(container)).toContain('cannot be applied any more');
+  });
+
+  it('a store still loading on the server is asked to apply again later', async () => {
+    const { api } = fake([importView()], {
+      applyImport: async () => {
+        throw new ApiError(503, 'not_ready');
+      },
+    });
+    const container = await readyPanel(api);
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => textOf(container).includes('Apply again in a minute'));
+  });
+
+  it('counts pasted text with the files against the cap of 10 (F16)', async () => {
+    const { api, uploads } = fake([importView()]);
+    const container = await panel(api);
+    const files = Array.from(
+      { length: MAX_IMPORT_FILES },
+      (_unused, index) => new File(['x'], `menu-${index}.txt`, { type: 'text/plain' }),
+    );
+    await pick(container, files);
+    expect(textOf(container)).not.toContain('at most 10 files');
+    expect(buttonNamed(container, 'Read these').disabled).toBe(false);
+    await paste(container, 'Tea 2');
+    expect(textOf(container)).toContain('at most 10 files');
+    expect(textOf(container)).toContain('you have 11');
+    expect(buttonNamed(container, 'Read these').disabled).toBe(true);
+    await paste(container, '');
+    await pick(container, [...files, new File(['x'], 'eleven.txt')]);
+    expect(textOf(container)).toContain('you have 11');
+    expect(buttonNamed(container, 'Read these').disabled).toBe(true);
+    expect(uploads).toHaveLength(0);
+  });
+
+  it('refuses over 40 MB in all before uploading anything', async () => {
+    const { api, uploads } = fake([importView()]);
+    const container = await panel(api);
+    const chunk = 14 * 1024 * 1024;
+    await pick(container, [
+      new File([new Uint8Array(chunk)], 'a.pdf'),
+      new File([new Uint8Array(chunk)], 'b.pdf'),
+      new File([new Uint8Array(chunk)], 'c.pdf'),
+    ]);
+    await click(buttonNamed(container, 'Read these'));
+    await settle(() => textOf(container).includes('Use at most 40 MB in all.'));
+    expect(uploads).toHaveLength(0);
+    expect(sessionStorage.getItem(KEPT_KEY)).toBeNull();
+  });
+});
+
+describe('import files (5.1)', () => {
+  it('caps a file at exactly 15 MB, 10 files and 40 MB in all', async () => {
+    expect(MAX_FILE_BYTES).toBe(15 * 1024 * 1024);
+    expect(MAX_IMPORT_FILES).toBe(10);
+    expect(MAX_IMPORT_BYTES).toBe(40 * 1024 * 1024);
+    const exact = await importBytes(new File([new Uint8Array(15 * 1024 * 1024)], 'ok.pdf'));
+    expect('bytes' in exact && exact.bytes.length).toBe(15 * 1024 * 1024);
+    const big = await importBytes(new File([new Uint8Array(15 * 1024 * 1024 + 1)], 'big.pdf'));
+    expect(big).toEqual({ error: 'big.pdf is over 15 MB.' });
+  });
+
+  it('a HEIC photo this browser cannot read asks for a JPEG', async () => {
     const heic = await importBytes(new File([new Uint8Array([1, 2])], 'menu.HEIC'));
     expect(heic).toEqual({
       error: 'menu.HEIC: this browser cannot read HEIC photos. Save it as JPEG first.',
     });
-    const big = await importBytes(new File([new Uint8Array(15 * 1024 * 1024 + 1)], 'big.pdf'));
-    expect(big).toEqual({ error: 'big.pdf is over 15 MB.' });
+  });
+});
+
+describe('the tab keeps the running import per store', () => {
+  it('stores, reads and forgets the id of each store on its own', () => {
+    expect(keptImportId(STORE)).toBeUndefined();
+    keepImportId(STORE, IMPORT_ID);
+    keepImportId(OTHER_STORE, 'j'.repeat(24));
+    expect(keptImportId(STORE)).toBe(IMPORT_ID);
+    expect(keptImportId(OTHER_STORE)).toBe('j'.repeat(24));
+    expect(sessionStorage.getItem(KEPT_KEY)).toBe(IMPORT_ID);
+    keepImportId(STORE, undefined);
+    expect(keptImportId(STORE)).toBeUndefined();
+    expect(keptImportId(OTHER_STORE)).toBe('j'.repeat(24));
+  });
+
+  it('sign out forgets every store kept import and the tab store, nothing else', () => {
+    markTabSignedIn(STORE);
+    keepImportId(STORE, IMPORT_ID);
+    keepImportId(OTHER_STORE, 'j'.repeat(24));
+    sessionStorage.setItem('unrelated', 'kept');
+    expect(tabSignedInStore()).toBe(STORE);
+    clearTabSignedIn();
+    expect(tabSignedInStore()).toBeUndefined();
+    expect(keptImportId(STORE)).toBeUndefined();
+    expect(keptImportId(OTHER_STORE)).toBeUndefined();
+    expect(sessionStorage.getItem('unrelated')).toBe('kept');
   });
 });

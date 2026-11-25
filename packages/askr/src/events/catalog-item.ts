@@ -17,6 +17,12 @@ export const D_TAG_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const PRICE_AMOUNT_RE = /^(0|[1-9]\d{0,11})(\.\d{1,18})?$/;
 const CURRENCY_RE = /^[A-Z]{3}$/;
 const FREQUENCIES = ['hour', 'day', 'week', 'month', 'year'] as const;
+/**
+ * Schema names a writer may pass: the schema's own fields plus the sticky strict names it lacks
+ * (4.1), which add one placeholder each to the effective schema. A writer needs only the names
+ * its attrs use, at most one per attr tag.
+ */
+const MAX_FIELD_NAMES = LIMITS.MAX_SCHEMA_FIELDS + LIMITS.MAX_ATTR_TAGS;
 
 export interface CatalogAttr {
   name: string;
@@ -330,12 +336,13 @@ export const CatalogItemFieldsSchema = /* @__PURE__ */ z.object({
   /** The store schema's field names, so their tags do not count as free attrs. */
   fieldNames: z
     .array(z.string().min(1).max(LIMITS.ATTR_NAME_CHARS))
-    .max(LIMITS.MAX_SCHEMA_FIELDS)
+    .max(MAX_FIELD_NAMES)
     .optional(),
   /**
    * Attr tags copied verbatim from the listing being republished (its `rawAttrs`), for the
    * names the writer did not touch. Each must be in `preservedSource`, so a writer cannot pass
-   * new free attrs over the cap through here.
+   * new free attrs over the cap through here. A name is rewritten whole (in `attrs` only) or
+   * kept whole: a name in both lists must hold, across them, exactly its tags in the source.
    */
   preservedAttrs: z.array(attrSchema).max(LIMITS.MAX_ATTR_TAGS).optional(),
   /** The `rawAttrs` of the listing `preservedAttrs` were copied from. */
@@ -374,6 +381,28 @@ export const CatalogItemInputSchema = /* @__PURE__ */ CatalogItemFieldsSchema.su
         path: ['preservedAttrs'],
         message: `at most ${LIMITS.MAX_ATTR_TAGS} attribute tags in all`,
       });
+    }
+    // A name in both lists is a listing's tags written back as they were, split at the 30th:
+    // together they must be exactly that name's tags in the source, never old and new mixed.
+    const written = new Set(input.attrs.map((attr) => attr.name));
+    const straddling = new Set(
+      preservedAttrs.filter((attr) => written.has(attr.name)).map((attr) => attr.name),
+    );
+    for (const name of straddling) {
+      const valuesOf = (attrs: readonly CatalogAttr[]) =>
+        attrs
+          .filter((attr) => attr.name === name)
+          .map((attr) => attr.value)
+          .sort();
+      const together = valuesOf([...input.attrs, ...preservedAttrs]);
+      const source = valuesOf(input.preservedSource ?? []);
+      if (JSON.stringify(together) !== JSON.stringify(source)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['preservedAttrs'],
+          message: `"${name}" mixes new values with preserved ones: write it whole or keep it whole`,
+        });
+      }
     }
     if (preservedAttrs.length > 0) {
       if (input.preservedSource === undefined) {
