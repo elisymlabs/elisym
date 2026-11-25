@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type LlmProvider, type TurnRequest, LlmError } from '../src/llm/types';
 import {
   TranslationCutError,
-  estimateTranslationCost,
+  buildTranslationCall,
   maskNumbers,
   neverSent,
   tooNumberHeavy,
@@ -31,9 +31,9 @@ function stub(text: string, stopReason = 'end_turn'): LlmProvider & { requests: 
 
 /** One translation call as the run makes it: built once, then sent. */
 function translate(
-  input: Parameters<typeof estimateTranslationCost>[0] & { provider: LlmProvider },
+  input: Parameters<typeof buildTranslationCall>[0] & { provider: LlmProvider },
 ): ReturnType<typeof translateStrings> {
-  return translateStrings({ call: estimateTranslationCost(input), provider: input.provider });
+  return translateStrings({ call: buildTranslationCall(input), provider: input.provider });
 }
 
 describe('translateStrings (7)', () => {

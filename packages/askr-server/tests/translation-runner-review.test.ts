@@ -117,6 +117,20 @@ function accounted(strings: readonly string[]): number {
 /** The placeholders a sent batch holds. */
 const placeholderCount = (batch: readonly string[]) => batch.join('').split('\u27e6').length - 1;
 
+/** The amounts `jobs` reserves from now on, the ones it granted. */
+function recordReservations(jobs: JobBudget): string[] {
+  const granted: string[] = [];
+  const reserve = jobs.reserve.bind(jobs);
+  jobs.reserve = async (attempt, amount, until, now) => {
+    const held = await reserve(attempt, amount, until, now);
+    if (held) {
+      granted.push(amount);
+    }
+    return held;
+  };
+  return granted;
+}
+
 const titles = (count: number, prefix = 'Dish') =>
   Array.from({ length: count }, (_unused, index) => itemFor(`d${index}`, `${prefix} ${index}`, ''));
 
@@ -314,25 +328,49 @@ describe('the translation runner batches (7)', () => {
 
 describe('the translation runner charges what a call cost (5.8, F1)', () => {
   it('a call that costs more than its estimate is charged in full and logged', async () => {
-    const data = await setup(titles(45));
-    const provider = translator();
+    const data = await setup(titles(2));
+    // The stub bills 100 000 answer tokens, far past the 8 000 the estimate counts: an
+    // estimator miss, under a cap (0.5) that holds it.
+    const usage = {
+      inputTokens: 1_000,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 100_000,
+    };
+    const provider = translator(() => ({ usage }));
+    const reserved = recordReservations(data.jobs);
     const logs: string[] = [];
     await data.runner(provider).enqueueFor(data.owner);
-    await data.runner(provider, { maxUsd: '0.001', log: (message) => logs.push(message) }).tick();
-    // Reserved 0.001 (what was left of the cap), charged the full 0.0011, and the cap, now
-    // overspent, stops the second batch.
+    await data.runner(provider, { log: (message) => logs.push(message) }).tick();
     expect(provider.asked).toHaveLength(1);
-    expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: CALL_COST, reserved: '0' });
-    const [row] = await data.seeded.db.query<{ id: string; cost: string }>(
-      'select id, cost from translation_jobs',
+    const charged = '0.101';
+    const [estimate] = reserved;
+    if (estimate === undefined) {
+      throw new Error('nothing reserved');
+    }
+    expect(new Decimal(charged).greaterThan(estimate)).toBe(true);
+    expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: charged, reserved: '0' });
+    const [row] = await data.seeded.db.query<{ id: string; cost: string; status: string }>(
+      'select id, cost, status from translation_jobs',
     );
     if (row === undefined) {
       throw new Error('no job');
     }
-    expect(new Decimal(row.cost).equals(CALL_COST)).toBe(true);
+    expect(new Decimal(row.cost).equals(charged)).toBe(true);
+    expect(row.status).toBe('done');
     expect(logs).toContain(
-      `translation ${row.id}: a call cost ${CALL_COST} over its 0.001 estimate`,
+      `translation ${row.id}: a call cost ${charged}, over its ${estimate} estimate`,
     );
+  });
+
+  it('a call that costs no more than its estimate is not logged', async () => {
+    const data = await setup(titles(2));
+    const provider = translator();
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { log: (message) => logs.push(message) }).tick();
+    expect(provider.asked).toHaveLength(1);
+    expect(logs).toEqual([]);
   });
 
   it('an answer declined is charged its price and the job fails', async () => {
@@ -410,6 +448,66 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     await data.runner(provider).tick();
     expect(provider.asked).toHaveLength(0);
     expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0');
+  });
+});
+
+describe('a batch whose estimate does not fit is asked in halves (5.8, F6)', () => {
+  /** The stub bills almost nothing, so what is left barely moves between calls. */
+  const tiny = { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 };
+
+  it("a batch too big for the cap or the store's budget is halved, each half within it", async () => {
+    const whole = await setup(titles(4));
+    const granted = recordReservations(whole.jobs);
+    const once = translator(() => ({ usage: tiny }));
+    await whole.runner(once).enqueueFor(whole.owner);
+    await whole.runner(once).tick();
+    expect(once.asked.map((batch) => batch.length)).toEqual([4]);
+    const [four] = granted;
+    if (four === undefined) {
+      throw new Error('nothing reserved');
+    }
+    const limit = new Decimal(four).minus('0.000001');
+    for (const where of ['cap', 'budget'] as const) {
+      const data = await setup(titles(4), where === 'budget' ? limit.toString() : '1');
+      const reserved = recordReservations(data.jobs);
+      const provider = translator(() => ({ usage: tiny }));
+      await data.runner(provider).enqueueFor(data.owner);
+      await data.runner(provider, { maxUsd: where === 'cap' ? limit.toString() : '0.5' }).tick();
+      expect(provider.asked.map((batch) => batch.length)).toEqual([2, 2]);
+      expect(reserved).toHaveLength(2);
+      expect(reserved.every((amount) => new Decimal(amount).lessThanOrEqualTo(limit))).toBe(true);
+      expect((await data.translations.translated(data.owner, 'de')).size).toBe(4);
+      expect(
+        new Decimal((await data.jobs.used(data.owner, NOW)).spent).lessThanOrEqualTo(limit),
+      ).toBe(true);
+      expect((await data.job())?.status).toBe('done');
+    }
+  });
+
+  it('a single string that does not fit stops the run, its source not kept, and waits for room', async () => {
+    // 0.005 left: 8 000 answer tokens alone are 0.008.
+    const data = await setup(titles(2), '0.005');
+    const asked: string[] = [];
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    data.jobs.reserve = async (attempt, amount, until, now) => {
+      asked.push(amount);
+      return reserve(attempt, amount, until, now);
+    };
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    // Both strings, then the first alone: the run stops before the second is tried.
+    expect(asked).toHaveLength(2);
+    expect(new Decimal(asked[1] ?? '0').lessThan(asked[0] ?? '0')).toBe(true);
+    expect(provider.asked).toHaveLength(0);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: '0', reserved: '0' });
+    // With room again, the next run asks both.
+    await data.seeded.db.query('update tiers set job_budget_usd = 1');
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked.map((batch) => batch.length)).toEqual([2]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(2);
   });
 });
 
@@ -512,12 +610,25 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
   });
 
   it('stops at its cap between halves, storing what came back', async () => {
+    const cut = (asked: Record<string, string>) =>
+      Object.keys(asked).length > 2 ? { stopReason: 'max_tokens' } : {};
+    const uncapped = await setup(titles(4));
+    const granted = recordReservations(uncapped.jobs);
+    const all = translator(cut);
+    await uncapped.runner(all).enqueueFor(uncapped.owner);
+    await uncapped.runner(all).tick();
+    expect(all.asked.map((batch) => batch.length)).toEqual([4, 2, 2]);
+    const [, firstHalf] = granted;
+    if (firstHalf === undefined) {
+      throw new Error('no half reserved');
+    }
+    // The cap holds the cut call and the first half; after their 0.0022, not even one string.
     const data = await setup(titles(4));
-    const provider = translator((asked) =>
-      Object.keys(asked).length > 2 ? { stopReason: 'max_tokens' } : {},
-    );
+    const provider = translator(cut);
     await data.runner(provider).enqueueFor(data.owner);
-    await data.runner(provider, { maxUsd: '0.0022' }).tick();
+    await data
+      .runner(provider, { maxUsd: new Decimal(firstHalf).plus(CALL_COST).toString() })
+      .tick();
     expect(provider.asked.map((batch) => batch.length)).toEqual([4, 2]);
     expect(await data.translations.lookup(data.owner, 'de', [contentHash('Dish 0')])).toEqual(
       new Map([[contentHash('Dish 0'), 'DE Dish 0']]),

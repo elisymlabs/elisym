@@ -295,45 +295,154 @@ describe('the import runner charges what a call cost (5.8, F1)', () => {
 
   it('a call that costs more than its estimate is charged in full and logged', async () => {
     const data = await setup();
-    // 151 lines: two calls of at most 150 units; the cap (0.005) is under one call's price.
-    const lines = Array.from({ length: 151 }, (_unused, index) => `Dish ${index}`).join('\n');
-    const { id } = await data.queue({ bytes: text(lines), type: 'text/plain' });
-    const provider = model(() => ({}));
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    // The stub bills 100 000 answer tokens, far past the 16 000 the estimate counts: an
+    // estimator miss, under a cap (0.5) that holds it.
+    const usage = { ...USAGE, outputTokens: 100_000 };
+    const provider = model(() => ({ usage }));
     const logs: string[] = [];
-    await data.runner(provider, { maxUsd: '0.005', log: (message) => logs.push(message) }).tick();
-    // Reserved 0.005 (what was left of the cap), charged the full 0.011, and the cap, now
-    // overspent, stops the second call.
-    expect(provider.requests).toHaveLength(1);
-    expect(await data.view(id)).toMatchObject({
-      status: 'failed',
-      error: 'budget',
-      cost: CALL_COST,
-    });
-    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({
-      spent: CALL_COST,
-      reserved: '0',
-    });
-    expect(logs).toContain(`import ${id}: a call cost ${CALL_COST} over its 0.005 estimate`);
+    await data.runner(provider, { log: (message) => logs.push(message) }).tick();
+    const [request] = provider.requests;
+    if (request === undefined) {
+      throw new Error('no call');
+    }
+    const estimate = oneCallEstimate(request).toString();
+    const charged = '0.11';
+    expect(new Decimal(charged).greaterThan(estimate)).toBe(true);
+    expect(await data.view(id)).toMatchObject({ status: 'ready', cost: charged });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent: charged, reserved: '0' });
+    expect(logs).toContain(`import ${id}: a call cost ${charged}, over its ${estimate} estimate`);
+  });
+
+  it('a call that costs no more than its estimate is not logged', async () => {
+    const data = await setup();
+    await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const logs: string[] = [];
+    await data
+      .runner(
+        model(() => ({})),
+        { log: (message) => logs.push(message) },
+      )
+      .tick();
+    expect(logs).toEqual([]);
   });
 
   it('stops at the per-job cap: no call past it', async () => {
-    const data = await setup();
     // 151 lines: two calls of at most 150 units.
     const lines = Array.from({ length: 151 }, (_unused, index) => `Dish ${index}`).join('\n');
-    const { id } = await data.queue({ bytes: text(lines), type: 'text/plain' });
-    const provider = model(() => ({}));
-    await data.runner(provider, { maxUsd: CALL_COST }).tick();
-    expect(provider.requests).toHaveLength(1);
-    expect(await data.view(id)).toMatchObject({
-      status: 'failed',
-      error: 'budget',
-      cost: CALL_COST,
-    });
     const uncapped = await setup();
     await uncapped.queue({ bytes: text(lines), type: 'text/plain' });
     const both = model(() => ({}));
     await uncapped.runner(both).tick();
     expect(both.requests).toHaveLength(2);
+    const [first] = both.requests;
+    if (first === undefined) {
+      throw new Error('no call');
+    }
+    // A cap that holds the first call's full estimate; after its 0.011, not even one unit fits.
+    const cap = oneCallEstimate(first).plus('0.001').toString();
+    const data = await setup();
+    const { id } = await data.queue({ bytes: text(lines), type: 'text/plain' });
+    const provider = model(() => ({}));
+    await data.runner(provider, { maxUsd: cap }).tick();
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({
+      status: 'failed',
+      error: 'budget',
+      cost: CALL_COST,
+    });
+  });
+});
+
+/** The units an extraction request sends: its `[n]` lines. */
+function unitsSent(request: TurnRequest): number {
+  const [block] = request.messages[0]?.content ?? [];
+  return block?.type === 'text' ? (block.text.match(/^\[\d+\] /gmu) ?? []).length : 0;
+}
+
+describe('a call whose estimate does not fit is made smaller (5.8, F6)', () => {
+  // 150 long lines: one call's estimate is well above half of them.
+  const lines = Array.from({ length: 150 }, (_unused, index) => `Dish ${index} ${'x'.repeat(200)}`);
+  /** The stub bills almost nothing, so what is left barely moves between calls. */
+  const tiny = { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 };
+
+  async function fullEstimate(): Promise<Decimal> {
+    const data = await setup();
+    await data.queue({ bytes: text(lines.join('\n')), type: 'text/plain' });
+    const provider = model(() => ({ usage: tiny }));
+    await data.runner(provider).tick();
+    const [request] = provider.requests;
+    if (request === undefined || provider.requests.length !== 1 || unitsSent(request) !== 150) {
+      throw new Error('expected one call of 150 units');
+    }
+    return oneCallEstimate(request);
+  }
+
+  it("an import whose first call does not fit the cap or the store's budget runs in halves within it", async () => {
+    const limit = (await fullEstimate()).minus('0.001');
+    for (const where of ['cap', 'budget'] as const) {
+      const data = await setup(where === 'budget' ? limit.toString() : '1');
+      const { id } = await data.queue({ bytes: text(lines.join('\n')), type: 'text/plain' });
+      const reserved: string[] = [];
+      const reserve = data.jobs.reserve.bind(data.jobs);
+      data.jobs.reserve = async (attempt, amount, until, now) => {
+        const held = await reserve(attempt, amount, until, now);
+        if (held) {
+          reserved.push(amount);
+        }
+        return held;
+      };
+      const provider = model(() => ({ usage: tiny }));
+      await data
+        .runner(provider, where === 'cap' ? { maxUsd: limit.toString() } : { maxUsd: '0.5' })
+        .tick();
+      expect(provider.requests.map((request) => unitsSent(request))).toEqual([75, 75]);
+      // Each call reserved its full estimate, and every one fit what was left.
+      expect(reserved).toEqual(
+        provider.requests.map((request) => oneCallEstimate(request).toString()),
+      );
+      expect(reserved.every((amount) => new Decimal(amount).lessThanOrEqualTo(limit))).toBe(true);
+      const view = await data.view(id);
+      expect(view.status).toBe('ready');
+      expect(view.draft?.files).toEqual([{ index: 0, units: 150, images: 0 }]);
+      const used = await data.jobs.used(data.store.owner, NOW);
+      expect(new Decimal(used.spent).lessThanOrEqualTo(limit)).toBe(true);
+      expect(used.reserved).toBe('0');
+    }
+  });
+
+  it('stops with budget when even a single unit does not fit: no call is made', async () => {
+    // 0.015 left: one unit's estimate (16 000 answer tokens alone are 0.016) does not fit.
+    const data = await setup('0.015');
+    const { id } = await data.queue({ bytes: text('Soup 5\nTea 2'), type: 'text/plain' });
+    const asked: string[] = [];
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    data.jobs.reserve = async (attempt, amount, until, now) => {
+      asked.push(amount);
+      return reserve(attempt, amount, until, now);
+    };
+    const provider = model(() => ({}));
+    await data.runner(provider).tick();
+    // Both units, then one: the second is smaller, and then the job stops.
+    expect(asked).toHaveLength(2);
+    expect(new Decimal(asked[1] ?? '0').lessThan(asked[0] ?? '0')).toBe(true);
+    expect(provider.requests).toHaveLength(0);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'budget', cost: '0' });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent: '0', reserved: '0' });
+  });
+
+  it('stops with budget when an image does not fit what is left', async () => {
+    const data = await setup('0.02');
+    const png = new Uint8Array(
+      await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
+        .png()
+        .toBuffer(),
+    );
+    const { id } = await data.queue({ bytes: png, type: 'image/png' });
+    const provider = model(() => ({}));
+    await data.runner(provider).tick();
+    expect(provider.requests).toHaveLength(0);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'budget', cost: '0' });
   });
 });
 

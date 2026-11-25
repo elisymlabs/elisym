@@ -278,13 +278,13 @@ function translationRequest(input: TranslationRequestInput): {
 
 /** One translation call for a batch, built once (5.8): what `translateStrings` sends and its cost. */
 export interface TranslationCall {
-  asked: ReadonlyMap<string, MaskedText>;
-  keptSource: ReadonlySet<string>;
+  readonly asked: ReadonlyMap<string, Readonly<MaskedText>>;
+  readonly keptSource: ReadonlySet<string>;
   /** No request when nothing in the batch is sent. */
-  request: TurnRequest | undefined;
-  price: ModelPrice;
+  readonly request: Readonly<TurnRequest> | undefined;
+  readonly price: Readonly<ModelPrice>;
   /** What the call can cost at most, in USD: `request` estimated by `estimateTurnCost`, or zero. */
-  estimate: Decimal;
+  readonly estimate: Decimal;
 }
 
 /**
@@ -292,7 +292,7 @@ export interface TranslationCall {
  * built here once and `translateStrings` sends exactly it, so the reservation is the price of the
  * request sent; zero when nothing in it is sent. The run reserves the estimate before the call.
  */
-export function estimateTranslationCost(
+export function buildTranslationCall(
   input: TranslationRequestInput & { price: ModelPrice },
 ): TranslationCall {
   const { asked, keptSource, request } = translationRequest(input);

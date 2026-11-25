@@ -1,6 +1,6 @@
 import { FieldSchemaInputSchema, effectiveFieldSchema } from '@elisym/askr';
 import { describe, expect, it } from 'vitest';
-import { MAX_ITEMS_PER_CALL, estimateExtractionCost, extractItems } from '../src/extract';
+import { MAX_ITEMS_PER_CALL, buildExtractionCall, extractItems } from '../src/extract';
 import { createAnthropicProvider } from '../src/llm/anthropic';
 import { createOpenAiCompatibleProvider } from '../src/llm/openai-compatible';
 import { type LlmProvider, type TurnRequest, type TurnResponse, LlmError } from '../src/llm/types';
@@ -39,9 +39,9 @@ function stub(text: string, stopReason = 'end_turn'): LlmProvider & { requests: 
 
 /** One extraction call as the import makes it: built once, then sent. */
 function extractOnce(
-  input: Parameters<typeof estimateExtractionCost>[0] & { provider: LlmProvider },
+  input: Parameters<typeof buildExtractionCall>[0] & { provider: LlmProvider },
 ): ReturnType<typeof extractItems> {
-  return extractItems({ call: estimateExtractionCost(input), provider: input.provider });
+  return extractItems({ call: buildExtractionCall(input), provider: input.provider });
 }
 
 const UNITS = [

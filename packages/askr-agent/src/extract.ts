@@ -193,11 +193,11 @@ function extractionRequest(input: ExtractionRequestInput): TurnRequest {
 
 /** One extraction call, built once (5.8): the request `extractItems` sends and what it can cost. */
 export interface ExtractionCall {
-  source: ExtractionInput;
-  price: ModelPrice;
-  request: TurnRequest;
+  readonly source: Readonly<ExtractionInput>;
+  readonly price: Readonly<ModelPrice>;
+  readonly request: Readonly<TurnRequest>;
   /** What the call can cost at most, in USD: `request` estimated by `estimateTurnCost`. */
-  estimate: Decimal;
+  readonly estimate: Decimal;
 }
 
 /**
@@ -205,7 +205,7 @@ export interface ExtractionCall {
  * and `extractItems` sends exactly it, so the reservation is the price of the request sent. The
  * import reserves the estimate before the call.
  */
-export function estimateExtractionCost(
+export function buildExtractionCall(
   input: ExtractionRequestInput & { price: ModelPrice },
 ): ExtractionCall {
   const request = extractionRequest(input);

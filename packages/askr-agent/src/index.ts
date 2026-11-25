@@ -14,7 +14,7 @@ export {
   type ExtractionResult,
   type TextUnit,
   MAX_ITEMS_PER_CALL,
-  estimateExtractionCost,
+  buildExtractionCall,
   extractItems,
 } from './extract';
 export { FENCE_RULE, fence, sanitizeText } from './fence';
@@ -22,6 +22,7 @@ export {
   BLOCK_FRAME_TOKENS,
   IMAGE_INPUT_TOKENS,
   MESSAGE_FRAME_TOKENS,
+  TOOLS_PROMPT_TOKENS,
   estimateTurnCost,
   maxInputTokens,
 } from './llm/estimate';
@@ -83,7 +84,7 @@ export {
   type TranslationResult,
   type TranslationSource,
   TranslationCutError,
-  estimateTranslationCost,
+  buildTranslationCall,
   maskNumbers,
   neverSent,
   tooNumberHeavy,

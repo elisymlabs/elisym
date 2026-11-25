@@ -1,5 +1,6 @@
 import { FieldSchemaInputSchema, effectiveFieldSchema } from '@elisym/askr';
 import { type LlmProvider, StoreCatalog, type TurnRequest } from '@elisym/askr-agent';
+import Decimal from 'decimal.js-light';
 import { describe, expect, it } from 'vitest';
 import { createStorefrontApi } from '../src/gateway/storefront';
 import { JobBudget } from '../src/state/job-budget';
@@ -196,7 +197,23 @@ describe('the translation runner (7, N21)', () => {
         ),
       );
     });
-    const run = runner(data, model, '0.0011');
+    // The cap fits the first call's full estimate (reserved, never clamped) but, once that call
+    // is charged, not another one: learned from what an uncapped run reserves for its first call.
+    const probe = await setup();
+    const reserved: string[] = [];
+    const reserve = probe.jobs.reserve.bind(probe.jobs);
+    probe.jobs.reserve = async (attempt, amount, ...rest) => {
+      reserved.push(amount);
+      return reserve(attempt, amount, ...rest);
+    };
+    const probeRun = runner(probe, fakeTranslator(), '1');
+    await probeRun.enqueueFor(probe.store.owner);
+    await probeRun.tick();
+    const [firstEstimate] = reserved;
+    if (firstEstimate === undefined) {
+      throw new Error('the uncapped run reserved nothing');
+    }
+    const run = runner(data, model, new Decimal(firstEstimate).plus('0.0005').toString());
     await run.enqueueFor(data.store.owner);
     await run.tick();
     expect(model.calls).toBe(1);

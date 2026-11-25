@@ -7,8 +7,10 @@ import {
 import {
   type LlmProvider,
   type ModelPrice,
+  type ExtractionCall,
+  type ExtractionInput,
   type TextUnit,
-  estimateExtractionCost,
+  buildExtractionCall,
   extractItems,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
@@ -21,7 +23,7 @@ import { chargeOf, keepLease } from './job-run';
 
 /** How often an idle runner looks for a job. */
 const POLL_MS = 5_000;
-/** Text units per extraction call. */
+/** Text units per extraction call, at most: halved while a call's estimate does not fit (5.8). */
 const UNITS_PER_CALL = 150;
 
 /** The model imports use: a vision-capable one, with its price (5.3). */
@@ -96,10 +98,25 @@ function fileTypeOf(contentType: string | null): ParserFileType | undefined {
 
 const refKey = (ref: SourceRef) => JSON.stringify(ref);
 
+/** What an import's model calls need of its store. */
+interface ImportStore {
+  schema: EffectiveFieldSchema;
+  language: string;
+  currency: string;
+}
+
+interface ImportAttempt {
+  jobId: string;
+  attempt: number;
+  owner: string;
+  kind: 'import';
+}
+
 /**
  * The import worker (5.3): takes one job at a time, renews its lease every 30 s (and its job
  * budget reservation's deadline with it), reads each file (an Askr CSV deterministically; any
- * other file through the parser child and the model, each call reserving its own estimate), and
+ * other file through the parser child and the model, each call reserving its full estimate and
+ * made smaller when that does not fit), and
  * leaves a draft for review: only an Askr CSV's strict values come accepted. A lost lease stops
  * the job at its next write.
  */
@@ -205,17 +222,22 @@ export class ImportRunner {
           throw new JobStop('import_unavailable');
         }
         const texts = new Map(units.map((unit) => [refKey(unit.ref), unit.text]));
-        const sources: ({ kind: 'text'; units: TextUnit[] } | (typeof images)[number])[] = [];
-        for (let start = 0; start < units.length; start += UNITS_PER_CALL) {
-          sources.push({ kind: 'text', units: units.slice(start, start + UNITS_PER_CALL) });
-        }
-        sources.push(...images);
-        const items: DraftItem[] = [];
-        for (const source of sources) {
+        const items = await this.extractUnits(model, attempt, tally, store, units, draft, lost);
+        for (const image of images) {
           if (lost()) {
             throw new JobStop('lease_lost');
           }
-          items.push(...(await this.extractOne(model, attempt, tally, store, source, draft)));
+          const source: ExtractionInput = {
+            kind: 'image',
+            ref: image.ref,
+            mediaType: image.mediaType,
+            data: image.data,
+          };
+          const call = this.callFor(model, store, source);
+          if (!(await this.reserveCall(model, attempt, tally, call))) {
+            throw new JobStop('budget');
+          }
+          items.push(...(await this.extractOne(model, attempt, tally, call, draft)));
         }
         // What the model read waits for the merchant's tick, every strict value of it (5.5).
         for (const item of items) {
@@ -249,49 +271,85 @@ export class ImportRunner {
   }
 
   /**
-   * One model call within the job's cap and the store's job budget (5.8): it reserves what this
-   * one call can cost at most (`estimateExtractionCost`), capped by what is left of the job's cap,
-   * and is refused only when that does not fit the store's job budget. Its items; what it charged
-   * (its price, in full even above the reservation) is added to `tally.spent`, a failed call's too.
+   * A file part's text units, `UNITS_PER_CALL` a call (5.8): a call whose full estimate does not
+   * fit what is left of the job's cap or the store's job budget is built again for half as many
+   * units, and later calls of the part keep that smaller size; only a single unit that does not
+   * fit stops the job with `budget`. The items of every call.
    */
-  private async extractOne(
+  private async extractUnits(
     model: ImportModel,
-    attempt: { jobId: string; attempt: number; owner: string; kind: 'import' },
+    attempt: ImportAttempt,
     tally: { spent: Decimal },
-    store: { schema: EffectiveFieldSchema; language: string; currency: string },
-    source:
-      | { kind: 'text'; units: TextUnit[] }
-      | { ref: SourceRef; mediaType: 'image/jpeg'; data: string },
+    store: ImportStore,
+    units: readonly TextUnit[],
     draft: ImportDraft,
+    lost: () => boolean,
   ): Promise<DraftItem[]> {
+    const items: DraftItem[] = [];
+    let size = UNITS_PER_CALL;
+    let start = 0;
+    while (start < units.length) {
+      if (lost()) {
+        throw new JobStop('lease_lost');
+      }
+      const part = units.slice(start, start + size);
+      const call = this.callFor(model, store, { kind: 'text', units: part });
+      if (await this.reserveCall(model, attempt, tally, call)) {
+        items.push(...(await this.extractOne(model, attempt, tally, call, draft)));
+        start += part.length;
+      } else if (part.length > 1) {
+        size = Math.ceil(part.length / 2);
+      } else {
+        throw new JobStop('budget');
+      }
+    }
+    return items;
+  }
+
+  private callFor(model: ImportModel, store: ImportStore, source: ExtractionInput): ExtractionCall {
+    return buildExtractionCall({
+      price: model.price,
+      source,
+      schema: store.schema,
+      language: store.language,
+      currency: store.currency,
+    });
+  }
+
+  /**
+   * Reserve a call's full estimate (5.8): false, nothing reserved, when it is above what is left
+   * of the job's cap or does not fit the store's job budget (the caller then makes the call
+   * smaller); a job whose cap is spent stops with `budget`.
+   */
+  private async reserveCall(
+    model: ImportModel,
+    attempt: ImportAttempt,
+    tally: { spent: Decimal },
+    call: ExtractionCall,
+  ): Promise<boolean> {
     const capLeft = new Decimal(model.maxUsd).minus(tally.spent);
     if (capLeft.lessThanOrEqualTo(0)) {
       throw new JobStop('budget');
     }
-    const request = {
-      price: model.price,
-      source:
-        'kind' in source
-          ? source
-          : {
-              kind: 'image' as const,
-              ref: source.ref,
-              mediaType: source.mediaType,
-              data: source.data,
-            },
-      schema: store.schema,
-      language: store.language,
-      currency: store.currency,
-    };
-    const call = estimateExtractionCost(request);
-    const { estimate } = call;
-    const reserved = estimate.lessThan(capLeft) ? estimate : capLeft;
-    const now = this.now();
-    if (
-      !(await this.deps.jobs.reserve(attempt, reserved.toString(), now + IMPORT_LEASE_SECS, now))
-    ) {
-      throw new JobStop('budget');
+    if (call.estimate.greaterThan(capLeft)) {
+      return false;
     }
+    const now = this.now();
+    return this.deps.jobs.reserve(attempt, call.estimate.toString(), now + IMPORT_LEASE_SECS, now);
+  }
+
+  /**
+   * One reserved model call (5.8): its items; what it charged (its price, in full even above its
+   * estimate, which only a real estimator miss can be, and logged then) is settled and added to
+   * `tally.spent`, a failed call's too.
+   */
+  private async extractOne(
+    model: ImportModel,
+    attempt: ImportAttempt,
+    tally: { spent: Decimal },
+    call: ExtractionCall,
+    draft: ImportDraft,
+  ): Promise<DraftItem[]> {
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     try {
       const result = await extractItems({ call, provider: model.provider });
@@ -304,9 +362,11 @@ export class ImportRunner {
       }
       throw error;
     } finally {
-      const charged = chargeOf(outcome, reserved);
-      if (charged.greaterThan(reserved)) {
-        this.log(`import ${attempt.jobId}: a call cost ${charged} over its ${reserved} estimate`);
+      const charged = chargeOf(outcome, call.estimate);
+      if (charged.greaterThan(call.estimate)) {
+        this.log(
+          `import ${attempt.jobId}: a call cost ${charged}, over its ${call.estimate} estimate`,
+        );
       }
       await this.deps.jobs.settle(attempt, charged.toString());
       tally.spent = tally.spent.plus(charged);

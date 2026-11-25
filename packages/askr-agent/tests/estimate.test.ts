@@ -1,16 +1,17 @@
 import { FieldSchemaInputSchema, effectiveFieldSchema } from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import { describe, expect, it } from 'vitest';
-import { estimateExtractionCost, extractItems } from '../src/extract';
+import { buildExtractionCall, extractItems } from '../src/extract';
 import {
   BLOCK_FRAME_TOKENS,
   IMAGE_INPUT_TOKENS,
   MESSAGE_FRAME_TOKENS,
+  TOOLS_PROMPT_TOKENS,
   estimateTurnCost,
   maxInputTokens,
 } from '../src/llm/estimate';
 import type { LlmProvider, TurnRequest } from '../src/llm/types';
-import { estimateTranslationCost, translateStrings } from '../src/translate';
+import { buildTranslationCall, translateStrings } from '../src/translate';
 
 const PRICE = { input: '3', cachedInput: '0.3', cacheWrite: '3.75', output: '15' };
 const SCHEMA = effectiveFieldSchema(FieldSchemaInputSchema.parse({ fields: [] }));
@@ -79,9 +80,16 @@ describe('one call estimate (5.8)', () => {
     };
     const schema = JSON.stringify({ type: 'object', properties: {} });
     // The tool spec: 'go' + 'Find' + its schema; the call: 'go' + '{"q":"ab"}'; the result:
-    // 'result'. Two messages (16 each), three blocks (the spec and two content blocks, 8 each).
-    const bytes = 2 + 4 + schema.length + 2 + '{"q":"ab"}'.length + 'result'.length;
-    expect(maxInputTokens(request)).toBe(bytes + 2 * 16 + 3 * 8);
+    // 'result'. Two messages (16 each), three blocks (the spec and two content blocks, 8 each),
+    // and 1 000 once for the tool-use prompt the provider adds when tools are sent.
+    const specBytes = 2 + 4 + schema.length;
+    const messageBytes = 2 + '{"q":"ab"}'.length + 'result'.length;
+    expect(TOOLS_PROMPT_TOKENS).toBe(1_000);
+    expect(maxInputTokens(request)).toBe(specBytes + messageBytes + 2 * 16 + 3 * 8 + 1_000);
+    // Two tool specs still add the tool-use prompt once; no tools, none.
+    const twoTools = { ...request, tools: [...request.tools, ...request.tools] };
+    expect(maxInputTokens(twoTools)).toBe(2 * specBytes + messageBytes + 2 * 16 + 4 * 8 + 1_000);
+    expect(maxInputTokens({ ...request, tools: [] })).toBe(messageBytes + 2 * 16 + 2 * 8);
   });
 
   it('prices the most input tokens at the cache-write price when it is dearer, and max_tokens', () => {
@@ -96,6 +104,15 @@ describe('one call estimate (5.8)', () => {
     expect(estimateTurnCost(request, PRICE).toString()).toBe(expected.toString());
   });
 
+  it('prices the most input tokens at the cached-input price when it is the dearest', () => {
+    const request = { system: [{ text: 'ab' }], messages: [], tools: [], maxTokens: 1_000 };
+    const price = { input: '3', cachedInput: '5', cacheWrite: '4', output: '15' };
+    // 2 tokens and one block margin (8) at 5 USD a million plus 1 000 at 15.
+    const expected = new Decimal(10).times('5').plus(new Decimal(1_000).times('15')).div(1_000_000);
+    expect(expected.toString()).toBe('0.01505');
+    expect(estimateTurnCost(request, price).toString()).toBe(expected.toString());
+  });
+
   it('prices the most input tokens at the input price when cache write is cheaper', () => {
     const request = { system: [{ text: 'ab' }], messages: [], tools: [], maxTokens: 1_000 };
     const price = { input: '3', cachedInput: '0.3', cacheWrite: '2', output: '15' };
@@ -106,7 +123,7 @@ describe('one call estimate (5.8)', () => {
   });
 
   it('an extraction reserves its 16 000 answer tokens, and an image more than its text', () => {
-    const text = estimateExtractionCost({
+    const text = buildExtractionCall({
       price: PRICE,
       source: {
         kind: 'text',
@@ -116,7 +133,7 @@ describe('one call estimate (5.8)', () => {
       language: 'en',
       currency: 'USD',
     }).estimate;
-    const image = estimateExtractionCost({
+    const image = buildExtractionCall({
       price: PRICE,
       source: {
         kind: 'image',
@@ -135,14 +152,14 @@ describe('one call estimate (5.8)', () => {
 
   it('a translation with nothing to send costs nothing; one to send reserves its 8 000 answer tokens', () => {
     expect(
-      estimateTranslationCost({
+      buildTranslationCall({
         price: PRICE,
         sources: [],
         from: 'en',
         to: 'de',
       }).estimate.toString(),
     ).toBe('0');
-    const one = estimateTranslationCost({
+    const one = buildTranslationCall({
       price: PRICE,
       sources: [{ id: 'a', text: 'Soup' }],
       from: 'en',
@@ -153,7 +170,7 @@ describe('one call estimate (5.8)', () => {
   });
 
   it('the request sent is the very request estimated, for an extraction and a translation', async () => {
-    const extraction = estimateExtractionCost({
+    const extraction = buildExtractionCall({
       price: PRICE,
       source: {
         kind: 'text',
@@ -170,7 +187,7 @@ describe('one call estimate (5.8)', () => {
       estimateTurnCost(extraction.request, PRICE).toString(),
     );
 
-    const translation = estimateTranslationCost({
+    const translation = buildTranslationCall({
       price: PRICE,
       sources: [{ id: 'a', text: 'Soup' }],
       from: 'en',
@@ -184,5 +201,48 @@ describe('one call estimate (5.8)', () => {
     }
     expect(translator.requests).toEqual([sent]);
     expect(translation.estimate.toString()).toBe(estimateTurnCost(sent, PRICE).toString());
+  });
+
+  it('a call is unchanged after it is sent, even when its answer keeps a source', async () => {
+    const extraction = buildExtractionCall({
+      price: PRICE,
+      source: {
+        kind: 'text',
+        units: [{ ref: { kind: 'lines', file: 0, from: 0, to: 0 }, text: 'Soup 5' }],
+      },
+      schema: SCHEMA,
+      language: 'en',
+      currency: 'USD',
+    });
+    const extractionBefore = JSON.stringify(extraction);
+    await extractItems({ call: extraction, provider: recorder('{"items": []}') });
+    expect(JSON.stringify(extraction)).toBe(extractionBefore);
+
+    const translation = buildTranslationCall({
+      price: PRICE,
+      sources: [
+        { id: 'a', text: 'Soup 5' },
+        { id: 'b', text: 'Tea' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    const snapshot = () =>
+      JSON.stringify({
+        asked: [...translation.asked],
+        keptSource: [...translation.keptSource],
+        request: translation.request,
+        price: translation.price,
+        estimate: translation.estimate.toString(),
+      });
+    const before = snapshot();
+    // 'a' loses its number: the result keeps its source, the call's own set stays as it was.
+    const result = await translateStrings({
+      call: translation,
+      provider: recorder('{"translations": {"a": "Suppe", "b": "Tee"}}'),
+    });
+    expect([...result.keptSource]).toEqual(['a']);
+    expect(translation.keptSource.size).toBe(0);
+    expect(snapshot()).toBe(before);
   });
 });

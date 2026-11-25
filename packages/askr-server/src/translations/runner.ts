@@ -5,7 +5,7 @@ import {
   type TranslationResult,
   type TranslationSource,
   TranslationCutError,
-  estimateTranslationCost,
+  buildTranslationCall,
   maskNumbers,
   neverSent,
   translateStrings,
@@ -209,25 +209,21 @@ export class TranslationRunner {
   }
 
   /**
-   * One call for a batch, each call reserving what it can cost at most (its estimate, capped by
-   * what is left of the run's cap) and charged its price, never more than that. An answer cut at its token cap (F2) is
-   * asked again in halves within the run; a single string still cut keeps its source text, so it
-   * is not asked (and paid for) again. A string never sent (number-heavy, holding a placeholder
-   * bracket, or masking to numbers glued across an invisible character) keeps its source text up
-   * front, so a half never repeats a prompt already cut and paid for (round 12 F1); with nothing
-   * left to send, no call is made and nothing is reserved. Never-sent strings are recorded (at no
+   * One call for a batch, reserving its full estimate (what it can cost at most) and charged its
+   * price, in full even above that estimate (only a real estimator miss, logged). A batch whose
+   * estimate does not fit what is left of the run's cap or the store's job budget is asked in
+   * halves; a single string that does not fit stops the run (`stopped`) and waits for a later
+   * one, it does not keep its source text. An answer cut at its token cap (F2) is asked again in
+   * halves within the run; a single string still cut keeps its source text, so it is not asked
+   * (and paid for) again. A string never sent (number-heavy, holding a placeholder bracket, or
+   * masking to numbers glued across an invisible character) keeps its source text up front, so a
+   * half never repeats a prompt already cut and paid for (round 12 F1); with nothing left to
+   * send, no call is made and nothing is reserved. Never-sent strings are recorded (at no
    * cost) even when the batch then stops at its reservation. `stopped`: the cap, the budget or the
    * lease ended the run before every string was asked; what came back so far is still returned,
    * with the error of a half that failed after others answered.
    */
-  private async translateBatch(input: {
-    job: ClaimedTranslation;
-    attempt: JobAttempt;
-    batch: readonly TranslationSource[];
-    from: string;
-    spending: { spent: Decimal };
-    lease: { lost: () => boolean };
-  }): Promise<BatchOutcome> {
+  private async translateBatch(input: BatchInput): Promise<BatchOutcome> {
     const { holder, model } = this.deps;
     const { job, attempt, spending } = input;
     const texts = new Map<string, string>();
@@ -243,29 +239,35 @@ export class TranslationRunner {
     if (batch.length === 0) {
       return { texts, kept, stopped: false };
     }
-    // One call's estimate, capped by what is left of the run's cap (5.8).
+    // The call's full estimate is reserved; one that does not fit is asked in halves (5.8).
     const capLeft = new Decimal(model.maxUsd).minus(spending.spent);
-    const call = estimateTranslationCost({
+    const call = buildTranslationCall({
       price: model.price,
       sources: batch,
       from: input.from,
       to: job.lang,
     });
-    const { estimate } = call;
-    const reserved = estimate.lessThan(capLeft) ? estimate : capLeft;
     const now = this.now();
     if (
       input.lease.lost() ||
       capLeft.lessThanOrEqualTo(0) ||
-      !(await this.deps.translations.renew(job, holder, now)) ||
-      !(await this.deps.jobs.reserve(
-        attempt,
-        reserved.toString(),
-        now + TRANSLATION_LEASE_SECS,
-        now,
-      ))
+      !(await this.deps.translations.renew(job, holder, now))
     ) {
       return { texts, kept, stopped: true };
+    }
+    const fits =
+      call.estimate.lessThanOrEqualTo(capLeft) &&
+      (await this.deps.jobs.reserve(
+        attempt,
+        call.estimate.toString(),
+        now + TRANSLATION_LEASE_SECS,
+        now,
+      ));
+    if (!fits) {
+      if (batch.length === 1) {
+        return { texts, kept, stopped: true };
+      }
+      return this.inHalves(input, batch, texts, kept);
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
@@ -279,10 +281,10 @@ export class TranslationRunner {
       }
     } finally {
       // The call's own price (a failed one's too), in full even above its estimate.
-      const charged = chargeOf(outcome, reserved);
-      if (charged.greaterThan(reserved)) {
+      const charged = chargeOf(outcome, call.estimate);
+      if (charged.greaterThan(call.estimate)) {
         this.log(
-          `translation ${attempt.jobId}: a call cost ${charged} over its ${reserved} estimate`,
+          `translation ${attempt.jobId}: a call cost ${charged}, over its ${call.estimate} estimate`,
         );
       }
       await this.deps.jobs.settle(attempt, charged.toString());
@@ -304,6 +306,19 @@ export class TranslationRunner {
       keepSource(batch, only.id, texts, kept);
       return { texts, kept, stopped: false };
     }
+    return this.inHalves(input, batch, texts, kept);
+  }
+
+  /**
+   * Ask a batch again in two halves, one after the other, adding what each brings to `texts` and
+   * `kept`; stops at the first half that stops (its error, if any, carried after what came back).
+   */
+  private async inHalves(
+    input: BatchInput,
+    batch: readonly TranslationSource[],
+    texts: Map<string, string>,
+    kept: Set<string>,
+  ): Promise<BatchOutcome> {
     const middle = Math.ceil(batch.length / 2);
     for (const half of [batch.slice(0, middle), batch.slice(middle)]) {
       let part: BatchOutcome;
@@ -330,6 +345,15 @@ export class TranslationRunner {
     }
     return { texts, kept, stopped: false };
   }
+}
+
+interface BatchInput {
+  job: ClaimedTranslation;
+  attempt: JobAttempt;
+  batch: readonly TranslationSource[];
+  from: string;
+  spending: { spent: Decimal };
+  lease: { lost: () => boolean };
 }
 
 interface BatchOutcome {

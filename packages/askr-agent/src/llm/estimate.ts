@@ -22,6 +22,11 @@ export const MESSAGE_FRAME_TOKENS = 16;
  * content block and tool spec, counted on top of its bytes so the estimate stays an upper bound.
  */
 export const BLOCK_FRAME_TOKENS = 8;
+/**
+ * A margin for the tool-use instructions a provider adds on its own when a request sends tools
+ * (5.8): counted once on top of the tool specs, so the bound holds for such requests too.
+ */
+export const TOOLS_PROMPT_TOKENS = 1_000;
 const MILLION = new Decimal(1_000_000);
 
 function blockText(block: ContentBlock): string {
@@ -44,8 +49,9 @@ function blockText(block: ContentBlock): string {
 /**
  * The most input tokens a request can be billed (5.8): every UTF-8 byte of its system prompt,
  * messages and tool specs counted as a token (an upper bound for any tokenizer), plus
- * `IMAGE_INPUT_TOKENS` for each image, `MESSAGE_FRAME_TOKENS` for each message and
- * `BLOCK_FRAME_TOKENS` for each block and tool spec.
+ * `IMAGE_INPUT_TOKENS` for each image, `MESSAGE_FRAME_TOKENS` for each message,
+ * `BLOCK_FRAME_TOKENS` for each block and tool spec, and `TOOLS_PROMPT_TOKENS` once when it sends
+ * tools (the provider's hidden tool-use prompt): an upper bound for requests with tools too.
  */
 export function maxInputTokens(
   request: Pick<TurnRequest, 'system' | 'messages' | 'tools'>,
@@ -62,26 +68,31 @@ export function maxInputTokens(
   const contentBlocks = request.messages.flatMap((message) => message.content);
   const images = contentBlocks.filter((block) => block.type === 'image').length;
   const blocks = request.system.length + contentBlocks.length + request.tools.length;
+  const toolsPrompt = request.tools.length > 0 ? TOOLS_PROMPT_TOKENS : 0;
   return (
     Math.ceil(bytes / BYTES_PER_TOKEN) +
     images * IMAGE_INPUT_TOKENS +
     request.messages.length * MESSAGE_FRAME_TOKENS +
-    blocks * BLOCK_FRAME_TOKENS
+    blocks * BLOCK_FRAME_TOKENS +
+    toolsPrompt
   );
 }
 
 /**
- * What one call can cost at most, in USD, exact (5.8): its most input tokens at the dearer of the
- * input and cache-write prices, plus its `maxTokens` at the output price. A job reserves this per
- * call, not its whole cap.
+ * What one call can cost at most, in USD, exact (5.8): its most input tokens at the dearest of the
+ * input, cached-input and cache-write prices, plus its `maxTokens` at the output price. A job
+ * reserves this per call, not its whole cap.
  */
 export function estimateTurnCost(
   request: Pick<TurnRequest, 'system' | 'messages' | 'tools' | 'maxTokens'>,
   price: ModelPrice,
 ): Decimal {
-  const input = new Decimal(price.input);
-  const cacheWrite = new Decimal(price.cacheWrite);
-  const inputPrice = cacheWrite.greaterThan(input) ? cacheWrite : input;
+  const inputPrice = [price.cachedInput, price.cacheWrite]
+    .map((value) => new Decimal(value))
+    .reduce(
+      (dearest, candidate) => (candidate.greaterThan(dearest) ? candidate : dearest),
+      new Decimal(price.input),
+    );
   return new Decimal(maxInputTokens(request))
     .times(inputPrice)
     .plus(new Decimal(request.maxTokens).times(price.output))
