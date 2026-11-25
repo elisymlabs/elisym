@@ -1,14 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { buildCatalogItemEvent, parseCatalogItem } from '../src/events/catalog-item';
-import {
-  type FieldDefinition,
-  FieldSchemaInputSchema,
-  effectiveFieldSchema,
-} from '../src/events/field-schema';
+import { FieldSchemaInputSchema, effectiveFieldSchema } from '../src/events/field-schema';
 import {
   type DraftItem,
   type SourceRef,
-  autoAcceptStrict,
   importItemD,
   mergeDraftItem,
   planImport,
@@ -35,155 +30,7 @@ const SCHEMA = effectiveFieldSchema(
     ],
   }),
 );
-const ALLERGENS = SCHEMA.fields[0] as FieldDefinition;
-const SPICY = SCHEMA.fields[1] as FieldDefinition;
 const ROW: SourceRef = { kind: 'row', file: 0, row: 3 };
-
-const accept = (input: {
-  valueId: string;
-  evidence: string | undefined;
-  sourceText: string | undefined;
-  language?: string;
-  sourceRef?: SourceRef;
-  field?: FieldDefinition;
-  title?: string;
-}) =>
-  autoAcceptStrict({
-    field: input.field ?? ALLERGENS,
-    valueId: input.valueId,
-    evidence: input.evidence,
-    sourceText: input.sourceText,
-    sourceRef: input.sourceRef ?? ROW,
-    // The row's first word stands for the item's title unless the test names one.
-    title: input.title ?? /^[\p{L}\p{N}]+/u.exec(input.sourceText ?? '')?.[0] ?? '',
-    otherTitles: [],
-    language: input.language ?? 'en',
-  });
-
-describe('strict values from an import (5.5)', () => {
-  it('accepts a positive value whose evidence is in its own row and names the label', () => {
-    expect(
-      accept({
-        valueId: 'milk',
-        evidence: 'contains milk',
-        sourceText: 'Latte; 4.50; contains  MILK',
-      }),
-    ).toBe(true);
-    expect(
-      accept({ valueId: 'nuts', evidence: 'peanuts', sourceText: 'Satay; allergens: peanuts' }),
-    ).toBe(true);
-    // Named but never stated: a list of words is not "contains".
-    expect(accept({ valueId: 'nuts', evidence: 'peanuts', sourceText: 'Satay, peanuts' })).toBe(
-      false,
-    );
-  });
-
-  it('rejects evidence from another row, without the label, or invented by the model', () => {
-    expect(
-      accept({ valueId: 'milk', evidence: 'contains milk', sourceText: 'Espresso; 2.00' }),
-    ).toBe(false);
-    expect(accept({ valueId: 'milk', evidence: 'creamy', sourceText: 'Latte, creamy' })).toBe(
-      false,
-    );
-    expect(accept({ valueId: 'milk', evidence: undefined, sourceText: 'Latte, milk' })).toBe(false);
-    // A word that only contains the label is not the label.
-    expect(accept({ valueId: 'milk', evidence: 'milkshake', sourceText: 'milkshake' })).toBe(false);
-  });
-
-  it('never accepts a negated or doubtful mention, on either side of the label', () => {
-    for (const evidence of [
-      'gluten-free',
-      'free of nuts',
-      'nuts: no',
-      'Nuts - none',
-      'may contain traces of nuts',
-      'made in a facility that handles nuts',
-      'no milk',
-    ]) {
-      const valueId = /nuts/i.test(evidence) ? 'nuts' : /milk/i.test(evidence) ? 'milk' : 'gluten';
-      expect(accept({ valueId, evidence, sourceText: evidence }), evidence).toBe(false);
-    }
-    // cspell:disable
-    expect(
-      accept({
-        valueId: 'gluten',
-        evidence: 'без глютена',
-        sourceText: 'Хлеб без глютена',
-        language: 'ru',
-      }),
-    ).toBe(false);
-    expect(
-      accept({
-        valueId: 'gluten',
-        evidence: 'глютен',
-        sourceText: 'Хлеб, содержит глютен',
-        language: 'ru',
-      }),
-    ).toBe(true);
-    // cspell:enable
-  });
-
-  it('reads the source around the label, not only the words the extractor chose (review)', () => {
-    // The model picks "nuts" out of "no nuts": the "no" outside its evidence still counts.
-    expect(accept({ valueId: 'nuts', evidence: 'nuts', sourceText: 'Satay sauce, no nuts' })).toBe(
-      false,
-    );
-    expect(accept({ valueId: 'milk', evidence: 'milk', sourceText: 'Latte; contains milk' })).toBe(
-      true,
-    );
-    // Table answers: a one-letter or 0 cell, or a "no" mark.
-    for (const sourceText of [
-      'Nuts: N',
-      'nuts | x',
-      'Nuts 0',
-      'Nuts: Y',
-      'nuts \u2717',
-      'Nuts: false',
-    ]) {
-      expect(accept({ valueId: 'nuts', evidence: 'Nuts', sourceText }), sourceText).toBe(false);
-    }
-    // An empty or dashed cell next to the label states nothing.
-    for (const sourceText of ['Pad thai | Nuts: -', 'Pad thai | nuts \u2014', 'Pad thai, nuts:']) {
-      expect(accept({ valueId: 'nuts', evidence: 'nuts', sourceText }), sourceText).toBe(false);
-    }
-    // Evidence word for word in the source, punctuation aside.
-    expect(
-      accept({ valueId: 'nuts', evidence: 'with nuts inside', sourceText: 'with nuts, inside' }),
-    ).toBe(true);
-    expect(accept({ valueId: 'nuts', evidence: 'peanut', sourceText: 'peanuts' })).toBe(false);
-  });
-
-  it('never accepts none, a bool, an image source, or a language without a marker list', () => {
-    expect(accept({ valueId: 'none', evidence: 'none', sourceText: 'none' })).toBe(false);
-    expect(accept({ valueId: 'yes', evidence: 'spicy', sourceText: 'spicy', field: SPICY })).toBe(
-      false,
-    );
-    expect(
-      accept({
-        valueId: 'milk',
-        evidence: 'milk',
-        sourceText: 'milk',
-        sourceRef: { kind: 'image', file: 0 },
-      }),
-    ).toBe(false);
-    expect(accept({ valueId: 'milk', evidence: 'milk', sourceText: 'milk', language: 'ja' })).toBe(
-      false,
-    );
-    expect(accept({ valueId: 'milk', evidence: 'milk', sourceText: 'milk', language: 'it' })).toBe(
-      false,
-    );
-  });
-
-  it('counts only aliases the schema had before the import', () => {
-    const before = {
-      ...ALLERGENS,
-      values: ALLERGENS.values.map((value) => ({ ...value, aliases: [] })),
-    };
-    expect(
-      accept({ valueId: 'nuts', evidence: 'peanuts', sourceText: 'peanuts', field: before }),
-    ).toBe(false);
-  });
-});
 
 describe('importItemD and planImport (5.4)', () => {
   it('a d of hex for any script, distinct for repeated rows', async () => {
@@ -321,6 +168,30 @@ describe('mergeDraftItem (5.4, S1)', () => {
       decisions: { strictValues: { allergens: ['nuts'] }, conflicts: { allergens: 'draft' } },
     });
     expect(attrValues(taken, 'allergens')).toEqual(['nuts']);
+  });
+
+  it('a ticked value fills an unknown strict field with no conflict to resolve (5.4)', () => {
+    // Unknown: the listing has no allergens tag. Neither "keep" (the default) nor any conflict
+    // choice is needed: the ticked draft value is written.
+    const unknown = listing([{ name: 'origin', value: 'Italy' }]);
+    const filled = mergeDraftItem({
+      draft: draft([{ name: 'allergens', values: ['nuts'] }]),
+      action: { kind: 'update', d: 'latte' },
+      existing: unknown,
+      currency: 'EUR',
+      schema: SCHEMA,
+      decisions: { strictValues: { allergens: ['nuts'] } },
+    });
+    expect(attrValues(filled, 'allergens')).toEqual(['nuts']);
+    // Not ticked: it stays unknown.
+    const unticked = mergeDraftItem({
+      draft: draft([{ name: 'allergens', values: ['nuts'] }]),
+      action: { kind: 'update', d: 'latte' },
+      existing: unknown,
+      currency: 'EUR',
+      schema: SCHEMA,
+    });
+    expect(attrValues(unticked, 'allergens')).toEqual([]);
   });
 
   it('a changed strict list loses all-listed unless ticked again; an equal one keeps it', () => {

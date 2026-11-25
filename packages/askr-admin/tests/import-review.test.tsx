@@ -373,6 +373,72 @@ describe('what a draft row becomes (5.4, F13)', () => {
     expect(skipped.changes.at(-1)?.skip).toBe(false);
   });
 
+  it('a value the model read is never ticked for the merchant: every one says (confirm) (5.5)', async () => {
+    const { container } = await row({
+      row: { ...draftRow(), accepted: {} },
+      choice: { ...CHOICE, strictValues: {} },
+    });
+    expect(labelled(container, 'Milk (confirm)').checked).toBe(false);
+    expect(labelled(container, 'Nuts (confirm)').checked).toBe(false);
+    // Nothing ticked: no "This list is complete" to tick yet, and nothing to untick.
+    expect(container.textContent).not.toContain('This list is complete');
+    expect(container.textContent).not.toContain('Untick all');
+  });
+
+  it('"Tick all n found" ticks every value read only after "Yes, they are right" (5.5)', async () => {
+    const { container, changes } = await row({
+      row: { ...draftRow(), accepted: {} },
+      choice: { ...CHOICE, strictValues: {}, complete: [] },
+    });
+    await click(buttonNamed(container, 'Tick all 2 found'));
+    // The first click only asks.
+    expect(changes).toEqual([]);
+    expect(container.textContent).toContain('Tick Milk, Nuts for Allergens?');
+    await click(buttonNamed(container, 'Cancel'));
+    expect(changes).toEqual([]);
+    await click(buttonNamed(container, 'Tick all 2 found'));
+    await click(buttonNamed(container, 'Yes, they are right'));
+    expect(changes).toEqual([
+      expect.objectContaining({ strictValues: { allergens: ['milk', 'nuts'] }, complete: [] }),
+    ]);
+  });
+
+  it('"Tick all" keeps what is ticked, takes back the complete mark, and is gone once all are ticked', async () => {
+    const { container, changes } = await row({ choice: { ...CHOICE, complete: ['allergens'] } });
+    await click(buttonNamed(container, 'Tick all 2 found'));
+    await click(buttonNamed(container, 'Yes, they are right'));
+    expect(changes.at(-1)).toEqual(
+      expect.objectContaining({ strictValues: { allergens: ['milk', 'nuts'] }, complete: [] }),
+    );
+    await mounted?.unmount();
+    mounted = undefined;
+    const all = await row({ choice: { ...CHOICE, strictValues: { allergens: ['milk', 'nuts'] } } });
+    expect(all.container.textContent).not.toContain('Tick all');
+    // Still never ticked for the merchant.
+    expect(labelled(all.container, 'This list is complete').checked).toBe(false);
+  });
+
+  it('"Untick all" clears the field and its complete mark, with no question', async () => {
+    const { container, changes } = await row({
+      choice: { ...CHOICE, strictValues: { allergens: ['milk', 'nuts'] }, complete: ['allergens'] },
+    });
+    await click(buttonNamed(container, 'Untick all'));
+    expect(changes).toEqual([
+      expect.objectContaining({ strictValues: { allergens: [] }, complete: [] }),
+    ]);
+  });
+
+  it('a ticked value for a field the product leaves unknown is no conflict (5.4)', async () => {
+    const latte = product('latte', 'Latte', { attrs: [{ name: 'origin', value: 'Italy' }] });
+    const { container } = await row({
+      plan: UPDATE_LATTE,
+      products: [latte],
+      choice: { ...CHOICE, strictValues: { allergens: ['milk', 'nuts'] } },
+    });
+    expect(container.textContent).not.toContain('The product says');
+    expect(container.textContent).not.toContain('Keep it');
+  });
+
   it('ticking a value takes back the complete mark', async () => {
     const { container, changes } = await row({ choice: { ...CHOICE, complete: ['allergens'] } });
     await click(labelled(container, 'Nuts'));

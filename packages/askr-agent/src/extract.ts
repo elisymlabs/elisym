@@ -8,10 +8,12 @@ import {
 import Decimal from 'decimal.js-light';
 import * as z from 'zod';
 import { sanitizeText } from './fence';
+import { estimateTurnCost } from './llm/estimate';
 import {
   type ImageMediaType,
   type LlmProvider,
   type ModelPrice,
+  type TurnRequest,
   ANSWER_STOP_REASONS,
   LlmError,
   costOf,
@@ -154,21 +156,16 @@ function refOf(source: ExtractionInput, unit: number | undefined): SourceRef | u
   return unit === undefined ? undefined : source.units[unit]?.ref;
 }
 
-/**
- * One extraction call (5.3): a page of text units or one image to draft items, each with its
- * `sourceRef` (the unit it named, or the image). Items that do not parse are dropped and
- * counted. A draft is data to review: nothing here decides whether a strict value is written.
- */
-export async function extractItems(input: {
-  provider: LlmProvider;
-  price: ModelPrice;
+interface ExtractionRequestInput {
   source: ExtractionInput;
   schema: EffectiveFieldSchema;
   language: string;
   currency: string;
   maxTokens?: number;
-  signal?: AbortSignal;
-}): Promise<ExtractionResult> {
+}
+
+/** The request one extraction call sends (5.3), without its provider. */
+function extractionRequest(input: ExtractionRequestInput): TurnRequest {
   const { source } = input;
   const context = `Catalog language: ${input.language}. Currency: ${input.currency}.\n${fieldsPrompt(input.schema)}`;
   const content =
@@ -185,12 +182,40 @@ export async function extractItems(input: {
           { type: 'text' as const, text: `${context}\n\nThe source is the image.` },
           { type: 'image' as const, mediaType: source.mediaType, data: source.data },
         ];
-  const response = await input.provider.turn({
+  return {
     system: [{ text: RULES }],
     messages: [{ role: 'user', content }],
     tools: [],
     toolChoice: 'none',
     maxTokens: input.maxTokens ?? DEFAULT_EXTRACT_MAX_TOKENS,
+  };
+}
+
+/**
+ * What one extraction call can cost at most, in USD (5.8): the request it would send, estimated by
+ * `estimateTurnCost`. The import reserves this before the call.
+ */
+export function estimateExtractionCost(
+  input: ExtractionRequestInput & { price: ModelPrice },
+): Decimal {
+  return estimateTurnCost(extractionRequest(input), input.price);
+}
+
+/**
+ * One extraction call (5.3): a page of text units or one image to draft items, each with its
+ * `sourceRef` (the unit it named, or the image). Items that do not parse are dropped and
+ * counted. A draft is data to review: nothing here decides whether a strict value is written.
+ */
+export async function extractItems(
+  input: ExtractionRequestInput & {
+    provider: LlmProvider;
+    price: ModelPrice;
+    signal?: AbortSignal;
+  },
+): Promise<ExtractionResult> {
+  const { source } = input;
+  const response = await input.provider.turn({
+    ...extractionRequest(input),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   });
   const cost = costOf(response.usage, input.price);

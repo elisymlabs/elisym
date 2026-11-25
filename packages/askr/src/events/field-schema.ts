@@ -47,7 +47,7 @@ export function foldName(name: string): string {
 export interface FieldValueDefinition {
   id: string;
   label: string;
-  /** Other words for the value in the catalog language (import evidence, 5.5). */
+  /** Other words for the value in the catalog language (the agent matches them too). */
   aliases: string[];
 }
 

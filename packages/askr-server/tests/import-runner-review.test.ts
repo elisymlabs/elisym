@@ -55,6 +55,47 @@ const USAGE = {
   outputTokens: 1_000,
 };
 
+/**
+ * What one extraction call reserves (5.8), worked out apart from the code under test: the UTF-8
+ * bytes of its system prompt and text blocks over 2, rounded up, 6 000 tokens an image, at 1 USD a
+ * million; plus its 16 000 answer tokens at 1 USD a million.
+ */
+function oneCallEstimate(request: TurnRequest): Decimal {
+  const encoder = new TextEncoder();
+  const blocks = request.messages.flatMap((message) => message.content);
+  const bytes = [
+    ...request.system.map((block) => block.text),
+    ...blocks.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
+  ].reduce((total, part) => total + encoder.encode(part).length, 0);
+  const images = blocks.filter((block) => block.type === 'image').length;
+  const input = Math.ceil(bytes / 2) + images * 6_000;
+  expect(request.maxTokens).toBe(16_000);
+  return new Decimal(input).plus(request.maxTokens).div(1_000_000);
+}
+
+/** A one-page, one-font PDF with a text layer holding `line`. */
+function pdfOf(line: string): Uint8Array {
+  const stream = `BT /F1 14 Tf 20 150 Td (${line}) Tj ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(out.length);
+    out += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets
+    .map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`)
+    .join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+}
+
 type Answer = (request: TurnRequest) => Promise<Partial<TurnResponse>> | Partial<TurnResponse>;
 
 function model(answer: Answer): LlmProvider & { requests: TurnRequest[] } {
@@ -143,19 +184,79 @@ describe('the import runner charges what a call cost (5.8, F1)', () => {
     expect((await data.jobs.used(data.store.owner, NOW)).spent).toBe(CALL_COST);
   });
 
-  it('a call whose price is unknown (the provider threw) is charged its whole reservation', async () => {
+  it("a call whose price is unknown (a network error) is charged one call's estimate, not the cap", async () => {
     const data = await setup();
     const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
-    await data
-      .runner(
-        model(() => {
-          throw new Error('socket hang up');
-        }),
-        { maxUsd: '0.3' },
-      )
-      .tick();
-    expect(await data.view(id)).toMatchObject({ status: 'failed', cost: '0.3' });
-    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent: '0.3', reserved: '0' });
+    const provider = model(() => {
+      throw new Error('socket hang up');
+    });
+    await data.runner(provider, { maxUsd: '0.3' }).tick();
+    const [request] = provider.requests;
+    if (request === undefined) {
+      throw new Error('no call');
+    }
+    const estimate = oneCallEstimate(request).toString();
+    expect(new Decimal(estimate).lessThan('0.3')).toBe(true);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', cost: estimate });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent: estimate, reserved: '0' });
+  });
+
+  it('on Free (a 0.50 job budget), after 0.01 spent, an import still reserves one call and runs', async () => {
+    const data = await setup('0.5');
+    const earlier = {
+      jobId: 'earlier',
+      attempt: 1,
+      owner: data.store.owner,
+      kind: 'import' as const,
+    };
+    expect(await data.jobs.reserve(earlier, '0.01', NOW + 60, NOW)).toBe(true);
+    await data.jobs.settle(earlier, '0.01');
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const provider = model(() => ({}));
+    // The default per-import cap (0.5) no longer fits what is left (0.49): one call's estimate does.
+    await data.runner(provider, { maxUsd: '0.5' }).tick();
+    expect(provider.requests).toHaveLength(1);
+    expect(await data.view(id)).toMatchObject({ status: 'ready', cost: CALL_COST });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({
+      spent: new Decimal('0.01').plus(CALL_COST).toString(),
+      reserved: '0',
+    });
+  });
+
+  it("refuses a call whose estimate does not fit the store's job budget left: no call is made", async () => {
+    // 0.015 left: one call's estimate (16 000 answer tokens alone are 0.016) does not fit.
+    const data = await setup('0.015');
+    const { id } = await data.queue({ bytes: text('Soup 5'), type: 'text/plain' });
+    const provider = model(() => ({}));
+    await data.runner(provider).tick();
+    expect(provider.requests).toHaveLength(0);
+    expect(await data.view(id)).toMatchObject({ status: 'failed', error: 'budget', cost: '0' });
+    expect(await data.jobs.used(data.store.owner, NOW)).toEqual({ spent: '0', reserved: '0' });
+  });
+
+  it("reserves one call's estimate, the same for an image (6 000 tokens) and for text", async () => {
+    const data = await setup();
+    const png = new Uint8Array(
+      await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
+        .png()
+        .toBuffer(),
+    );
+    await data.queue(
+      { bytes: png, type: 'image/png' },
+      { bytes: text('Soup 5'), type: 'text/plain' },
+    );
+    const reserved: string[] = [];
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    data.jobs.reserve = async (attempt, amount, until, now) => {
+      reserved.push(amount);
+      return reserve(attempt, amount, until, now);
+    };
+    const provider = model(() => ({}));
+    await data.runner(provider).tick();
+    expect(reserved).toEqual(
+      provider.requests.map((request) => oneCallEstimate(request).toString()),
+    );
+    expect(reserved).toHaveLength(2);
   });
 
   it('a call the provider refused with an HTTP status (429, 401, 529) is charged nothing', async () => {
@@ -345,7 +446,7 @@ describe('the import runner reads each file (5.1, 5.3, 5.5)', () => {
     ]);
   });
 
-  it('never auto-accepts a value of a plain field, even with evidence', async () => {
+  it('never accepts a value the model read, strict or plain, whatever its evidence (5.5)', async () => {
     const data = await setup();
     const { id } = await data.queue({
       bytes: text('Curry, very hot, allergens: milk'),
@@ -366,9 +467,57 @@ describe('the import runner reads each file (5.1, 5.3, 5.5)', () => {
       }),
     }));
     await data.runner(provider).tick();
-    expect((await data.view(id)).draft?.rows.map((row) => row.accepted)).toEqual([
-      { allergens: ['milk'] },
+    expect((await data.view(id)).draft?.rows.map((row) => row.accepted)).toEqual([{}]);
+  });
+
+  it('pre-accepts no strict value read from text, a PDF, an XLSX or a photo (5.5)', async () => {
+    const data = await setup();
+    const png = new Uint8Array(
+      await sharp({ create: { width: 40, height: 30, channels: 3, background: '#123456' } })
+        .png()
+        .toBuffer(),
+    );
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet('Menu').addRow(['Latte', 4.5, 'contains milk']);
+    const xlsx = new Uint8Array(await workbook.xlsx.writeBuffer());
+    const { id } = await data.queue(
+      { bytes: text('Latte 4.50 contains milk'), type: 'text/plain' },
+      { bytes: pdfOf('Latte 4.50 contains milk'), type: 'application/pdf' },
+      { bytes: xlsx, type: 'application/zip' },
+      { bytes: png, type: 'image/png' },
+    );
+    // Every call reads one product with a strict value stated outright, and `none` too.
+    const provider = model(() => ({
+      text: JSON.stringify({
+        items: [
+          {
+            title: 'Latte',
+            unit: 0,
+            attrs: [{ name: 'allergens', values: ['milk', 'none'], evidence: 'contains milk' }],
+          },
+        ],
+      }),
+    }));
+    await data.runner(provider).tick();
+    const rows = (await data.view(id)).draft?.rows ?? [];
+    expect((await data.view(id)).draft?.files.map((file) => file.error)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
     ]);
+    expect(rows).toHaveLength(4);
+    expect(rows.map((row) => row.accepted)).toEqual([{}, {}, {}, {}]);
+    // The values stay offered for the merchant to tick, with the words they came from.
+    expect(rows.map((row) => row.item.attrs[0]?.values)).toEqual([
+      ['milk', 'none'],
+      ['milk', 'none'],
+      ['milk', 'none'],
+      ['milk', 'none'],
+    ]);
+    // The text layers are shown as the source line; the photo has none.
+    expect(rows.map((row) => row.source === undefined)).toEqual([false, false, false, true]);
+    expect(rows[0]?.item.attrs[0]?.evidence).toBe('contains milk');
   });
 
   it('an Askr CSV takes only strict values as written, a plain field as a draft value', async () => {
@@ -384,5 +533,14 @@ describe('the import runner reads each file (5.1, 5.3, 5.5)', () => {
       { name: 'allergens', values: ['milk'] },
       { name: 'spicy', values: ['hot'] },
     ]);
+  });
+
+  it('an Askr CSV takes a strict none as written too (decision 3)', async () => {
+    const data = await setup();
+    const csv = text('d,title,price,currency,attr:allergens\nwater,Water,1,USD,none\n');
+    const { id } = await data.queue({ bytes: csv, type: 'text/plain' });
+    await data.runner(undefined).tick();
+    const [row] = (await data.view(id)).draft?.rows ?? [];
+    expect(row?.accepted).toEqual({ allergens: ['none'] });
   });
 });

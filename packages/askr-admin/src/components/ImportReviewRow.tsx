@@ -1,12 +1,8 @@
-import {
-  type CatalogItemInput,
-  FIELD_VALUE_ALL_LISTED,
-  FIELD_VALUE_NONE,
-  type FieldDefinition,
-} from '@elisym/askr';
+import { type CatalogItemInput, FIELD_VALUE_ALL_LISTED, type FieldDefinition } from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import { useState } from 'react';
 import type { DraftRow, ImportPlanRow } from '../lib/storefront';
+import { ImportStrictField } from './ImportStrictField';
 
 /** The merchant's choices for one row (5.4, 5.5). */
 export interface RowChoice {
@@ -45,7 +41,10 @@ export function currentValues(product: CatalogItemInput | undefined, name: strin
     .map((attr) => attr.value);
 }
 
-/** Whether Apply meets a conflict for this field, by the server's own rule (`mergeDraftItem`). */
+/**
+ * Whether Apply meets a conflict for this field, by the server's own rule (`mergeDraftItem`): an
+ * unknown field (no value now) takes the ticked values with no conflict (5.4).
+ */
 export function conflictsWith(now: readonly string[], chosen: readonly string[]): boolean {
   const values = [...new Set(chosen)].filter((value) => value !== FIELD_VALUE_ALL_LISTED);
   if (values.length === 0 || now.length === 0) {
@@ -78,8 +77,8 @@ function matchesOf(products: readonly CatalogItemInput[], query: string): Catalo
 
 /**
  * One draft product on the review screen (5.4, 5.5): new or matched to an existing one, its
- * strict values (accepted by the evidence rule, or waiting for the merchant), a conflict with
- * what the product says now, and the source it was read from.
+ * strict values (each waiting for the merchant's tick, unless an Askr CSV stated it), a conflict
+ * with what the product says now, and the source it was read from.
  */
 export function ImportReviewRow({
   index,
@@ -194,102 +193,22 @@ export function ImportReviewRow({
       </fieldset>
       {strictFields.map((field) => {
         const read = item.attrs.find((attr) => attr.name === field.name);
-        const offered = read?.values ?? [];
-        if (offered.length === 0) {
+        if (read === undefined || read.values.length === 0) {
           return null;
         }
-        const chosen = choice.strictValues[field.name] ?? [];
         const now = currentValues(existing, field.name);
-        const differs = conflictsWith(now, chosen);
-        const labelOf = (id: string) => {
-          if (id === FIELD_VALUE_NONE) {
-            return 'None';
-          }
-          return field.values.find((value) => value.id === id)?.label ?? id;
-        };
         return (
-          <fieldset key={field.name} className="flex flex-col gap-4">
-            <legend className="text-13 font-semibold">{field.label}</legend>
-            <div className="text-13 flex flex-wrap gap-12">
-              {offered.map((id) => (
-                <label key={id} className="flex items-center gap-6">
-                  <input
-                    type="checkbox"
-                    checked={chosen.includes(id)}
-                    onChange={(event) =>
-                      onChange({
-                        ...choice,
-                        strictValues: {
-                          ...choice.strictValues,
-                          [field.name]: event.target.checked
-                            ? [...chosen, id]
-                            : chosen.filter((value) => value !== id),
-                        },
-                        complete: choice.complete.filter((name) => name !== field.name),
-                      })
-                    }
-                  />
-                  {labelOf(id)}
-                  {row.accepted[field.name]?.includes(id) === true ? '' : ' (confirm)'}
-                </label>
-              ))}
-            </div>
-            {read?.evidence === undefined ? null : (
-              <p className="text-12 text-text-3">Read from: “{read.evidence}”</p>
-            )}
-            {field.type === 'multi-enum' && chosen.length > 0 ? (
-              <label className="text-13 flex items-center gap-6">
-                <input
-                  type="checkbox"
-                  checked={choice.complete.includes(field.name)}
-                  onChange={(event) =>
-                    onChange({
-                      ...choice,
-                      complete: event.target.checked
-                        ? [...choice.complete, field.name]
-                        : choice.complete.filter((name) => name !== field.name),
-                    })
-                  }
-                />
-                This list is complete
-              </label>
-            ) : null}
-            {differs ? (
-              <div className="text-13 flex flex-wrap items-center gap-8">
-                <span className="text-warn">
-                  The product says {now.map(labelOf).join(', ')} now.
-                </span>
-                <label className="flex items-center gap-4">
-                  <input
-                    type="radio"
-                    name={`conflict-${index}-${field.name}`}
-                    checked={(choice.conflicts[field.name] ?? 'keep') === 'keep'}
-                    onChange={() =>
-                      onChange({
-                        ...choice,
-                        conflicts: { ...choice.conflicts, [field.name]: 'keep' },
-                      })
-                    }
-                  />
-                  Keep it
-                </label>
-                <label className="flex items-center gap-4">
-                  <input
-                    type="radio"
-                    name={`conflict-${index}-${field.name}`}
-                    checked={choice.conflicts[field.name] === 'draft'}
-                    onChange={() =>
-                      onChange({
-                        ...choice,
-                        conflicts: { ...choice.conflicts, [field.name]: 'draft' },
-                      })
-                    }
-                  />
-                  Use the import
-                </label>
-              </div>
-            ) : null}
-          </fieldset>
+          <ImportStrictField
+            key={field.name}
+            index={index}
+            field={field}
+            read={read}
+            accepted={row.accepted[field.name] ?? []}
+            now={now}
+            differs={conflictsWith(now, choice.strictValues[field.name] ?? [])}
+            choice={choice}
+            onChange={onChange}
+          />
         );
       })}
       {row.source === undefined ? null : (

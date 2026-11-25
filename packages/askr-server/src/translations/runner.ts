@@ -5,6 +5,7 @@ import {
   type TranslationResult,
   type TranslationSource,
   TranslationCutError,
+  estimateTranslationCost,
   maskNumbers,
   neverSent,
   translateStrings,
@@ -208,7 +209,8 @@ export class TranslationRunner {
   }
 
   /**
-   * One call for a batch, each call reserved and charged. An answer cut at its token cap (F2) is
+   * One call for a batch, each call reserving what it can cost at most (its estimate, capped by
+   * what is left of the run's cap) and charged its price, never more than that. An answer cut at its token cap (F2) is
    * asked again in halves within the run; a single string still cut keeps its source text, so it
    * is not asked (and paid for) again. A string never sent (number-heavy, holding a placeholder
    * bracket, or masking to numbers glued across an invisible character) keeps its source text up
@@ -241,13 +243,26 @@ export class TranslationRunner {
     if (batch.length === 0) {
       return { texts, kept, stopped: false };
     }
-    const room = new Decimal(model.maxUsd).minus(spending.spent);
+    // One call's estimate, capped by what is left of the run's cap (5.8).
+    const capLeft = new Decimal(model.maxUsd).minus(spending.spent);
+    const estimate = estimateTranslationCost({
+      price: model.price,
+      sources: batch,
+      from: input.from,
+      to: job.lang,
+    });
+    const reserved = estimate.lessThan(capLeft) ? estimate : capLeft;
     const now = this.now();
     if (
       input.lease.lost() ||
-      room.lessThanOrEqualTo(0) ||
+      capLeft.lessThanOrEqualTo(0) ||
       !(await this.deps.translations.renew(job, holder, now)) ||
-      !(await this.deps.jobs.reserve(attempt, room.toString(), now + TRANSLATION_LEASE_SECS, now))
+      !(await this.deps.jobs.reserve(
+        attempt,
+        reserved.toString(),
+        now + TRANSLATION_LEASE_SECS,
+        now,
+      ))
     ) {
       return { texts, kept, stopped: true };
     }
@@ -269,7 +284,7 @@ export class TranslationRunner {
       }
     } finally {
       // The call's own price (a failed one's too), never more than its reservation.
-      const charged = chargeOf(outcome, room);
+      const charged = chargeOf(outcome, reserved);
       await this.deps.jobs.settle(attempt, charged.toString());
       spending.spent = spending.spent.plus(charged);
     }

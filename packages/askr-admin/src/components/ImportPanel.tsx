@@ -585,7 +585,8 @@ export function ImportPanel({
           <p className="text-13 text-text-2">
             {plural(draft.rows.length, 'product')} read
             {draft.dropped > 0 ? `, ${draft.dropped} lines skipped as unreadable` : ''}. Strict
-            values marked (confirm) are only written once you tick them.
+            values marked (confirm) were read by the assistant and are only written once you tick
+            them: nothing it read is ticked for you.
           </p>
           {fileErrors.length === 0 ? null : (
             <Notice tone="warn">

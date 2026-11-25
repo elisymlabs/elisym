@@ -58,7 +58,7 @@ export interface UploadResult {
 /** A draft row as the import runner leaves it (5.3, 5.5). */
 export interface DraftRow {
   item: DraftItem;
-  /** Strict values the evidence rule accepted, by field name. */
+  /** Strict values that come ticked, by field name: only an Askr CSV's, as written. */
   accepted: Record<string, string[]>;
   source?: string;
 }

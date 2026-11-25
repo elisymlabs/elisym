@@ -2,10 +2,15 @@ import {
   type DraftItem,
   type EffectiveFieldSchema,
   type SourceRef,
-  autoAcceptStrict,
   productsFromCsv,
 } from '@elisym/askr';
-import { type LlmProvider, type ModelPrice, type TextUnit, extractItems } from '@elisym/askr-agent';
+import {
+  type LlmProvider,
+  type ModelPrice,
+  type TextUnit,
+  estimateExtractionCost,
+  extractItems,
+} from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
 import type { ParserPool } from '../parser/pool';
 import type { ParserFileType } from '../parser/protocol';
@@ -27,10 +32,14 @@ export interface ImportModel {
   maxUsd: string;
 }
 
-/** A draft item with the strict values the evidence rule accepted (5.5), for the review screen. */
+/** A draft item for the review screen (5.5), with the strict values an Askr CSV states. */
 export interface DraftRow {
   item: DraftItem;
-  /** Strict field name to value ids accepted without the merchant. */
+  /**
+   * Strict field name to value ids accepted without the merchant: only an Askr CSV's, as written.
+   * A value the model read (a photo, a PDF, a sheet, pasted text) is never here: the merchant
+   * ticks it or it is not written.
+   */
   accepted: Record<string, string[]>;
   /** The source text the item came from, for the review screen; none for an image. */
   source?: string;
@@ -90,8 +99,9 @@ const refKey = (ref: SourceRef) => JSON.stringify(ref);
 /**
  * The import worker (5.3): takes one job at a time, renews its lease every 30 s (and its job
  * budget reservation's deadline with it), reads each file (an Askr CSV deterministically; any
- * other file through the parser child and the model), marks the strict values the evidence rule
- * accepts, and leaves a draft for review. A lost lease stops the job at its next write.
+ * other file through the parser child and the model, each call reserving its own estimate), and
+ * leaves a draft for review: only an Askr CSV's strict values come accepted. A lost lease stops
+ * the job at its next write.
  */
 export class ImportRunner {
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -207,12 +217,10 @@ export class ImportRunner {
           }
           items.push(...(await this.extractOne(model, attempt, tally, store, source, draft)));
         }
-        // Each item's strict values are judged with the file's other items known (5.5).
-        for (const [position, item] of items.entries()) {
-          const otherTitles = items
-            .filter((_other, otherPosition) => otherPosition !== position)
-            .map((other) => other.title);
-          draft.rows.push(this.rowOf(item, store, texts, otherTitles));
+        // What the model read waits for the merchant's tick, every strict value of it (5.5).
+        for (const item of items) {
+          const source = texts.get(refKey(item.sourceRef));
+          draft.rows.push({ item, accepted: {}, ...(source === undefined ? {} : { source }) });
         }
       }
       if (lost()) {
@@ -241,8 +249,10 @@ export class ImportRunner {
   }
 
   /**
-   * One model call within the job's cap and the store's job budget: its items. What it charged
-   * is added to `tally.spent`, a failed call's too.
+   * One model call within the job's cap and the store's job budget (5.8): it reserves what this
+   * one call can cost at most (`estimateExtractionCost`), capped by what is left of the job's cap,
+   * and is refused only when that does not fit the store's job budget. Its items; what it charged
+   * (its price, at most the reservation) is added to `tally.spent`, a failed call's too.
    */
   private async extractOne(
     model: ImportModel,
@@ -254,27 +264,36 @@ export class ImportRunner {
       | { ref: SourceRef; mediaType: 'image/jpeg'; data: string },
     draft: ImportDraft,
   ): Promise<DraftItem[]> {
-    const room = new Decimal(model.maxUsd).minus(tally.spent);
-    if (room.lessThanOrEqualTo(0)) {
+    const capLeft = new Decimal(model.maxUsd).minus(tally.spent);
+    if (capLeft.lessThanOrEqualTo(0)) {
       throw new JobStop('budget');
     }
+    const request = {
+      price: model.price,
+      source:
+        'kind' in source
+          ? source
+          : {
+              kind: 'image' as const,
+              ref: source.ref,
+              mediaType: source.mediaType,
+              data: source.data,
+            },
+      schema: store.schema,
+      language: store.language,
+      currency: store.currency,
+    };
+    const estimate = estimateExtractionCost(request);
+    const reserved = estimate.lessThan(capLeft) ? estimate : capLeft;
     const now = this.now();
-    if (!(await this.deps.jobs.reserve(attempt, room.toString(), now + IMPORT_LEASE_SECS, now))) {
+    if (
+      !(await this.deps.jobs.reserve(attempt, reserved.toString(), now + IMPORT_LEASE_SECS, now))
+    ) {
       throw new JobStop('budget');
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     try {
-      const result = await extractItems({
-        provider: model.provider,
-        price: model.price,
-        source:
-          'kind' in source
-            ? source
-            : { kind: 'image', ref: source.ref, mediaType: source.mediaType, data: source.data },
-        schema: store.schema,
-        language: store.language,
-        currency: store.currency,
-      });
+      const result = await extractItems({ ...request, provider: model.provider });
       outcome = { cost: result.cost };
       draft.dropped += result.dropped;
       return result.items;
@@ -284,43 +303,10 @@ export class ImportRunner {
       }
       throw error;
     } finally {
-      const charged = chargeOf(outcome, room);
+      const charged = chargeOf(outcome, reserved);
       await this.deps.jobs.settle(attempt, charged.toString());
       tally.spent = tally.spent.plus(charged);
     }
-  }
-
-  /** The strict values the evidence rule accepts for one item (5.5). */
-  private rowOf(
-    item: DraftItem,
-    store: { schema: EffectiveFieldSchema; language: string },
-    texts: Map<string, string>,
-    otherTitles: readonly string[],
-  ): DraftRow {
-    const sourceText = texts.get(refKey(item.sourceRef));
-    const accepted: Record<string, string[]> = {};
-    for (const attr of item.attrs) {
-      const field = store.schema.fields.find((entry) => entry.name === attr.name);
-      if (field === undefined || !field.strict) {
-        continue;
-      }
-      const ids = attr.values.filter((valueId) =>
-        autoAcceptStrict({
-          field,
-          valueId,
-          evidence: attr.evidence,
-          sourceRef: item.sourceRef,
-          sourceText,
-          title: item.title,
-          otherTitles,
-          language: store.language,
-        }),
-      );
-      if (ids.length > 0) {
-        accepted[attr.name] = ids;
-      }
-    }
-    return { item, accepted, ...(sourceText === undefined ? {} : { source: sourceText }) };
   }
 
   /**

@@ -89,7 +89,8 @@ const LATTE_ROW: DraftRow = {
     attrs: [{ name: 'allergens', values: ['milk', 'nuts'] }],
     sourceRef: { kind: 'row', file: 0, row: 1 },
   },
-  accepted: { allergens: ['milk'] },
+  // Read by the model: nothing comes ticked (5.5).
+  accepted: {},
   source: 'Latte 4.50 allergens: milk; nuts?',
 };
 
@@ -282,11 +283,18 @@ describe('the import panel (5)', () => {
     await settle(() => textOf(container).includes('2 imports ahead'));
     await act(async () => release(importView()));
     await settle(() => textOf(container).includes('2 products read'));
-    // Accepted by the evidence rule: ticked. The rest waits for the merchant.
-    expect(box(container, 'Milk').checked).toBe(true);
+    // Nothing the model read is ticked: every value waits for the merchant (5.5).
+    expect(box(container, 'Milk (confirm)').checked).toBe(false);
     expect(box(container, 'Nuts (confirm)').checked).toBe(false);
     expect(textOf(container)).toContain('From: Latte 4.50 allergens: milk; nuts?');
-    await click(box(container, 'Nuts (confirm)'));
+    // "Tick all" asks first; only "Yes, they are right" ticks them.
+    await click(buttonNamed(container, 'Tick all 2 found'));
+    expect(box(container, 'Milk (confirm)').checked).toBe(false);
+    await click(buttonNamed(container, 'Yes, they are right'));
+    expect(box(container, 'Milk (confirm)').checked).toBe(true);
+    expect(box(container, 'Nuts (confirm)').checked).toBe(true);
+    // "This list is complete" is never ticked for the merchant.
+    expect(box(container, 'This list is complete').checked).toBe(false);
     // The product says milk now, the import milk and nuts: the merchant picks.
     await click(box(container, 'Use the import'));
     await click(box(container, 'This list is complete'));

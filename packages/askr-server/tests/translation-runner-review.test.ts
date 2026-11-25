@@ -8,6 +8,7 @@ import {
   type TurnRequest,
   type TurnResponse,
 } from '@elisym/askr-agent';
+import Decimal from 'decimal.js-light';
 import { describe, expect, it, vi } from 'vitest';
 import { JobBudget } from '../src/state/job-budget';
 import { TranslationDirectory } from '../src/state/translations';
@@ -343,15 +344,53 @@ describe('the translation runner charges what a call cost (5.8, F1)', () => {
     expect((await data.job())?.status).toBe('failed');
   });
 
-  it('a call whose price is unknown is charged its whole reservation', async () => {
+  it("a call whose price is unknown is charged one call's estimate, not the cap", async () => {
     const data = await setup(titles(2));
-    const provider = translator(() => {
+    const requests: TurnRequest[] = [];
+    const provider = translator((_asked, request) => {
+      requests.push(request);
       throw new Error('socket hang up');
     });
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider, { maxUsd: '0.2' }).tick();
-    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0.2');
+    const [request] = requests;
+    if (request === undefined) {
+      throw new Error('no call');
+    }
+    // Worked out apart from the code: UTF-8 bytes of the prompt over 2, rounded up, plus the
+    // 8 000 answer tokens, at 1 USD a million each.
+    const encoder = new TextEncoder();
+    const bytes = [
+      ...request.system.map((block) => block.text),
+      ...request.messages.flatMap((message) =>
+        message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
+      ),
+    ].reduce((total, part) => total + encoder.encode(part).length, 0);
+    const estimate = new Decimal(Math.ceil(bytes / 2)).plus(8_000).div(1_000_000).toString();
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(estimate);
+    expect(new Decimal(estimate).lessThan('0.2')).toBe(true);
     expect((await data.job())?.status).toBe('failed');
+  });
+
+  it("a store with less left than the cap still translates: one call's estimate fits", async () => {
+    // 0.05 left, under the 0.5 cap; one call (8 000 answer tokens and the prompt) fits.
+    const data = await setup(titles(2), '0.05');
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { maxUsd: '0.5' }).tick();
+    expect(provider.asked).toHaveLength(1);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect((await data.job())?.status).toBe('done');
+  });
+
+  it("refuses a call whose estimate does not fit the store's budget left", async () => {
+    // 0.005 left: 8 000 answer tokens alone are 0.008.
+    const data = await setup(titles(2), '0.005');
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toHaveLength(0);
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe('0');
   });
 });
 

@@ -189,6 +189,8 @@ unreads
 unsignable
 unstored
 untargeted
+untick
+unticks
 untrusted
 usdce
 vite

@@ -1,0 +1,67 @@
+import Decimal from 'decimal.js-light';
+import type { ContentBlock, ModelPrice, TurnRequest } from './types';
+
+/**
+ * Input tokens counted for one image (5.8). Uploads are re-encoded to at most 2048 px a side, and
+ * a vision model reads such an image as at most about width * height / 750 tokens
+ * (2048 * 2048 / 750 = 5 593): rounded up, so an image never costs more than its estimate.
+ */
+export const IMAGE_INPUT_TOKENS = 6_000;
+/** Bytes of prompt text counted as one input token (5.8). */
+const BYTES_PER_TOKEN = 2;
+const MILLION = new Decimal(1_000_000);
+
+function blockText(block: ContentBlock): string {
+  switch (block.type) {
+    case 'text':
+      return block.text;
+    case 'tool_use':
+      return `${block.name}${JSON.stringify(block.input)}`;
+    case 'tool_result':
+      return block.content;
+    case 'thinking':
+      return block.thinking;
+    case 'redacted_thinking':
+      return block.data;
+    case 'image':
+      return '';
+  }
+}
+
+/**
+ * The most input tokens a request can be billed (5.8): every character of its system prompt,
+ * messages and tool specs counted as its UTF-8 bytes, 2 bytes a token, rounded up (a token is
+ * never shorter than 2 bytes in practice: an ASCII token holds 2 or more letters, a Cyrillic letter
+ * is 2 bytes, a CJK one 3), plus `IMAGE_INPUT_TOKENS` for each image.
+ */
+export function maxInputTokens(
+  request: Pick<TurnRequest, 'system' | 'messages' | 'tools'>,
+): number {
+  const encoder = new TextEncoder();
+  const texts = [
+    ...request.system.map((block) => block.text),
+    ...request.messages.flatMap((message) => message.content.map((block) => blockText(block))),
+    ...request.tools.map(
+      (tool) => `${tool.name}${tool.description}${JSON.stringify(tool.inputSchema)}`,
+    ),
+  ];
+  const bytes = texts.reduce((total, text) => total + encoder.encode(text).length, 0);
+  const images = request.messages
+    .flatMap((message) => message.content)
+    .filter((block) => block.type === 'image').length;
+  return Math.ceil(bytes / BYTES_PER_TOKEN) + images * IMAGE_INPUT_TOKENS;
+}
+
+/**
+ * What one call can cost at most, in USD, exact (5.8): its most input tokens at the input price
+ * plus its `maxTokens` at the output price. A job reserves this per call, not its whole cap.
+ */
+export function estimateTurnCost(
+  request: Pick<TurnRequest, 'system' | 'messages' | 'tools' | 'maxTokens'>,
+  price: ModelPrice,
+): Decimal {
+  return new Decimal(maxInputTokens(request))
+    .times(price.input)
+    .plus(new Decimal(request.maxTokens).times(price.output))
+    .div(MILLION);
+}

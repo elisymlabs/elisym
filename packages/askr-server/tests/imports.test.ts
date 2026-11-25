@@ -185,7 +185,7 @@ describe('the import runner (5.3, 5.5, 5.8)', () => {
     });
   }
 
-  it('drafts a text file through the model, accepting only what the evidence rule allows', async () => {
+  it('drafts a text file through the model, accepting no strict value it read', async () => {
     const data = await setup();
     const file = text('Latte 4.50 allergens: milk\nCookie 2.00 may contain nuts');
     const created = await data.imports.create(data.store.owner, [await data.upload(file)], NOW);
@@ -211,9 +211,9 @@ describe('the import runner (5.3, 5.5, 5.8)', () => {
     const view = await data.imports.get(data.store.owner, 'id' in created ? created.id : '');
     expect(view?.status).toBe('ready');
     const draft = view?.draft as ImportDraft;
+    // Stated outright or not, every strict value the model read waits for the merchant (5.5).
     expect(draft.rows.map((row) => [row.item.title, row.accepted])).toEqual([
-      ['Latte', { allergens: ['milk'] }],
-      // "may contain": the merchant decides.
+      ['Latte', {}],
       ['Cookie', {}],
     ]);
     expect(draft.rows[0]?.source).toBe('Latte 4.50 allergens: milk');
