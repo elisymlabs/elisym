@@ -73,6 +73,7 @@ export {
   type TranslationResult,
   type TranslationSource,
   maskNumbers,
+  tooNumberHeavy,
   translateStrings,
 } from './translate';
 export { sanitizeAnswerText } from './text-sanitize';

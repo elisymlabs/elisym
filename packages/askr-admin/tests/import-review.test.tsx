@@ -277,6 +277,18 @@ describe('what a draft row becomes (5.4, F13)', () => {
     expect(matched.changes.at(-1)?.match).toBeUndefined();
   });
 
+  it('a row stating its own id, its product not listed, still updates that id with a null match (round 10 F5)', async () => {
+    const { container } = await row({
+      row: draftRow({ d: 'x-1' }),
+      plan: { kind: 'update', d: 'x-1' },
+      choice: { ...CHOICE, match: null },
+      products: [product('tea', 'Tea')],
+    });
+    expect(container.textContent).toContain('Updates x-1');
+    expect(container.textContent).not.toContain('A new product');
+    expect(container.textContent).not.toContain('Make it new');
+  });
+
   it('finds products by title or id, at most 8, and matches the one picked', async () => {
     const { container, changes } = await row({
       products: [...many, product('tea-1', 'Green tea')],

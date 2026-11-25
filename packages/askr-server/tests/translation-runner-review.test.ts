@@ -100,7 +100,7 @@ describe('the translation runner batches (7)', () => {
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
     expect(provider.asked.map((batch) => batch.length)).toEqual([40, 5]);
-    // The model sees "Dish ⟦1⟧" for each: every title is stored with its own number back.
+    // The model sees "Dish ⟦1:0⟧", "Dish ⟦2:1⟧"...: every title is stored with its own number back.
     expect((await data.translations.translated(data.owner, 'de')).size).toBe(45);
     expect(
       await data.translations.lookup(data.owner, 'de', [
@@ -131,9 +131,9 @@ describe('the translation runner batches (7)', () => {
   });
 
   it('counts the characters as sent, numbers as placeholders', async () => {
-    // 600 numbers are 1 199 characters written, 3 491 sent ("⟦1⟧ ⟦2⟧ ... ⟦600⟧"): four such
-    // descriptions fit one call written, not sent.
-    const numbers = Array.from({ length: 600 }, () => '1').join(' ');
+    // 190 long numbers are 2 659 characters written and close to 3 800 sent ("⟦1:1234567890123⟧
+    // ..."), numbered across the batch: four such descriptions fit one call written, not sent.
+    const numbers = Array.from({ length: 190 }, () => '1234567890123').join(' ');
     const data = await setup(
       ['a', 'b', 'c', 'd'].map((letter) =>
         itemFor(letter, `Tea ${letter}`, `${letter} ${numbers}`),
@@ -150,6 +150,28 @@ describe('the translation runner batches (7)', () => {
       new Map([[contentHash(description), `DE ${description}`]]),
     );
     expect((await data.job())?.status).toBe('done');
+  });
+
+  it('keeps a number-heavy description in its source language without sending it (round 10 F3)', async () => {
+    // 2 048 ones mask to far more than the answer's token cap could hold back.
+    const ones = Array.from({ length: 2_048 }, () => '1').join(' ');
+    const data = await setup([itemFor('n', 'Nails', ones)]);
+    const provider = translator();
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider).tick();
+    expect(provider.asked).toEqual([['Nails']]);
+    expect(
+      await data.translations.lookup(data.owner, 'de', [contentHash('Nails'), contentHash(ones)]),
+    ).toEqual(
+      new Map([
+        [contentHash('Nails'), 'DE Nails'],
+        [contentHash(ones), ones],
+      ]),
+    );
+    // One call, for the title: the description costs nothing and is never asked again.
+    expect((await data.job())?.status).toBe('done');
+    expect((await data.jobs.used(data.owner, NOW)).spent).toBe(CALL_COST);
+    expect(await data.runner(provider).enqueueFor(data.owner)).toEqual([]);
   });
 
   it('a dropped language is not translated; a store with no job budget left is not queued', async () => {
@@ -334,7 +356,7 @@ describe('a string whose answer changed a number keeps its source text (7, round
         translations: Object.fromEntries(
           Object.entries(asked).map(([id, value]) => [
             id,
-            value === '⟦1⟧ oz tea' ? '6 oz Tee' : 'x',
+            value === '⟦1:5⟧ oz tea' ? '6 oz Tee' : 'x',
           ]),
         ),
       }),
@@ -342,7 +364,7 @@ describe('a string whose answer changed a number keeps its source text (7, round
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
     // The model is sent the number as a placeholder and dropped it.
-    expect(provider.asked).toEqual([['⟦1⟧ oz tea']]);
+    expect(provider.asked).toEqual([['⟦1:5⟧ oz tea']]);
     expect(await data.translations.lookup(data.owner, 'de', [contentHash('5 oz tea')])).toEqual(
       new Map([[contentHash('5 oz tea'), '5 oz tea']]),
     );
@@ -364,14 +386,14 @@ describe('the admin sees which machine row is a kept source text (7, round 4)', 
         translations: Object.fromEntries(
           Object.entries(asked).map(([id, value]) => [
             id,
-            value === '⟦1⟧ oz tea' ? '6 oz Tee' : `DE ${value}`,
+            value === '⟦1:5⟧ oz tea' ? '6 oz Tee' : `DE ${value}`,
           ]),
         ),
       }),
     }));
     await data.runner(provider).enqueueFor(data.owner);
     await data.runner(provider).tick();
-    expect(provider.asked).toEqual([['Green tea', '⟦1⟧ oz tea']]);
+    expect(provider.asked).toEqual([['Green tea', '⟦1:5⟧ oz tea']]);
     const listing = await data.translations.listing(data.owner, 'de');
     expect(
       listing.sort((left, right) => (left.machine ?? '').localeCompare(right.machine ?? '')),

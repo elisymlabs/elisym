@@ -19,8 +19,9 @@ export interface TranslationResult {
   /** id to translated text; ids the model left out or garbled are missing. */
   texts: Map<string, string>;
   /**
-   * ids whose answer lost, repeated or invented a number placeholder (or whose source holds a
-   * placeholder bracket): they stay in the source language, and the caller records that so the
+   * ids whose answer lost, repeated, edited or invented a number placeholder or changed a digit
+   * outside them (or whose source holds a placeholder bracket or is too number-heavy to send):
+   * they stay in the source language, and the caller records that so the
    * string is not paid for again (7).
    */
   keptSource: Set<string>;
@@ -31,7 +32,8 @@ const RULES = `You translate a shop's product texts for its storefront.
 
 Answer with one JSON object and nothing else: {"translations": {"<id>": "<translated text>"}}, one entry per id you were given.
 - Translate the meaning naturally, keeping the tone of a menu or a catalog.
-- Every number is written as a placeholder: ⟦1⟧, ⟦2⟧ and so on. Copy each placeholder exactly as written, each exactly once, never translate it, never add one, and never put one inside a word. You may move a placeholder to where the target language puts that number.
+- Every number is written as a placeholder holding an id and the number itself: ⟦1:20⟧ is the number 20. Copy each placeholder exactly as written, id and number unchanged, each exactly once, never translate it, never add one, and never put one inside a word. Use the number to get the words around it right (plural forms, agreement, ordinals). You may move a placeholder to where the target language puts that number.
+- Never write a digit of your own outside a placeholder; keep digits that are part of a word or a code exactly as written.
 - Never change prices, units, sizes, codes or product names that are brands.
 - Keep line breaks. Never add notes, quotes or explanations.
 
@@ -41,6 +43,14 @@ const AnswerSchema = z.object({ translations: z.record(z.string(), z.string()) }
 
 /** Each translation may be at most this many times longer than its source, plus a margin. */
 const MAX_GROWTH = 4;
+/**
+ * A source is never sent when masking more than doubles it (plus this margin, so a short "5 g"
+ * still goes) or gives it more placeholders than MAX_PLACEHOLDERS (F3): a number-heavy text
+ * would grow past the answer's token cap and be asked again forever.
+ */
+const MASK_GROWTH = 2;
+const MASK_GROWTH_MARGIN = 20;
+const MAX_PLACEHOLDERS = 200;
 
 const NO_USAGE: Usage = {
   inputTokens: 0,
@@ -55,56 +65,93 @@ const NO_USAGE: Usage = {
  * followed by a digit, so "1.5", "1,000.50", "1’000" and "١٢٫٥" are one token each, and "1 000"
  * (a space) is two. It may start with a dot or a comma right before a digit when no letter or
  * digit stands before it (".5", "$.99"). Digits right after a Latin-like (cased) letter are part
- * of a word, a code the model keeps as text: "B12", "m2", "XL42". Digits after a CJK or other
- * uncased letter are a number ("約5個"), as are digits before a letter ("20g", "5G"): a quantity
- * glued to its unit is the most common number in a catalog. Superscript digits ("m²") are not
- * \p{Nd} and stay text.
+ * of a word, a code the model keeps as text: "B12", "m2", "XL42"; except after an x between two
+ * numbers ("6x330ml", "6х330 мл": both are numbers). Digits after a CJK or other uncased letter
+ * are a number ("約5個"), as are digits before a letter ("20g", "5G"): a quantity glued to its
+ * unit is the most common number in a catalog. Superscript digits ("m²") are not \p{Nd} and stay
+ * text.
  */
 const NUMBER_RE =
-  /(?:(?<![\p{L}\p{Nd}])(?=[.,]\p{Nd})|(?<![\p{Lu}\p{Ll}\p{Lt}\p{Nd}])(?=\p{Nd}))[.,]?\p{Nd}+(?:[.,'\u2019\u066b\u066c]\p{Nd}+)*/gu;
-/** The placeholder a number token is sent as: ⟦1⟧, ⟦2⟧... in the order of the source. */
-const PLACEHOLDER_RE = /\u27e6(\d+)\u27e7/gu;
+  /(?:(?<![\p{L}\p{Nd}])(?=[.,]\p{Nd})|(?<![\p{Lu}\p{Ll}\p{Lt}\p{Nd}])(?=\p{Nd})|(?<=\p{Nd}[xX\u0445\u0425])(?=\p{Nd}))[.,]?\p{Nd}+(?:[.,'\u2019\u066b\u066c]\p{Nd}+)*/gu;
+/** The placeholder a number token is sent as: ⟦id:token⟧, the token shown read-only (F2). */
+const PLACEHOLDER_RE = /\u27e6(\d+):([^\u27e6\u27e7]*)\u27e7/gu;
+/** Any bracketed span: what is left out when the digits outside placeholders are compared. */
+const BRACKETED_RE = /\u27e6[^\u27e6\u27e7]*\u27e7/gu;
 /** The placeholder brackets: a source holding one is never sent, an answer holding a stray one is refused. */
 const BRACKET_RE = /[\u27e6\u27e7]/u;
+const DIGITS_RE = /\p{Nd}+/gu;
 
-/** A source text with its number tokens replaced by placeholders, and the tokens in order. */
+/**
+ * A source text with its number tokens replaced by placeholders, the tokens in order, and the
+ * offset its ids start after (ids are unique across a batch, F4).
+ */
 export interface MaskedText {
   text: string;
   numbers: string[];
+  offset: number;
 }
 
 /**
- * Replace every number token of a text by a placeholder ⟦1⟧, ⟦2⟧... (7): numbers are never given
- * to the model, so it cannot change them; they are put back verbatim after the call.
+ * Replace every number token of a text by a placeholder ⟦id:token⟧ (7), ids from `offset + 1`:
+ * the model sees each number but cannot change it; it is put back verbatim by id after the call.
  */
-export function maskNumbers(text: string): MaskedText {
+export function maskNumbers(text: string, offset = 0): MaskedText {
   const numbers: string[] = [];
   const masked = text.replace(NUMBER_RE, (token) => {
     numbers.push(token);
-    return `\u27e6${numbers.length}\u27e7`;
+    return `\u27e6${offset + numbers.length}:${token}\u27e7`;
   });
-  return { text: masked, numbers };
+  return { text: masked, numbers, offset };
+}
+
+/**
+ * Whether a source is too number-heavy to send (F3): masked on its own, it more than doubles
+ * (plus a small margin) or holds more than MAX_PLACEHOLDERS placeholders.
+ */
+export function tooNumberHeavy(text: string): boolean {
+  const masked = maskNumbers(text);
+  return (
+    masked.numbers.length > MAX_PLACEHOLDERS ||
+    masked.text.length > text.length * MASK_GROWTH + MASK_GROWTH_MARGIN
+  );
+}
+
+/** The digit runs outside placeholders, sorted: the ones the model was asked to keep as text. */
+function looseDigits(text: string): string[] {
+  return (text.replace(BRACKETED_RE, ' ').match(DIGITS_RE) ?? []).sort();
 }
 
 /**
  * A masked translation with its numbers put back, or undefined when it does not hold each of
- * the source's placeholders exactly once (in any order: "Bake ⟦1⟧ min at ⟦2⟧ °C" may say ⟦2⟧
- * first) and no other bracket.
+ * the source's placeholders exactly once (in any order: "Bake ⟦1:20⟧ min at ⟦2:180⟧ °C" may say
+ * ⟦2:180⟧ first) with its id and token unchanged, holds another bracket, or changes, drops or
+ * adds a digit outside the placeholders ("Ø30cm" stays "Ø30cm", no "2 servings" is invented).
  */
-export function unmaskNumbers(translated: string, numbers: readonly string[]): string | undefined {
+export function unmaskNumbers(translated: string, source: MaskedText): string | undefined {
   const seen = new Set<number>();
   let valid = true;
-  const restored = translated.replace(PLACEHOLDER_RE, (placeholder, digits: string) => {
-    const index = Number(digits) - 1;
-    const number = numbers[index];
-    if (number === undefined || seen.has(index) || `${index + 1}` !== digits) {
-      valid = false;
-      return placeholder;
-    }
-    seen.add(index);
-    return number;
-  });
-  if (!valid || seen.size !== numbers.length || BRACKET_RE.test(restored)) {
+  const restored = translated.replace(
+    PLACEHOLDER_RE,
+    (placeholder, digits: string, shown: string) => {
+      const index = Number(digits) - source.offset - 1;
+      const number = source.numbers[index];
+      if (
+        number === undefined ||
+        seen.has(index) ||
+        `${source.offset + index + 1}` !== digits ||
+        shown !== number
+      ) {
+        valid = false;
+        return placeholder;
+      }
+      seen.add(index);
+      return number;
+    },
+  );
+  if (!valid || seen.size !== source.numbers.length || BRACKET_RE.test(restored)) {
+    return undefined;
+  }
+  if (looseDigits(translated).join(' ') !== looseDigits(source.text).join(' ')) {
     return undefined;
   }
   return restored;
@@ -125,11 +172,12 @@ function answerJson(text: string): unknown {
 
 /**
  * Translate a batch of storefront strings (7): one call, a JSON map back. Numbers are sent as
- * placeholders and put back verbatim, so the model never changes one. Answers for ids not asked
- * for and implausibly long ones are dropped (asked again next run); ones that lose, repeat or
- * invent a placeholder are listed in `keptSource`, as is a source holding a placeholder bracket
- * itself (never sent: its numbers could not be told apart). With nothing left to send, no call
- * is made.
+ * placeholders numbered across the whole batch and put back verbatim, so the model never changes
+ * one. Answers for ids not asked for and implausibly long ones are dropped (asked again next
+ * run); ones that lose, repeat, edit or invent a placeholder (another string's included) or
+ * change a digit outside them are listed in `keptSource`, as is a source holding a placeholder
+ * bracket itself (never sent: its numbers could not be told apart) or too number-heavy to send
+ * (F3). With nothing left to send, no call is made.
  */
 export async function translateStrings(input: {
   provider: LlmProvider;
@@ -143,11 +191,14 @@ export async function translateStrings(input: {
   const texts = new Map<string, string>();
   const keptSource = new Set<string>();
   const asked = new Map<string, MaskedText>();
+  let offset = 0;
   for (const source of input.sources) {
-    if (BRACKET_RE.test(source.text)) {
+    if (BRACKET_RE.test(source.text) || tooNumberHeavy(source.text)) {
       keptSource.add(source.id);
     } else {
-      asked.set(source.id, maskNumbers(source.text));
+      const masked = maskNumbers(source.text, offset);
+      asked.set(source.id, masked);
+      offset += masked.numbers.length;
     }
   }
   if (asked.size === 0) {
@@ -190,9 +241,9 @@ export async function translateStrings(input: {
     ) {
       continue;
     }
-    // Numbers are never changed: an answer that does not keep each placeholder exactly once
-    // keeps the source text (7).
-    const restored = unmaskNumbers(trimmed, source.numbers);
+    // Numbers are never changed: an answer that does not keep each of its own placeholders
+    // exactly once, or touches a digit outside them, keeps the source text (7).
+    const restored = unmaskNumbers(trimmed, source);
     if (restored === undefined) {
       keptSource.add(id);
     } else {

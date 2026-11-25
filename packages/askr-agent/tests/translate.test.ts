@@ -50,9 +50,9 @@ describe('translateStrings (7)', () => {
     const provider = stub(
       JSON.stringify({
         translations: {
-          sugar: '⟦1⟧ g Zucker',
-          tea: '⟦1⟧ Tees, ⟦2⟧ l',
-          bake: 'Bei ⟦2⟧ °C ⟦1⟧ Min. backen',
+          sugar: '⟦1:5⟧ g Zucker',
+          tea: '⟦2:2⟧ Tees, ⟦3:0.5⟧ l',
+          bake: 'Bei ⟦5:180⟧ °C ⟦4:20⟧ Min. backen',
           none: 'Suppe',
         },
       }),
@@ -72,13 +72,13 @@ describe('translateStrings (7)', () => {
     const asked = provider.requests[0]?.messages[0]?.content[0];
     const prompt = asked?.type === 'text' ? asked.text : '';
     expect(JSON.parse(prompt.slice(prompt.indexOf('{')))).toEqual({
-      sugar: '⟦1⟧ g sugar',
-      tea: '⟦1⟧ teas, ⟦2⟧ l',
-      bake: 'Bake ⟦1⟧ min at ⟦2⟧ °C',
+      sugar: '⟦1:5⟧ g sugar',
+      tea: '⟦2:2⟧ teas, ⟦3:0.5⟧ l',
+      bake: 'Bake ⟦4:20⟧ min at ⟦5:180⟧ °C',
       none: 'Soup',
     });
     expect(provider.requests[0]?.system[0]?.text).toContain(
-      'Copy each placeholder exactly as written, each exactly once',
+      'Copy each placeholder exactly as written, id and number unchanged, each exactly once',
     );
     // The numbers come back as the source wrote them ("0.5", not "0,5"), in the order the
     // translation put them.
@@ -94,15 +94,22 @@ describe('translateStrings (7)', () => {
   it('refuses a missing, repeated, invented or broken placeholder, and a stray bracket', async () => {
     /** The translation of "Bake 20 min at 180 °C", and whether it is kept. */
     const cases: [string, boolean][] = [
-      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen', true],
-      ['⟦1⟧ Min. backen', false],
+      ['Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen', true],
+      ['⟦1:20⟧ Min. backen', false],
       ['Bei 180 °C 20 Min. backen', false],
-      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen, ⟦1⟧ Min.', false],
-      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen ⟦3⟧', false],
-      ['Bei ⟦2⟧ °C ⟦01⟧ Min. backen', false],
-      ['Bei ⟦2⟧ °C ⟦ 1 ⟧ Min. backen', false],
-      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen ⟦', false],
-      ['Bei ⟦2⟧ °C ⟦١⟧ Min. backen', false],
+      ['Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen, ⟦1:20⟧ Min.', false],
+      ['Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen ⟦3:5⟧', false],
+      ['Bei ⟦2:180⟧ °C ⟦01:20⟧ Min. backen', false],
+      ['Bei ⟦2:180⟧ °C ⟦ 1:20 ⟧ Min. backen', false],
+      ['Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen ⟦', false],
+      ['Bei ⟦2:180⟧ °C ⟦١:20⟧ Min. backen', false],
+      // The old placeholder form, without its number, is refused.
+      ['Bei ⟦2⟧ °C ⟦1⟧ Min. backen', false],
+      // An edited number inside a placeholder is refused (F2).
+      ['Bei ⟦2:200⟧ °C ⟦1:20⟧ Min. backen', false],
+      ['Bei ⟦2:180⟧ °C ⟦1:20 ⟧ Min. backen', false],
+      // A digit outside the placeholders is refused (F1).
+      ['Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen, 2 Bleche', false],
     ];
     for (const [index, [translated, kept]] of cases.entries()) {
       const result = await translateStrings({
@@ -117,7 +124,7 @@ describe('translateStrings (7)', () => {
     }
     // A string with no number: any placeholder in its answer is invented.
     const plain = await translateStrings({
-      provider: stub(JSON.stringify({ translations: { t: 'Suppe ⟦1⟧' } })),
+      provider: stub(JSON.stringify({ translations: { t: 'Suppe ⟦1:1⟧' } })),
       price: PRICE,
       sources: [{ id: 't', text: 'Soup' }],
       from: 'en',
@@ -132,7 +139,7 @@ describe('translateStrings (7)', () => {
       provider,
       price: PRICE,
       sources: [
-        { id: 'a', text: 'Tea ⟦1⟧' },
+        { id: 'a', text: 'Tea ⟦1:1⟧' },
         { id: 'b', text: 'Soup' },
       ],
       from: 'en',
@@ -156,8 +163,9 @@ describe('translateStrings (7)', () => {
   });
 
   it('checks the length of an answer against its source as sent', async () => {
-    // "1 2 3" is sent as "⟦1⟧ ⟦2⟧ ⟦3⟧": a translation as long as that is not too long.
-    const source = Array.from({ length: 30 }, (_unused, index) => String(index % 10)).join(' ');
+    // "item 0, item 1" is sent as "item ⟦1:0⟧, item ⟦2:1⟧": a translation as long as that is not
+    // too long.
+    const source = Array.from({ length: 30 }, (_unused, index) => `item ${index % 10}`).join(', ');
     const masked = maskNumbers(source).text;
     const result = await translateStrings({
       provider: stub(JSON.stringify({ translations: { t: `${masked}${'x'.repeat(100)}` } })),
@@ -174,52 +182,120 @@ describe('maskNumbers (7)', () => {
   it('replaces each number token by a placeholder, in order, keeping its text', () => {
     /** Source, its masked text, and its number tokens. */
     const cases: [string, string, string[]][] = [
-      ['(.5 oz)', '(⟦1⟧ oz)', ['.5']],
-      ['$.99', '$⟦1⟧', ['.99']],
-      ['Only ,5 l', 'Only ⟦1⟧ l', [',5']],
-      ['No.5', 'No.⟦1⟧', ['5']],
-      ['1,000.50 €', '⟦1⟧ €', ['1,000.50']],
-      ["1'000 and 1’000", '⟦1⟧ and ⟦2⟧', ["1'000", '1’000']],
-      ['١٢٫٥ كغ', '⟦1⟧ كغ', ['١٢٫٥']],
-      ['١٬٢٣٤٫٥', '⟦1⟧', ['١٬٢٣٤٫٥']],
-      ['24 330 ml', '⟦1⟧ ⟦2⟧ ml', ['24', '330']],
-      ['1 050 g', '⟦1⟧ ⟦2⟧ g', ['1', '050']],
-      ['25.11.2026', '⟦1⟧', ['25.11.2026']],
-      ['2 x 3', '⟦1⟧ x ⟦2⟧', ['2', '3']],
-      ['१२ items', '⟦1⟧ items', ['१२']],
-      ['１２ Artikel', '⟦1⟧ Artikel', ['１２']],
+      ['(.5 oz)', '(⟦1:.5⟧ oz)', ['.5']],
+      ['$.99', '$⟦1:.99⟧', ['.99']],
+      ['Only ,5 l', 'Only ⟦1:,5⟧ l', [',5']],
+      ['No.5', 'No.⟦1:5⟧', ['5']],
+      ['1,000.50 €', '⟦1:1,000.50⟧ €', ['1,000.50']],
+      ["1'000 and 1’000", "⟦1:1'000⟧ and ⟦2:1’000⟧", ["1'000", '1’000']],
+      ['١٢٫٥ كغ', '⟦1:١٢٫٥⟧ كغ', ['١٢٫٥']],
+      ['١٬٢٣٤٫٥', '⟦1:١٬٢٣٤٫٥⟧', ['١٬٢٣٤٫٥']],
+      ['24 330 ml', '⟦1:24⟧ ⟦2:330⟧ ml', ['24', '330']],
+      ['1 050 g', '⟦1:1⟧ ⟦2:050⟧ g', ['1', '050']],
+      ['25.11.2026', '⟦1:25.11.2026⟧', ['25.11.2026']],
+      ['2 x 3', '⟦1:2⟧ x ⟦2:3⟧', ['2', '3']],
+      ['१२ items', '⟦1:१२⟧ items', ['१२']],
+      ['１２ Artikel', '⟦1:１２⟧ Artikel', ['１２']],
       // A separator not followed by a digit ends the token.
-      ['2, 4 or 6.', '⟦1⟧, ⟦2⟧ or ⟦3⟧.', ['2', '4', '6']],
+      ['2, 4 or 6.', '⟦1:2⟧, ⟦2:4⟧ or ⟦3:6⟧.', ['2', '4', '6']],
       // A second separator starts a leading-point token: restored verbatim all the same.
-      ['1..5', '⟦1⟧.⟦2⟧', ['1', '.5']],
+      ['1..5', '⟦1:1⟧.⟦2:.5⟧', ['1', '.5']],
       // Superscript digits and vulgar fractions are not decimal digits: they stay text.
-      ['20 m²', '⟦1⟧ m²', ['20']],
+      ['20 m²', '⟦1:20⟧ m²', ['20']],
       ['½ l', '½ l', []],
       // Digits right after a cased letter are part of a word, a code.
-      ['B12, 5G, m2, XL42', 'B12, ⟦1⟧G, m2, XL42', ['5']],
+      ['B12, 5G, m2, XL42', 'B12, ⟦1:5⟧G, m2, XL42', ['5']],
       ['Vitamin B12', 'Vitamin B12', []],
       // Digits before a letter or after an uncased letter are a number.
-      ['20g, 500ml', '⟦1⟧g, ⟦2⟧ml', ['20', '500']],
-      ['約5個', '約⟦1⟧個', ['5']],
-      ['-18 °C', '-⟦1⟧ °C', ['18']],
+      ['20g, 500ml', '⟦1:20⟧g, ⟦2:500⟧ml', ['20', '500']],
+      ['約5個', '約⟦1:5⟧個', ['5']],
+      ['-18 °C', '-⟦1:18⟧ °C', ['18']],
+      // Digits glued to a cased letter stay text; a separator and digits after them start a
+      // number, shown with its value and checked on the way back (F5).
+      ['A1,5', 'A1,⟦1:5⟧', ['5']],
+      ['RM12.90', 'RM12.⟦1:90⟧', ['90']],
+      ['CHF12.50', 'CHF12.⟦1:50⟧', ['50']],
+      ['v2.0.1', 'v2.⟦1:0.1⟧', ['0.1']],
+      ['Ø20cm', 'Ø20cm', []],
+      // A number after an x between numbers is a number too (F1).
+      ['6x330ml', '⟦1:6⟧x⟦2:330⟧ml', ['6', '330']],
+      ['6х330 мл', '⟦1:6⟧х⟦2:330⟧ мл', ['6', '330']],
+      ['2X4', '⟦1:2⟧X⟦2:4⟧', ['2', '4']],
+      ['Pizza Ø30cm, 6x330ml', 'Pizza Ø30cm, ⟦1:6⟧x⟦2:330⟧ml', ['6', '330']],
       ['Soup', 'Soup', []],
     ];
     for (const [source, text, numbers] of cases) {
-      expect(maskNumbers(source), source).toEqual({ text, numbers });
+      expect(maskNumbers(source), source).toEqual({ text, numbers, offset: 0 });
     }
   });
 
+  it('numbers its placeholders after an offset (F4)', () => {
+    expect(maskNumbers('5 g, 2 l', 7)).toEqual({
+      text: '⟦8:5⟧ g, ⟦9:2⟧ l',
+      numbers: ['5', '2'],
+      offset: 7,
+    });
+  });
+
   it('puts the numbers back in any order, only when each placeholder appears once', () => {
-    const { text, numbers } = maskNumbers('Bake 20 min at 180 °C');
-    expect(text).toBe('Bake ⟦1⟧ min at ⟦2⟧ °C');
-    expect(unmaskNumbers('Bei ⟦2⟧ °C ⟦1⟧ Min. backen', numbers)).toBe('Bei 180 °C 20 Min. backen');
-    expect(unmaskNumbers('⟦1⟧ Min.', numbers)).toBeUndefined();
-    expect(unmaskNumbers('⟦1⟧ ⟦1⟧ ⟦2⟧', numbers)).toBeUndefined();
-    expect(unmaskNumbers('⟦1⟧ ⟦2⟧ ⟦3⟧', numbers)).toBeUndefined();
-    expect(unmaskNumbers('⟦1⟧ ⟦2⟧ ⟧', numbers)).toBeUndefined();
+    const masked = maskNumbers('Bake 20 min at 180 °C');
+    expect(masked.text).toBe('Bake ⟦1:20⟧ min at ⟦2:180⟧ °C');
+    expect(unmaskNumbers('Bei ⟦2:180⟧ °C ⟦1:20⟧ Min. backen', masked)).toBe(
+      'Bei 180 °C 20 Min. backen',
+    );
+    expect(unmaskNumbers('⟦1:20⟧ Min.', masked)).toBeUndefined();
+    expect(unmaskNumbers('⟦1:20⟧ ⟦1:20⟧ ⟦2:180⟧', masked)).toBeUndefined();
+    expect(unmaskNumbers('⟦1:20⟧ ⟦2:180⟧ ⟦3:180⟧', masked)).toBeUndefined();
+    expect(unmaskNumbers('⟦1:20⟧ ⟦2:180⟧ ⟧', masked)).toBeUndefined();
     // A leading point stays as the source wrote it: never "5 oz" for ".5 oz".
     const point = maskNumbers('(.5 oz)');
-    expect(unmaskNumbers('(⟦1⟧ Unzen)', point.numbers)).toBe('(.5 Unzen)');
+    expect(unmaskNumbers('(⟦1:.5⟧ Unzen)', point)).toBe('(.5 Unzen)');
+  });
+
+  it('refuses a placeholder past the numbers, even with a gap (F5)', () => {
+    const masked = { text: '⟦1:a⟧ ⟦2:b⟧', numbers: ['a', 'b'], offset: 0 };
+    expect(unmaskNumbers('⟦1:a⟧ ⟦3:b⟧', masked)).toBeUndefined();
+    expect(unmaskNumbers('⟦2:b⟧ ⟦1:a⟧', masked)).toBe('b a');
+  });
+
+  it('copied with its number, a placeholder restores; an edited number is refused (F2)', () => {
+    const masked = maskNumbers('2 teas');
+    expect(masked.text).toBe('⟦1:2⟧ teas');
+    expect(unmaskNumbers('⟦1:2⟧ чая', masked)).toBe('2 чая');
+    expect(unmaskNumbers('⟦1:3⟧ чая', masked)).toBeUndefined();
+    expect(unmaskNumbers('⟦1:2.0⟧ чая', masked)).toBeUndefined();
+    expect(unmaskNumbers('⟦1:⟧ чая', masked)).toBeUndefined();
+  });
+
+  it('refuses a changed, dropped or invented digit outside the placeholders (F1)', () => {
+    /** Source, a translation of its masked text, and whether it is kept. */
+    const cases: [string, string, boolean][] = [
+      ['Salmon fillet 200 g', 'Lachsfilet ⟦1:200⟧ g', true],
+      ['Salmon fillet 200 g', 'Lachsfilet ⟦1:200⟧ g, 2 Portionen', false],
+      ['Pizza Ø30cm, 6x330ml', 'Pizza Ø30cm, ⟦1:6⟧x⟦2:330⟧ml', true],
+      ['Pizza Ø30cm, 6x330ml', 'Pizza Ø32cm, ⟦1:6⟧x⟦2:330⟧ml', false],
+      ['Pizza Ø30cm, 6x330ml', 'Pizza Ø30cm, ⟦1:6⟧x500ml', false],
+      ['6х330 мл', '⟦1:6⟧ x ⟦2:330⟧ ml', true],
+      ['6х330 мл', '⟦1:6⟧ x 500 ml', false],
+      ['RM12.90', 'RM12.⟦1:90⟧', true],
+      ['RM12.90', 'RM 12.⟦1:90⟧', true],
+      ['RM12.90', 'RM12.⟦1:99⟧', false],
+      ['RM12.90', 'RM13.⟦1:90⟧', false],
+      ['RM12.90', 'RM12.90', false],
+      ['CHF12.50', 'CHF12.⟦1:50⟧', true],
+      ['CHF12.50', 'CHF13.⟦1:50⟧', false],
+      ['CHF12.50', 'CHF.⟦1:50⟧', false],
+      ['Ø20cm', 'Ø20 cm', true],
+      ['Ø20cm', 'Ø25 cm', false],
+      // Digits are compared as written: another script is another digit.
+      ['Ø20cm', 'Ø٢٠cm', false],
+      // A placeholder's own digits never count as loose ones on either side.
+      ['Box 5', 'Kiste ⟦1:5⟧', true],
+      ['Box 5', 'Kiste ⟦1:5⟧ 5', false],
+    ];
+    for (const [source, translated, kept] of cases) {
+      expect(unmaskNumbers(translated, maskNumbers(source)) !== undefined, translated).toBe(kept);
+    }
   });
 });
 
@@ -271,5 +347,121 @@ describe('translateStrings, kept source (7)', () => {
       );
     expect(await run('{"translations": {', 'max_tokens')).toBe('0.002');
     expect(await run('no json')).toBe('0.002');
+  });
+});
+
+describe('translateStrings, round 10', () => {
+  it('shows each number inside its placeholder and says to keep it unchanged (F2)', async () => {
+    const provider = stub(JSON.stringify({ translations: { a: '⟦1:2⟧ чая' } }));
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [{ id: 'a', text: '2 teas' }],
+      from: 'en',
+      to: 'ru',
+    });
+    expect(JSON.stringify(provider.requests[0]?.messages)).toContain('⟦1:2⟧ teas');
+    expect(provider.requests[0]?.system[0]?.text).toContain('id and number unchanged');
+    expect([...result.texts]).toEqual([['a', '2 чая']]);
+  });
+
+  it('refuses an edited number inside a placeholder and an invented digit outside one (F1, F2)', async () => {
+    const provider = stub(
+      JSON.stringify({
+        translations: {
+          salmon: 'Lachsfilet ⟦1:200⟧ g, 2 Portionen',
+          pizza: 'Pizza Ø32cm, ⟦2:6⟧x⟦3:330⟧ml',
+          edited: '⟦4:3⟧ чая',
+          fine: 'Kiste ⟦5:5⟧',
+        },
+      }),
+    );
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [
+        { id: 'salmon', text: 'Salmon fillet 200 g' },
+        { id: 'pizza', text: 'Pizza Ø30cm, 6x330ml' },
+        { id: 'edited', text: '2 teas' },
+        { id: 'fine', text: 'Box 5' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    expect([...result.texts]).toEqual([['fine', 'Kiste 5']]);
+    expect([...result.keptSource].sort()).toEqual(['edited', 'pizza', 'salmon']);
+  });
+
+  it('numbers placeholders across the batch: an answer using another string’s id is refused (F4)', async () => {
+    const provider = stub(
+      JSON.stringify({
+        translations: { a: '⟦1:5⟧ g Zucker', b: '⟦1:5⟧ g Salz', c: '⟦3:5⟧ g Pfeffer' },
+      }),
+    );
+    const result = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [
+        { id: 'a', text: '5 g sugar' },
+        { id: 'b', text: '5 g salt' },
+        { id: 'c', text: '5 g pepper' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    const asked = JSON.stringify(provider.requests[0]?.messages);
+    expect(asked).toContain('⟦1:5⟧ g sugar');
+    expect(asked).toContain('⟦2:5⟧ g salt');
+    expect(asked).toContain('⟦3:5⟧ g pepper');
+    expect([...result.texts]).toEqual([
+      ['a', '5 g Zucker'],
+      ['c', '5 g Pfeffer'],
+    ]);
+    expect([...result.keptSource]).toEqual(['b']);
+  });
+
+  it('never sends a number-heavy source: it keeps its source text at no cost (F3)', async () => {
+    // 2 048 ones, 4 095 characters: masked, more than 13 000.
+    const ones = Array.from({ length: 2_048 }, () => '1').join(' ');
+    // 150 short numbers: masked, more than twice as long.
+    const dense = Array.from({ length: 150 }, (_unused, index) => `${index % 10}`).join('; ');
+    // 201 numbers in a long text: fewer than twice as long, but too many placeholders.
+    const many = Array.from({ length: 201 }, () => 'about 1234567 items').join(', ');
+    expect(maskNumbers(many).text.length).toBeLessThan(many.length * 2);
+    const none = stub('unused');
+    const alone = await translateStrings({
+      provider: none,
+      price: PRICE,
+      sources: [
+        { id: 'ones', text: ones },
+        { id: 'dense', text: dense },
+        { id: 'many', text: many },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    expect(none.requests).toHaveLength(0);
+    expect([...alone.keptSource]).toEqual(['ones', 'dense', 'many']);
+    expect(alone.cost.toString()).toBe('0');
+    // Next to a sendable string, only that one is sent; numbers short of the limits still go.
+    const fits = Array.from({ length: 200 }, () => 'about 1234567 items').join(', ');
+    const provider = stub(JSON.stringify({ translations: { soup: 'Suppe' } }));
+    const mixed = await translateStrings({
+      provider,
+      price: PRICE,
+      sources: [
+        { id: 'ones', text: ones },
+        { id: 'soup', text: 'Soup' },
+        { id: 'fits', text: fits },
+        { id: 'short', text: '5 g' },
+      ],
+      from: 'en',
+      to: 'de',
+    });
+    const asked = JSON.stringify(provider.requests[0]?.messages);
+    expect(asked).not.toContain('1 1 1');
+    expect(asked).toContain('⟦200:1234567⟧');
+    expect(asked).toContain('⟦201:5⟧ g');
+    expect([...mixed.keptSource]).toEqual(['ones']);
   });
 });

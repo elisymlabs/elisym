@@ -3,6 +3,7 @@ import {
   type ModelPrice,
   type StoreCatalog,
   maskNumbers,
+  tooNumberHeavy,
   translateStrings,
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
@@ -155,8 +156,11 @@ export class TranslationRunner {
         }
         const batch: { id: string; text: string }[] = [];
         let chars = 0;
+        let placeholders = 0;
         for (const [hash, text] of missing) {
-          const sent = maskNumbers(text).text.length;
+          // As sent: placeholders numbered across the batch; a number-heavy string is never sent.
+          const masked = tooNumberHeavy(text) ? undefined : maskNumbers(text, placeholders);
+          const sent = masked?.text.length ?? 0;
           if (
             batch.length >= STRINGS_PER_CALL ||
             (batch.length > 0 && chars + sent > CHARS_PER_CALL)
@@ -165,6 +169,7 @@ export class TranslationRunner {
           }
           batch.push({ id: hash, text });
           chars += sent;
+          placeholders += masked?.numbers.length ?? 0;
         }
         const room = new Decimal(model.maxUsd).minus(spent);
         const now = this.now();
