@@ -8,7 +8,7 @@ import {
   conflictsWith,
   currentValues,
 } from '../src/components/ImportReviewRow';
-import type { DraftRow } from '../src/lib/storefront';
+import type { DraftRow, ImportPlanRow } from '../src/lib/storefront';
 import { type Mounted, buttonNamed, click, mount } from './mount';
 
 let mounted: Mounted | undefined;
@@ -77,7 +77,7 @@ const UPDATE_LATTE: ImportAction = { kind: 'update', d: 'latte' };
 
 interface RowOptions {
   row?: DraftRow;
-  plan?: ImportAction;
+  plan?: ImportPlanRow;
   choice?: RowChoice;
   products?: CatalogItemInput[];
   index?: number;
@@ -223,6 +223,58 @@ describe('what a draft row becomes (5.4, F13)', () => {
     const { container } = await row({ plan: { kind: 'new', d: 'imp-latte' } });
     expect(container.textContent).toContain('A new product');
     expect(container.textContent).not.toContain('Make it new');
+  });
+
+  it('a row the plan makes new, matched by hand, goes back to the plan when made new (round 8 F1)', async () => {
+    const { container, changes } = await row({
+      plan: { kind: 'new', d: 'imp-latte' },
+      choice: { ...CHOICE, match: 'tea' },
+      products: [product('tea', 'Tea')],
+    });
+    expect(container.textContent).toContain('Updates Tea');
+    await click(buttonNamed(container, 'Make it new'));
+    expect(changes.at(-1)?.match).toBeUndefined();
+  });
+
+  it('a row the plan makes new that an earlier Apply made new by hand is made new with null (round 8 F1)', async () => {
+    const { container, changes } = await row({
+      plan: { kind: 'new', d: 'imp-latte', manual: 'imp-m' },
+      choice: { ...CHOICE, match: 'tea' },
+      products: [product('tea', 'Tea'), product('imp-m', 'Latte')],
+    });
+    await click(buttonNamed(container, 'Make it new'));
+    expect(changes.at(-1)?.match).toBeNull();
+  });
+
+  it('a row stating its own id is never made new by hand (round 8 F1)', async () => {
+    const stated = draftRow({ d: 'x-1' });
+    const planned: ImportAction = { kind: 'update', d: 'x-1' };
+    const asPlanned = await row({
+      row: stated,
+      plan: planned,
+      products: [product('x-1', 'Latte'), product('tea', 'Tea')],
+    });
+    expect(asPlanned.container.textContent).toContain('Updates Latte');
+    expect(asPlanned.container.textContent).not.toContain('Make it new');
+    await mounted?.unmount();
+    // A null match changes nothing: the row still updates its stated id.
+    const madeNew = await row({
+      row: stated,
+      plan: planned,
+      choice: { ...CHOICE, match: null },
+      products: [product('x-1', 'Latte')],
+    });
+    expect(madeNew.container.textContent).toContain('Updates Latte');
+    await mounted?.unmount();
+    // Matched by hand elsewhere, "Make it new" takes it back to the stated id.
+    const matched = await row({
+      row: stated,
+      plan: planned,
+      choice: { ...CHOICE, match: 'tea' },
+      products: [product('x-1', 'Latte'), product('tea', 'Tea')],
+    });
+    await click(buttonNamed(matched.container, 'Make it new'));
+    expect(matched.changes.at(-1)?.match).toBeUndefined();
   });
 
   it('finds products by title or id, at most 8, and matches the one picked', async () => {

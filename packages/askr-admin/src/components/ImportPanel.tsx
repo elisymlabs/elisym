@@ -8,7 +8,13 @@ import {
   MAX_IMPORT_FILES,
   importBytes,
 } from '../lib/import-files';
-import type { ApplyRow, ImportPlanRow, ImportView, StorefrontApi } from '../lib/storefront';
+import type {
+  ApplyRow,
+  DraftRow,
+  ImportPlanRow,
+  ImportView,
+  StorefrontApi,
+} from '../lib/storefront';
 import { keepImportId, keptImportId } from '../lib/tab-session';
 import type { CatalogSyncStatus } from '../lib/types';
 import { ImportReviewRow, type RowChoice } from './ImportReviewRow';
@@ -116,19 +122,20 @@ function rowProblemsOf(failure: unknown): Record<number, string> {
 
 /**
  * The product a row not skipped writes, as the server's Apply decides it: the one picked, or the
- * plan's. A row made new by hand writes the product an earlier Apply of this import wrote for it
- * (`manual`, listed); with none, a row the plan updates gets an id of its own, made from the
- * import and the row's place in it, that no other row can name (undefined here), and a row the
- * plan already makes new keeps the plan's id.
+ * plan's. A row made new by hand always takes an id of its own: the product an earlier Apply of
+ * this import wrote under it (`manual`, listed), or a new one made from the import and the row's
+ * place in it, that no other row can name (undefined here). A row stating its own id keeps it,
+ * made new by hand or not.
  */
-function writtenBy(choice: RowChoice, planned: ImportPlanRow | undefined): string | undefined {
-  if (choice.match !== null) {
+function writtenBy(
+  choice: RowChoice,
+  planned: ImportPlanRow | undefined,
+  stated: boolean,
+): string | undefined {
+  if (choice.match !== null || stated) {
     return choice.match ?? planned?.d;
   }
-  if (planned?.manual !== undefined) {
-    return planned.manual;
-  }
-  return planned?.kind === 'new' ? planned.d : undefined;
+  return planned?.manual;
 }
 
 /**
@@ -140,6 +147,7 @@ function writtenBy(choice: RowChoice, planned: ImportPlanRow | undefined): strin
 export function rowsTwice(
   choices: readonly RowChoice[],
   plan: readonly ImportPlanRow[],
+  rows: readonly DraftRow[],
 ): Set<number> {
   const written = new Set<string>();
   const twice = new Set<number>();
@@ -147,7 +155,7 @@ export function rowsTwice(
     if (choice.skip) {
       continue;
     }
-    const target = writtenBy(choice, plan[index]);
+    const target = writtenBy(choice, plan[index], rows[index]?.item.d !== undefined);
     if (target === undefined) {
       continue;
     }
@@ -221,8 +229,15 @@ export function ImportPanel({
   const show = useCallback((read: ImportView) => {
     setView(read);
     if (read.status === 'ready' && read.draft !== null) {
+      // A row an earlier Apply of this import made new by hand (`manual`) starts made new again:
+      // it updates the product that Apply wrote, never one the plan pairs it with now.
       setChoices(
-        read.draft.rows.map((row) => ({ ...EMPTY_CHOICE, strictValues: { ...row.accepted } })),
+        read.draft.rows.map((row, index) => ({
+          ...EMPTY_CHOICE,
+          match:
+            row.item.d === undefined && read.plan[index]?.manual !== undefined ? null : undefined,
+          strictValues: { ...row.accepted },
+        })),
       );
     }
   }, []);
@@ -445,7 +460,8 @@ export function ImportPanel({
     }
   };
 
-  const twice = rowsTwice(choices, view?.plan ?? []);
+  const draftRows = view?.draft?.rows ?? [];
+  const twice = rowsTwice(choices, view?.plan ?? [], draftRows);
   /**
    * Why a row cannot be applied: the last Apply's refusal, or a row whose product an earlier
    * row Apply takes writes already.
@@ -463,7 +479,7 @@ export function ImportPanel({
   // only the product an earlier Apply of this import wrote for it.
   const updates = new Set(
     choices.flatMap((choice, index) => {
-      const target = writtenBy(choice, view?.plan[index]);
+      const target = writtenBy(choice, view?.plan[index], draftRows[index]?.item.d !== undefined);
       return choice.skip || target === undefined ? [] : [target];
     }),
   );

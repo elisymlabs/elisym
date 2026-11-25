@@ -49,8 +49,20 @@ const DIGIT_RUN_RE = /\p{Nd}+/gu;
  * ("1,000", "1.000", "1'000", "1’000", "١٬٠٠٠", "1 000" are all 1000).
  */
 const GROUP_RE = /[,.'\u2019\u066c \u00a0\u202f](\p{Nd}{3})(?!\p{Nd})/uy;
-/** A decimal separator and the digits after it ("2.5", "2,5"). */
-const FRACTION_RE = /[,.](\p{Nd}+)/uy;
+/**
+ * The same, spaces left out: "24 330 ml" read as two numbers, 24 and 330. NFKC folds the no-break
+ * spaces to a plain one, so none of them groups here.
+ */
+const GROUP_NO_SPACE_RE = /[,.'\u2019\u066c](\p{Nd}{3})(?!\p{Nd})/uy;
+/** A decimal separator and the digits after it ("2.5", "2,5", Arabic "٢٫٥"). */
+const FRACTION_RE = /[,.\u066b](\p{Nd}+)/uy;
+/** What may stand before a leading decimal separator: a currency sign or a space (".5", "$.99"). */
+const BEFORE_LEADING_POINT_RE = /[\s\p{Sc}]/u;
+/**
+ * Superscript digits right after a letter: the power of a unit ("m²", "cm³"), not a number of
+ * its own. NFKC would fold them to "m2", read as the number 2.
+ */
+const UNIT_POWER_RE = /(?<=\p{L})[\u00b2\u00b3\u00b9\u2070\u2074-\u2079]+/gu;
 
 /**
  * A digit's value: Unicode places each script's digits 0 to 9 in a row, so it is how many
@@ -96,11 +108,14 @@ interface NumberRead {
  * code, not a decimal number: each part is its own whole number. A known ambiguity: "1.250"
  * reads as 1250, a thousands group.
  */
-function readNumber(text: string, run: RegExpExecArray): NumberRead {
+function readNumber(text: string, run: RegExpExecArray, groupRe: RegExp): NumberRead {
   let integer = asciiDigits(run[0]);
   let end = run.index + run[0].length;
+  if (leadingPoint(text, run.index)) {
+    return { values: [valueOf('0', integer)], end };
+  }
   if (integer.length <= 3 && !integer.startsWith('0')) {
-    for (let group = matchAt(GROUP_RE, text, end); group; group = matchAt(GROUP_RE, text, end)) {
+    for (let group = matchAt(groupRe, text, end); group; group = matchAt(groupRe, text, end)) {
       integer += asciiDigits(group[1] ?? '');
       end += group[0].length;
     }
@@ -124,12 +139,31 @@ function readNumber(text: string, run: RegExpExecArray): NumberRead {
 }
 
 /**
+ * Whether the digits at `at` follow a decimal separator with nothing before it but the start, a
+ * space or a currency sign: ".5 oz" and "$.99" are 0.5 and 0.99. After a letter it is not one
+ * ("No.5" is 5).
+ */
+function leadingPoint(text: string, at: number): boolean {
+  const separator = text[at - 1];
+  if (separator !== '.' && separator !== ',') {
+    return false;
+  }
+  const before = text[at - 2];
+  return before === undefined || BEFORE_LEADING_POINT_RE.test(before);
+}
+
+/**
  * The numbers of a text by value, sorted, whatever script their digits are in: each one token,
  * its integer part and its fraction, written in ASCII ("2.50", "2,5" and "02.5" are all 2.5;
  * "1.05" is not 1.5). The sign is not read: "-18" and "18" are the same number, a known limit.
+ * `spaceGroups`: whether a space joins thousands groups ("1 000") or parts two numbers
+ * ("24 330 ml"). Known limits: Indian grouping ("1,00,000") and a list of numbers joined by
+ * commas without a space ("2,4,6") are read as other numbers; a translation writing either the
+ * same way as its source is kept, one that writes it another way is refused.
  */
-function numbersOf(text: string): string[] {
-  const normalized = text.normalize('NFKC');
+function numbersOf(text: string, spaceGroups: boolean): string[] {
+  const groupRe = spaceGroups ? GROUP_RE : GROUP_NO_SPACE_RE;
+  const normalized = text.replace(UNIT_POWER_RE, '').normalize('NFKC');
   const numbers: string[] = [];
   let position = 0;
   for (
@@ -137,7 +171,7 @@ function numbersOf(text: string): string[] {
     run;
     run = matchAt(DIGIT_RUN_RE, normalized, position)
   ) {
-    const read = readNumber(normalized, run);
+    const read = readNumber(normalized, run, groupRe);
     numbers.push(...read.values);
     position = read.end;
   }
@@ -152,8 +186,19 @@ function numbersOf(text: string): string[] {
  * string then stays in the source language.
  */
 function sameNumbers(source: string, translated: string): boolean {
-  const before = numbersOf(source);
-  const after = numbersOf(translated);
+  // A space in the source may part two numbers ("Pack of 24 330 ml cans") or group one
+  // ("1 000"): the source is read as written, a space parting its numbers, so a translation never
+  // merges two of them into one ("6 330 ml" as "6330 ml" is refused). The translation may group
+  // thousands by a space as its language writes them ("1,000" as "1 000"), or not. A known limit:
+  // a source grouping thousands by a space ("1 000 pieces") keeps only a translation that
+  // writes them so too; "1000" alone is refused and the string stays in the source language.
+  const before = numbersOf(source, false);
+  return [true, false].some((spaceGroups) =>
+    sameValues(before, numbersOf(translated, spaceGroups)),
+  );
+}
+
+function sameValues(before: readonly string[], after: readonly string[]): boolean {
   return before.length === after.length && before.every((number, index) => number === after[index]);
 }
 

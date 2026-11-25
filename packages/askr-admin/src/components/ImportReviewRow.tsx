@@ -94,9 +94,17 @@ export function ImportReviewRow({
   const { item } = row;
   const [query, setQuery] = useState('');
   const planned = plan?.kind === 'update' ? plan.d : undefined;
+  // A row stating its own id keeps it: Apply never makes it new by hand (5.4).
+  const stated = item.d !== undefined;
   // Made new by hand, a row updates only the product an earlier Apply of this import wrote for it.
-  const madeNew = choice.match === null;
+  const madeNew = choice.match === null && !stated;
   const target = madeNew ? plan?.manual : (choice.match ?? planned);
+  // "Make it new" goes back to the plan where the plan already makes the row new (and no earlier
+  // Apply made it new by hand), or keeps the row's stated id: the plan's id is kept, and a retry
+  // pairs the row with the product its first Apply created.
+  const backToPlan = stated || (plan?.kind === 'new' && plan.manual === undefined);
+  const canMakeNew =
+    target !== undefined && !madeNew && (!backToPlan || typeof choice.match === 'string');
   const existing = products.find((product) => product.d === target);
   const low = item.confidence !== undefined && item.confidence < LOW_CONFIDENCE;
   const found = matchesOf(products, query);
@@ -137,16 +145,16 @@ export function ImportReviewRow({
       <fieldset disabled={choice.skip} className="text-13 flex flex-col gap-6">
         <div className="flex flex-wrap items-center gap-8">
           <span className="font-medium">{becomes}</span>
-          {target === undefined || madeNew ? null : (
+          {canMakeNew ? (
             <button
               type="button"
               className="btn btn-sm"
               aria-label={`Make ${item.title} a new product`}
-              onClick={() => onChange({ ...choice, match: null })}
+              onClick={() => onChange({ ...choice, match: backToPlan ? undefined : null })}
             >
               Make it new
             </button>
-          )}
+          ) : null}
           <input
             className="input w-auto"
             type="search"

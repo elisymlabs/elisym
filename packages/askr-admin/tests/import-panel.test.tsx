@@ -400,6 +400,7 @@ describe('the import panel (5)', () => {
     expect(textOf(container)).toContain('hides 1 product not in this import');
     // Made new, the row updates nothing either.
     await click(buttonNamed(container, 'Make it new'));
+    expect(textOf(container)).not.toContain('Make it new');
     expect(textOf(container)).toContain('hides 2 products not in this import');
     await click(box(container, 'Replace the whole catalog'));
     await click(box(container, 'Skip'));
@@ -424,10 +425,9 @@ describe('the import panel (5)', () => {
       }),
     ]);
     const container = await readyPanel(api);
-    expect(textOf(container)).toContain('hides 1 product not in this import');
-    await click(buttonNamed(container, 'Make it new'));
-    // Row 0 now updates Tea: a replace hides Latte alone.
+    // Row 0 starts made new again (round 8 F2): it updates Tea, and a replace hides Latte alone.
     expect(textOf(container)).toContain('Updates Tea');
+    expect(textOf(container)).not.toContain('Make it new');
     expect(textOf(container)).toContain('hides 1 product not in this import');
   });
 
@@ -837,6 +837,29 @@ describe('the import panel after a reload and around Apply (round 3)', () => {
     expect(buttonNamed(container, 'Apply').disabled).toBe(false);
   });
 
+  it('a reload after a failed Apply shows a row it made new as made new, updating its earlier write (round 8 F2)', async () => {
+    // Tea stands for the product the failed Apply wrote for row 0 made new; the plan now pairs
+    // the row with Latte by title.
+    const { api, applied } = fake([
+      importView({
+        lastApply: 'failed',
+        plan: [
+          { kind: 'update', d: 'latte', manual: 'tea' },
+          { kind: 'new', d: 'imp-scone' },
+        ],
+      }),
+    ]);
+    const container = await readyPanel(api);
+    await settle(() => textOf(container).includes('Publishing failed: apply again.'));
+    expect(textOf(container)).toContain('Updates Tea');
+    expect(textOf(container)).not.toContain('Updates Latte');
+    expect(textOf(container)).not.toContain('Make it new');
+    await click(buttonNamed(container, 'Apply'));
+    await settle(() => applied.length > 0);
+    expect(applied[0]?.rows[0]).toEqual(expect.objectContaining({ index: 0, match: null }));
+    expect(applied[0]?.rows[1]).not.toHaveProperty('match');
+  });
+
   it('a ready read with no Apply shows neither (F2)', async () => {
     const { api } = fake([importView()]);
     const container = await readyPanel(api);
@@ -1006,17 +1029,34 @@ describe('the import panel after a reload and around Apply (round 3)', () => {
 });
 
 describe('rows Apply refuses as the same product twice (F5)', () => {
+  /** Draft rows of these titles; a row named by `stated` states that id (an Askr CSV). */
+  const rowsOf = (count: number, stated: Record<number, string> = {}): DraftRow[] =>
+    Array.from({ length: count }, (_unused, index) => ({
+      ...SCONE_ROW,
+      item: {
+        ...SCONE_ROW.item,
+        ...(stated[index] === undefined ? {} : { d: stated[index] }),
+      },
+    }));
   const plan: ImportAction[] = [
     { kind: 'new', d: 'imp-a' },
     { kind: 'new', d: 'imp-a', problem: 'same_product_twice' },
   ];
 
   it('two rows of one stated id stay flagged when the second is made new', () => {
-    expect([...rowsTwice([choice(), choice({ match: null })], plan)]).toEqual([1]);
+    expect([
+      ...rowsTwice(
+        [choice(), choice({ match: null })],
+        plan,
+        rowsOf(2, { 0: 'imp-a', 1: 'imp-a' }),
+      ),
+    ]).toEqual([1]);
   });
 
   it('a skipped row writes nothing; a later row then takes its product', () => {
-    expect([...rowsTwice([choice({ skip: true }), choice()], plan)]).toEqual([]);
+    expect([
+      ...rowsTwice([choice({ skip: true }), choice()], plan, rowsOf(2, { 0: 'imp-a', 1: 'imp-a' })),
+    ]).toEqual([]);
   });
 
   it('a row matched by hand to a product an earlier row writes is flagged, in order', () => {
@@ -1025,8 +1065,12 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
       { kind: 'new', d: 'imp-scone' },
       { kind: 'update', d: 'tea' },
     ];
-    expect([...rowsTwice([choice(), choice({ match: 'latte' }), choice()], updates)]).toEqual([1]);
-    expect([...rowsTwice([choice({ match: 'tea' }), choice(), choice()], updates)]).toEqual([2]);
+    expect([
+      ...rowsTwice([choice(), choice({ match: 'latte' }), choice()], updates, rowsOf(3)),
+    ]).toEqual([1]);
+    expect([
+      ...rowsTwice([choice({ match: 'tea' }), choice(), choice()], updates, rowsOf(3)),
+    ]).toEqual([2]);
     // An update made new gets a fresh id of its own: nothing to flag.
     expect([
       ...rowsTwice(
@@ -1036,6 +1080,7 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
           { kind: 'update', d: 'latte' },
           { kind: 'update', d: 'latte' },
         ],
+        rowsOf(3),
       ),
     ]).toEqual([]);
   });
@@ -1047,9 +1092,15 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
       { kind: 'update', d: 'latte' },
       { kind: 'new', d: 'imp-latte-1' },
     ];
-    expect([...rowsTwice([choice(), choice({ match: null }), choice()], planned)]).toEqual([]);
     expect([
-      ...rowsTwice([choice(), choice({ match: null }), choice({ match: null })], planned),
+      ...rowsTwice([choice(), choice({ match: null }), choice()], planned, rowsOf(3)),
+    ]).toEqual([]);
+    expect([
+      ...rowsTwice(
+        [choice(), choice({ match: null }), choice({ match: null })],
+        planned,
+        rowsOf(3),
+      ),
     ]).toEqual([]);
   });
 
@@ -1058,18 +1109,18 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
       { kind: 'update', d: 'latte', manual: 'imp-m' },
       { kind: 'update', d: 'tea' },
     ];
-    expect([...rowsTwice([choice({ match: null }), choice({ match: 'imp-m' })], planned)]).toEqual([
-      1,
-    ]);
+    expect([
+      ...rowsTwice([choice({ match: null }), choice({ match: 'imp-m' })], planned, rowsOf(2)),
+    ]).toEqual([1]);
     const later: ImportPlanRow[] = [
       { kind: 'update', d: 'tea' },
       { kind: 'update', d: 'latte', manual: 'imp-m' },
     ];
-    expect([...rowsTwice([choice({ match: 'imp-m' }), choice({ match: null })], later)]).toEqual([
-      1,
-    ]);
+    expect([
+      ...rowsTwice([choice({ match: 'imp-m' }), choice({ match: null })], later, rowsOf(2)),
+    ]).toEqual([1]);
     // Not made new, the row writes the plan's product: no clash.
-    expect([...rowsTwice([choice(), choice({ match: 'imp-m' })], planned)]).toEqual([]);
+    expect([...rowsTwice([choice(), choice({ match: 'imp-m' })], planned, rowsOf(2))]).toEqual([]);
   });
 
   it('a row made new by hand never clashes with a row matched to the product it was paired with', () => {
@@ -1077,9 +1128,41 @@ describe('rows Apply refuses as the same product twice (F5)', () => {
       { kind: 'update', d: 'latte' },
       { kind: 'update', d: 'tea' },
     ];
-    expect([...rowsTwice([choice({ match: null }), choice({ match: 'latte' })], planned)]).toEqual(
-      [],
-    );
+    expect([
+      ...rowsTwice([choice({ match: null }), choice({ match: 'latte' })], planned, rowsOf(2)),
+    ]).toEqual([]);
+  });
+});
+
+describe('rows made new by hand take their own id (round 8 F1)', () => {
+  const rowsOf = (stated?: string): DraftRow[] => [
+    LATTE_ROW,
+    { ...SCONE_ROW, item: { ...SCONE_ROW.item, ...(stated === undefined ? {} : { d: stated }) } },
+  ];
+
+  it('a row the plan makes new, made new by hand, no longer writes the plan id', () => {
+    const planned: ImportAction[] = [
+      { kind: 'update', d: 'latte' },
+      { kind: 'new', d: 'imp-scone' },
+    ];
+    // Row 0 matched by hand to the plan id of row 1: row 1 made new takes an id of its own.
+    expect([
+      ...rowsTwice([choice({ match: 'imp-scone' }), choice({ match: null })], planned, rowsOf()),
+    ]).toEqual([]);
+    // As planned, row 1 writes the plan id: a clash.
+    expect([...rowsTwice([choice({ match: 'imp-scone' }), choice()], planned, rowsOf())]).toEqual([
+      1,
+    ]);
+  });
+
+  it('a row stating its own id keeps it when made new by hand', () => {
+    const planned: ImportAction[] = [
+      { kind: 'update', d: 'latte' },
+      { kind: 'update', d: 'x-1' },
+    ];
+    expect([
+      ...rowsTwice([choice({ match: 'x-1' }), choice({ match: null })], planned, rowsOf('x-1')),
+    ]).toEqual([1]);
   });
 });
 

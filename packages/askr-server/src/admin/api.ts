@@ -1299,7 +1299,7 @@ export function createAdminApi(
     }
     const draftItems = draft.data.rows.map((row) => row.item);
     const chosen = new Map(parsed.data.rows.map((row) => [row.index, row]));
-    // The id each row takes when made new by hand, unless the plan already makes it new. A
+    // The id each row takes when made new by hand (a row stating its own id keeps that one). A
     // product an earlier Apply of this import wrote under one of them is that row's alone: never
     // paired by title with another row on a retry (the GET plan leaves out the same ids).
     const manualIds = await manualIdsOf(id, draftItems.length);
@@ -1314,17 +1314,18 @@ export function createAdminApi(
       }
       let action: ImportAction | undefined = planned[index];
       const manualD = manualIds[index];
-      if (choice?.match === null) {
-        // A row made new by hand takes this import row's own id. Listed already, it is this
-        // row's earlier write (a retried Apply) and is updated in place, never created twice,
-        // whatever the plan now says. Not listed, an update made new is created under it, and a
-        // row the plan already makes new keeps the plan's id.
-        if (manualD !== undefined && listings.items.has(manualD)) {
-          action = { kind: 'update', d: manualD };
-        } else if (manualD !== undefined && action?.kind !== 'new') {
-          action = { kind: 'new', d: manualD };
+      if (choice?.match === null && row.item.d === undefined) {
+        // A row made new by hand always takes this import row's own id, whatever the plan says:
+        // listed already, it is this row's earlier write (a retried Apply) and is updated in
+        // place; not listed, it is created under it. Never the plan's id: on a retry the plan
+        // could pair the row with the product its first Apply created, and a new one would
+        // follow. A row that states its own id keeps it, as planned: null changes nothing there.
+        if (manualD !== undefined) {
+          action = listings.items.has(manualD)
+            ? { kind: 'update', d: manualD }
+            : { kind: 'new', d: manualD };
         }
-      } else if (choice?.match !== undefined) {
+      } else if (typeof choice?.match === 'string') {
         action = listings.items.has(choice.match) ? { kind: 'update', d: choice.match } : undefined;
       }
       if (action === undefined) {

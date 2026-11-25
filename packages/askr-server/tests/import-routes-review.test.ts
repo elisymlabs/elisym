@@ -554,23 +554,65 @@ describe('reviewing and applying an import (5.4)', () => {
     });
   });
 
-  it('a row the plan already makes new keeps the plan id when made new by hand (round 5 F5)', async () => {
+  it('a row the plan already makes new takes its own id when made new by hand; a retry creates nothing (round 8 F1)', async () => {
     const { listing, ready, call } = await admin();
-    listing({ d: 'latte', title: 'Latte' });
+    listing({ d: 'latte', title: 'Latte', createdAt: NOW - 40 });
     const id = await ready([row('Latte'), row('Latte')]);
     const planned = await importItemD('Latte', '', 1);
+    const fresh = await manualImportItemD(id, 1);
     expect((await call('GET', `/v1/admin/imports/${id}`)).body.plan).toEqual([
       { kind: 'update', d: 'latte' },
       { kind: 'new', d: planned },
     ]);
-    expect(
-      await call('POST', `/v1/admin/imports/${id}/apply`, {
-        rows: [{ index: 1, match: null }],
-        dryRun: true,
-      }),
-    ).toEqual({
-      status: 200,
-      body: { diff: { created: [planned], updated: ['latte'], hidden: [], unchanged: [] } },
+    const apply = async () =>
+      (
+        await call('POST', `/v1/admin/imports/${id}/apply`, {
+          rows: [{ index: 1, match: null }],
+          dryRun: true,
+        })
+      ).body;
+    expect(await apply()).toEqual({
+      diff: { created: [fresh], updated: ['latte'], hidden: [], unchanged: [] },
+    });
+    // The first Apply published row 1's product, then the sync failed: the retry updates it.
+    listing({ d: fresh, title: 'Latte', createdAt: NOW - 10 });
+    expect(await apply()).toEqual({
+      diff: { created: [], updated: ['latte', fresh], hidden: [], unchanged: [] },
+    });
+  });
+
+  it('as planned, a row the plan makes new is paired on a retry with the product it created (round 8 F1)', async () => {
+    const { listing, ready, call } = await admin();
+    listing({ d: 'latte', title: 'Latte', createdAt: NOW - 40 });
+    const id = await ready([row('Latte'), row('Latte')]);
+    const planned = await importItemD('Latte', '', 1);
+    const apply = async () =>
+      (await call('POST', `/v1/admin/imports/${id}/apply`, { rows: [], dryRun: true })).body;
+    expect(await apply()).toEqual({
+      diff: { created: [planned], updated: ['latte'], hidden: [], unchanged: [] },
+    });
+    listing({ d: planned, title: 'Latte', createdAt: NOW - 10 });
+    expect(await apply()).toEqual({
+      diff: { created: [], updated: ['latte', planned], hidden: [], unchanged: [] },
+    });
+  });
+
+  it('a row stating its own id keeps it when made new by hand; a retry creates nothing (round 8 F1)', async () => {
+    const { listing, ready, call } = await admin();
+    const id = await ready([row('Latte', { d: 'x-1' })]);
+    const apply = async () =>
+      (
+        await call('POST', `/v1/admin/imports/${id}/apply`, {
+          rows: [{ index: 0, match: null }],
+          dryRun: true,
+        })
+      ).body;
+    expect(await apply()).toEqual({
+      diff: { created: ['x-1'], updated: [], hidden: [], unchanged: [] },
+    });
+    listing({ d: 'x-1', title: 'Latte' });
+    expect(await apply()).toEqual({
+      diff: { created: [], updated: ['x-1'], hidden: [], unchanged: [] },
     });
   });
 

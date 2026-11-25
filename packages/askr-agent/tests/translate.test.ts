@@ -142,9 +142,16 @@ describe('translateStrings (7)', () => {
       ['1.5 kg for 3 €', 'für 3 € 1,5 kg', true],
       ['11/25/2026', '25.11.2026', true],
       ['11/25/2026', '25.11.2027', false],
-      // NFKC: a superscript digit and a vulgar fraction are their ASCII digits.
-      ['20 m²', '20 m2', true],
+      // NFKC: a vulgar fraction is its ASCII digits.
       ['½ l', '1/2 l', true],
+      // A superscript digit right after a letter is a unit's power, not a number (round 8 F6).
+      ['20 m²', '20 кв. м', true, 'ru'],
+      ['500 cm³', '500 куб. см', true, 'ru'],
+      ['20 m²', '21 кв. м', false, 'ru'],
+      // A known limit: "m2" written in ASCII reads as the number 2.
+      ['20 m²', '20 m2', false],
+      // A superscript digit after a space or a digit is still a number.
+      ['x ²', 'x 2', true],
       // A known limit: a number written another way is refused, and the string stays as written.
       ['½ l', '0,5 l', false],
       // NFKC: a mathematical digit is its ASCII value.
@@ -153,6 +160,48 @@ describe('translateStrings (7)', () => {
       ['\u{116D1} kg', '1 kg', true],
       ['\u{116DB} kg', '1 kg', true],
       ['\u{116DB} kg', '11 kg', false],
+      // The Arabic decimal separator (round 8 F3).
+      ['12.5 kg', '١٢٫٥ كغ', true, 'ar'],
+      ['12.5 kg', '۱۲٫۵ کیلوگرم', true, 'fa'],
+      ['12.5 kg', '١٢٫٦ كغ', false, 'ar'],
+      ['12.5 kg', '١٢٥ كغ', false, 'ar'],
+      ['1,234.5', '١٬٢٣٤٫٥', true, 'ar'],
+      ['3.5%', '٪٣٫٥', true, 'ar'],
+      // A space in the source parts two numbers; the translation may group by a space or
+      // not, but never merges two of the source's numbers into one (round 8 F4).
+      ['Pack of 24 330 ml cans', '24 Dosen à 330 ml', true],
+      ['Box of 12 250 ml bottles', 'Karton mit 12 Flaschen à 250 ml', true],
+      ['6 100 g bars', '6 Riegel à 100 g', true],
+      ['6 330 ml', '6 330 ml', true],
+      ['6 330 ml', '6330 ml', false],
+      ['6 330 ml', '6,330 ml', false],
+      ['6330 ml', '6 330 ml', true, 'fr'],
+      ['6,330 ml', '6 330 ml', true, 'fr'],
+      ['6 330 ml', '6 331 ml', false],
+      // A known limit: a source grouping thousands by a space, a no-break one too, keeps only a translation
+      // that does so too.
+      ['1 000 pièces', '1 000 Stück', true],
+      ['1 000 pièces', '1000 Stück', false],
+      ['1\u202f000 pièces', '1000 Stück', false],
+      // A leading decimal separator after the start, a space or a currency sign (round 8 F5).
+      ['$.99', '$99', false],
+      ['.5 oz', '5 oz', false],
+      ['$.99', '0,99 $', true],
+      ['.75 l', '0,75 l', true],
+      ['Only ,5 l', 'Nur 0,5 l', true],
+      ['No.5', 'Nr. 5', true],
+      ['No.5', 'Nr. 0,5', false],
+      // A thousands group is exactly three digits, no fourth (round 8 T4).
+      ['1,0005', '1.0005', true],
+      ['1.2345 kg', '1234 5 kg', false],
+      // Dotted parts are whole numbers, leading zeros dropped (round 8 T11).
+      ['01.12.2026', '12/1/2026', true],
+      // Native digits with a fraction or more parts (round 8 T19, T20).
+      ['12.5 kg', '१२.५ किग्रा', true, 'hi'],
+      ['12.5 kg', '๑๒.๕ กก.', true, 'th'],
+      ['12.5 kg', '๑๒.๖ กก.', false, 'th'],
+      ['25.11.2026', '२५.११.२०२६', true, 'hi'],
+      ['25.11.2026', '๒๕.๑๑.๒๕๖๙', false, 'th'],
       // NFKC: full-width digits are their ASCII values (F9).
       ['12 items', '１２ Artikel', true],
       ['12 items', '１３ Artikel', false],
