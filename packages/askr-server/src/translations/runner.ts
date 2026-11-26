@@ -511,6 +511,11 @@ export class TranslationRunner {
       unfit = 'budget';
     }
     if (unfit !== undefined) {
+      if (input.lease.lost()) {
+        // A lease found lost during the renew, the canary room or the reservation judges nothing:
+        // an unfit call is never sent, so no post-call check stops it (no `stalled`, no hold-back).
+        return { ...records, stopped: true, paid: false };
+      }
       if (batch.length > 1) {
         return this.inHalves(input, batch, records);
       }
@@ -596,9 +601,10 @@ export class TranslationRunner {
       const check = await this.checkNumbers(input, batch, changed, records);
       if (input.lease.lost()) {
         // A lease lost during the check judges nothing. In production a lost lease never matches
-        // the fence again (a claim bumps the attempt), so this is belt-and-braces: it keeps the
-        // logs honest, under a stubbed renew too. A check that threw still fails the run with its
-        // error, so a provider failure on the check canary is logged.
+        // the fence again (a claim bumps the attempt; a finish, a sweep or a delete ends the row),
+        // so this is belt-and-braces: it keeps the logs honest, under a stubbed renew too. A check
+        // that threw still fails the run with its error, so a provider failure on the check canary
+        // is logged.
         return {
           ...records,
           stopped: true,
@@ -724,8 +730,9 @@ export class TranslationRunner {
    * than being paid for on every run. Not when `judged` is false (the check canary threw, F7): that
    * judged nothing, so the strike is left as it was. A lease lost during the check judges nothing
    * (keeps nothing, renews nothing), so `askBatch` never calls this then: in production a lost
-   * lease never matches the fence again (a claim bumps the attempt), so that check is
-   * belt-and-braces, keeping the logs honest, under a stubbed renew too. Any other gets a strike its own failure
+   * lease never matches the fence again (a claim bumps the attempt; a finish, a sweep or a delete
+   * ends the row), so that check is belt-and-braces, keeping the logs honest, under a stubbed renew
+   * too. Any other gets a strike its own failure
    * made (written by `run`; a progress rule strike is so made one and moved to now) and waits
    * STRIKE_SPACING_SECS. A one-off mangled answer so never keeps a string. Either way it is not
    * asked again by this top-level batch. True when a string was kept: paid progress.

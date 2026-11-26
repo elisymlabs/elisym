@@ -6056,6 +6056,77 @@ describe('strikes that show no failure, a lone string with no canary, and a fail
       expect(logs.filter((line) => line.includes(UNCHECKED_LOG))).toEqual([]);
       expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
     });
+
+    // The second direct renew (the retry's, after the paid cut call) finds the lease gone: the
+    // timer renews then return false while it waits, and it then still returns true.
+    const loseLeaseOnRetryRenew = (data: Setup) => {
+      const original = data.translations.renew.bind(data.translations);
+      const seen = { direct: 0 };
+      let lostNow = false;
+      data.translations.renew = async (job, holder, now, onHeld) => {
+        if (onHeld !== undefined) {
+          return lostNow ? false : original(job, holder, now, onHeld);
+        }
+        seen.direct += 1;
+        if (seen.direct === 2) {
+          lostNow = true;
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        return original(job, holder, now, onHeld);
+      };
+      return {
+        seen,
+        restore: () => {
+          data.translations.renew = original;
+        },
+      };
+    };
+
+    it('a full-answer retry above the whole cap, the lease found lost while it renews: never sent, no strike and no outage logged', async () => {
+      // Soup's first call is cut for almost nothing; its retry is above the 0.005 cap, so it is
+      // never sent and no post-call check runs: the lease is found lost during its renew.
+      const tiny = { inputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 };
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      const provider = translator(() => ({ stopReason: 'max_tokens', usage: tiny }));
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const { seen, restore } = loseLeaseOnRetryRenew(data);
+      await data
+        .runner(provider, { maxUsd: '0.005', renewMs: 10, log: (line) => logs.push(line) })
+        .tick();
+      restore();
+      expect(seen.direct).toBe(2);
+      expect(provider.asked).toEqual([['Soup']]);
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs.filter((line) => line.includes(UNCHECKED_LOG))).toEqual([]);
+      expect(logs.filter((line) => line.includes(NO_USABLE))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
+
+    it('a cut call billed past the whole cap, the lease found lost while its retry renews: the stall holds nothing back', async () => {
+      // Soup's cut call is billed 0.01, past the 0.005 cap: its retry stalls at the cap with no
+      // call, after the renew that finds the lease gone.
+      const over = {
+        inputTokens: 10_000,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+      };
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      const provider = translator(() => ({ stopReason: 'max_tokens', usage: over }));
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const { seen, restore } = loseLeaseOnRetryRenew(data);
+      await data
+        .runner(provider, { maxUsd: '0.005', renewMs: 10, log: (line) => logs.push(line) })
+        .tick();
+      restore();
+      expect(seen.direct).toBe(2);
+      expect(provider.asked).toEqual([['Soup']]);
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs.filter((line) => line.includes('struck'))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
   });
 
   it('a lease lost before a lone string with no canary is held back writes no strike (F3)', async () => {
