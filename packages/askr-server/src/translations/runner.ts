@@ -209,7 +209,8 @@ export class TranslationRunner {
         const strikes = await this.deps.translations.strikes(job.owner, job.lang);
         // A string struck less than STRIKE_SPACING_SECS ago waits (5.8): a struck string is not
         // asked again by this run or the next ones until then, and a run whose missing strings
-        // were all struck that recently asks nothing.
+        // were all struck that recently asks nothing. One struck earlier is asked alone, after
+        // the strings with no strike (`runBatch`).
         const now = this.now();
         const open = [...strings].filter(
           ([hash]) => !have.has(hash) && !struckRecently(strikes.get(hash), now),
@@ -233,7 +234,7 @@ export class TranslationRunner {
         const outcome = await this.translateBatch({
           job,
           attempt,
-          batch: nextBatch(open),
+          batch: runBatch(open, strikes),
           from: catalog.config.language,
           spending,
           lease,
@@ -318,31 +319,37 @@ export class TranslationRunner {
   }
 
   /**
-   * The progress rule for a run stopped by a canary its cap refused (`canaryStopped`): the first
-   * sendable string of the call that needed the canary came back unusable with nothing to check it
-   * against, as under a provider failure. It is so judged across runs, as a string asked alone is
-   * (`strikeOrKeep`): with no strike it gets one, fenced by the job's lease and logged, and waits
-   * STRIKE_SPACING_SECS, so the next runs ask the other strings instead of paying for the same
-   * cascade; one struck at least that long ago (a string struck more recently is not asked) is
-   * kept in its source language (`keepStalled`). One outage so leaves a strike at most, which the
-   * string's next translation or the merchant's own text deletes; a string is kept only after two
-   * such runs at least 20 hours apart.
+   * The progress rule for a run stopped by a canary its cap refused (`canaryStopped`): the call
+   * that needed the canary came back unusable with nothing to check it against, as under a
+   * provider failure, so nothing is kept (no keep without evidence, 5.8). The first sendable
+   * string of that call, which may not be the one that made it unusable, gets a strike, fenced by
+   * the job's lease and logged; one struck at least STRIKE_SPACING_SECS ago (a string struck more
+   * recently is not asked) has its strike moved to now instead (`refreshStrike`). Either way it
+   * waits STRIKE_SPACING_SECS, so the next runs ask the other strings instead of paying for the
+   * same cascade. A string is kept only by `strikeOrKeep`, with a usable answer after it; a
+   * strike goes with the string's translation or the merchant's own text.
    */
   private async strikeStalled(
     job: ClaimedTranslation,
     stalled: TranslationSource,
     strikes: ReadonlyMap<string, number>,
   ): Promise<void> {
+    const now = this.now();
     if (strikes.has(stalled.id)) {
-      await this.keepStalled(job, stalled);
+      const refreshed = await this.deps.translations.refreshStrike(
+        job,
+        this.deps.holder,
+        stalled.id,
+        now,
+      );
+      if (refreshed) {
+        this.log(
+          `translation ${job.id}: ${stalled.id} strike renewed: a fresh run could not check its answer within its cap, asked again in 20 hours`,
+        );
+      }
       return;
     }
-    const struck = await this.deps.translations.strike(
-      job,
-      this.deps.holder,
-      [stalled.id],
-      this.now(),
-    );
+    const struck = await this.deps.translations.strike(job, this.deps.holder, [stalled.id], now);
     if (struck) {
       this.log(
         `translation ${job.id}: ${stalled.id} struck: a fresh run could not check its answer within its cap, asked again in 20 hours`,
@@ -631,8 +638,9 @@ export class TranslationRunner {
    * When neither answers, or there is no second, the run fails, keeping and striking nothing. A
    * canary that answers is the evidence: the batch is asked in halves (the canaries left out), or
    * the single string asked is judged (`strikeOrKeep`). A canary that does not fit, or a lease
-   * lost during it, stops the run (`canaryStopped`): at its cap, the progress rule may strike (or,
-   * struck 20 hours before, keep) the first string of `batch`, never the canary.
+   * lost during it, stops the run (`canaryStopped`): at its cap, the progress rule strikes the
+   * first string of `batch` (or renews its strike), never keeping it; that string may be the
+   * canary itself, since a fresh canary is picked from every missing string.
    */
   private async withCanary(
     input: BatchInput,
@@ -1010,8 +1018,8 @@ interface BatchOutcome extends Records {
    * With `unfit`, the first sendable string of the call the run stopped at: the single string (or
    * its retry) that did not fit, the first string of a batch found with no cap left before
    * halving reached a single string, or the first string of a call whose canary the cap refused
-   * (`canaryStopped`). The progress rule keeps it (`keepStalled`), or strikes it first when a
-   * canary stopped the run (`canaryStalled`, `strikeStalled`).
+   * (`canaryStopped`). The progress rule keeps it (`keepStalled`), or, when a canary stopped the
+   * run, strikes it or renews its strike and never keeps it (`canaryStalled`, `strikeStalled`).
    */
   stalled?: TranslationSource;
   /** `stalled` is the string of a call whose canary the cap refused (`canaryStopped`). */
@@ -1028,15 +1036,16 @@ interface BatchOutcome extends Records {
  * (`canaryStalled`), so the progress rule applies (`strikeStalled`): without it, a run whose canary
  * no longer fits what is left would pay for the same calls on every run and store nothing (the
  * second canary, which no room is kept for, evidence from a probe, which stores nothing, or a call
- * billed above its estimate). The string judged is that call's, never the canary: a witness or a
- * probe has its stored translation, and a fresh canary is any missing string, while the call's
- * own answer was the unusable one (in a batch, its first string may not be the bad one, as in the
- * progress rule's other cases). It is struck before it is kept, since a provider or model failure
- * can get here: before any evidence, room is kept for the first canary, so under a failure it is
- * asked and comes back unusable, and the second canary is asked too and fails the run, keeping
- * nothing, unless the run's cap can no longer hold it (or a probe vouched for the call, so no
- * room was kept). One run cannot tell that from a bad string; across runs, a strike can. A canary
- * the store's budget refused (it costs nothing), or a lease lost during it, judges nothing.
+ * billed above its estimate). The string judged is that call's first, since the call's own answer
+ * was the unusable one: it may also be the canary (a fresh canary is picked from every missing
+ * string, the call's first one included), and in a batch it may not be the bad one. It is struck,
+ * or its strike renewed, and never kept (no keep without evidence), since a provider or model
+ * failure can get here: before any evidence, room is kept for the first canary, so under a failure
+ * it is asked and comes back unusable, and the second canary is asked too and fails the run,
+ * keeping nothing, unless the run's cap can no longer hold it (or a probe vouched for the call, so
+ * no room was kept). One run cannot tell that from a bad string, so the string waits until a run
+ * can check its answer (`strikeOrKeep`). A canary the store's budget refused (it costs nothing),
+ * or a lease lost during it, judges nothing.
  */
 function canaryStopped(
   canary: BatchOutcome,
@@ -1096,6 +1105,25 @@ function keepSource(batch: readonly TranslationSource[], hash: string, records: 
     records.texts.set(hash, source.text);
     records.kept.add(hash);
   }
+}
+
+/**
+ * The run's next batch (5.8): its open strings with no strike first (`nextBatch`); once none is
+ * left, one string struck at least STRIKE_SPACING_SECS ago, alone (`open` holds no string struck
+ * more recently). A struck string so never shares a call, and the cascade that struck it, with
+ * the strings after it: each is one call of its own (plus the room of its canary), judged on its
+ * own answer.
+ */
+export function runBatch(
+  open: readonly (readonly [string, string])[],
+  strikes: ReadonlyMap<string, number>,
+): TranslationSource[] {
+  const fresh = open.filter(([hash]) => !strikes.has(hash));
+  if (fresh.length > 0) {
+    return nextBatch(fresh);
+  }
+  const [first] = open;
+  return first === undefined ? [] : [{ id: first[0], text: first[1] }];
 }
 
 /**

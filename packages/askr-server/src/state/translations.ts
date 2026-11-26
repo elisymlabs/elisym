@@ -119,7 +119,8 @@ export class TranslationDirectory {
   /**
    * A strike at `now` for each of `hashes`, fenced by the job's lease (5.8). A hash already
    * struck keeps its earlier strike: a second strike changes nothing (a string struck less than
-   * 20 hours ago is not asked, and one asked later is kept instead). False once the lease was lost.
+   * 20 hours ago is not asked; one asked later is kept on evidence, or its strike moved on by
+   * `refreshStrike`). False once the lease was lost.
    */
   async strike(
     job: ClaimedTranslation,
@@ -144,6 +145,36 @@ export class TranslationDirectory {
           [job.owner, job.lang, hash, now],
         );
       }
+      return true;
+    });
+  }
+
+  /**
+   * Move the strike of `hash` to `now`, fenced by the job's lease (5.8): a string struck at least
+   * 20 hours ago whose answer a run still could not check is held back another 20 hours, never
+   * kept. A strike gone meanwhile (its string translated, the merchant's own text, a prune) stays
+   * gone. False once the lease was lost.
+   */
+  async refreshStrike(
+    job: ClaimedTranslation,
+    holder: string,
+    hash: string,
+    now: number,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const held = await tx.query(
+        `select 1 from translation_jobs
+         where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running' for update`,
+        [job.id, holder, job.attempt],
+      );
+      if (held.length === 0) {
+        return false;
+      }
+      await tx.query(
+        `update translation_strikes set last_strike_at = $4
+         where owner = $1 and lang = $2 and content_hash = $3`,
+        [job.owner, job.lang, hash, now],
+      );
       return true;
     });
   }
