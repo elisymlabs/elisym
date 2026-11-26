@@ -1462,18 +1462,152 @@ describe('verifyOffer - a store that sells the owner catalog', () => {
     }
   });
 
-  it('needs no EOSE on round 1 (as today)', async () => {
+  it('needs no EOSE on round 1 for a store whose profiles never declared the capability', async () => {
+    const world = catalogWorld();
+    const events = [world.product, world.profile, world.payto, world.auth];
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(events, [], (current) => (current === 1 ? [] : OFFER_RELAYS)) },
+      { now: NOW },
+    );
+    expect(expectOffer(result).listing.author).toBe(world.store.pubkey);
+  });
+
+  it('refuses as relay_unavailable when a copy declares the capability and round 1 misses the gate', async () => {
     const world = catalogWorld();
     const result = await verifyOffer(
       naddrOf(world),
       {
         fetchEvents: fetchFrom(catalogEvents(world), [], (current) =>
-          current === 1 ? [] : OFFER_RELAYS,
+          current === 1 ? [DAMUS] : OFFER_RELAYS,
+        ),
+      },
+      { now: NOW },
+    );
+    expect(expectRefusal(result)).toBe('relay_unavailable');
+  });
+
+  it('never downgrades to the store-only path on an older profile served beside a capable one', async () => {
+    const world = catalogWorld();
+    const newerPlain = sign(
+      buildStoreProfileEvent({ name: 'Shop', ownerPubkey: world.owner.pubkey, createdAt: T0 - 5 }),
+      world.store,
+    );
+    const kVersion = catalogVersion(world, T0 + 10);
+    const events = [...catalogEvents(world, kVersion), newerPlain];
+    // Without the gate on round 1: refused, never the store-only path.
+    const partial = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(events, [], (current) => (current === 1 ? [] : OFFER_RELAYS)) },
+      { now: NOW },
+    );
+    expect(expectRefusal(partial)).toBe('relay_unavailable');
+    // With it the newest profile (the capable one) decides.
+    const complete = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(events) },
+      { now: NOW },
+    );
+    expect(expectOffer(complete).listing.author).toBe(world.catalogKey.pubkey);
+  });
+
+  it('takes the store-only path when the newest profile dropped the capability (read in full)', async () => {
+    const world = catalogWorld();
+    const dropped = sign(
+      buildStoreProfileEvent({ name: 'Shop', ownerPubkey: world.owner.pubkey, createdAt: T0 + 5 }),
+      world.store,
+    );
+    const queried: Filter[][] = [];
+    const result = await verifyOffer(
+      naddrOf(world),
+      {
+        fetchEvents: fetchFrom(
+          [...catalogEvents(world, catalogVersion(world, T0 + 10)), dropped],
+          queried,
         ),
       },
       { now: NOW },
     );
     expect(expectOffer(result).listing.author).toBe(world.store.pubkey);
+    expect(queried).toHaveLength(2);
+  });
+
+  it('ignores an owner grant riding along in round 1: a revoked writer stays revoked', async () => {
+    const world = catalogWorld();
+    const kVersion = catalogVersion(world, T0 + 10);
+    const deletion = sign(
+      {
+        kind: 5,
+        created_at: T0 + 1,
+        tags: [['a', `${KIND_CATALOG_AUTH}:${world.owner.pubkey}:${world.catalogKey.pubkey}`]],
+        content: '',
+      },
+      world.owner,
+    );
+    // The relays hold the deletion and K's listing; a hostile one hides K's old
+    // grant from round 2 and slips it into round 1 instead.
+    const stored = [
+      world.product,
+      world.capableProfile,
+      world.payto,
+      world.auth,
+      kVersion,
+      deletion,
+    ];
+    let round = 0;
+    const result = await verifyOffer(
+      naddrOf(world),
+      {
+        fetchEvents: async (filters) => {
+          round += 1;
+          const matching = stored.filter((event) =>
+            filters.some((filter) => matches(event, filter)),
+          );
+          return {
+            events: round === 1 ? [...matching, world.catalogAuth, kVersion] : matching,
+            eose: new Set(OFFER_RELAYS),
+          };
+        },
+      },
+      { now: NOW },
+    );
+    const offer = expectOffer(result);
+    expect(offer.listing.author).toBe(world.store.pubkey);
+    expect(offer.product.price.amount).toBe('49');
+  });
+
+  it('reads the payout list from the owner query only, never from round 1', async () => {
+    const world = catalogWorld();
+    const otherWallet = solanaWallet();
+    const injected = sign(
+      buildPaytoEvent({
+        accept: [{ caip19: USDC_DEVNET_CAIP19, address: otherWallet.address }],
+        createdAt: T0 + 100,
+      }),
+      world.owner,
+    );
+    for (const events of [catalogEvents(world), allEvents(world)]) {
+      let round = 0;
+      const result = await verifyOffer(
+        naddrOf(world),
+        {
+          fetchEvents: async (filters) => {
+            round += 1;
+            const matching = events.filter((event) =>
+              filters.some((filter) => matches(event, filter)),
+            );
+            return {
+              events: round === 1 ? [...matching, injected] : matching,
+              eose: new Set(OFFER_RELAYS),
+            };
+          },
+        },
+        { now: NOW },
+      );
+      expect(expectOffer(result).payouts.map((target) => target.address)).toEqual([
+        world.wallet.address,
+      ]);
+    }
   });
 
   it('never lets a writer read bring in another profile or payout list', async () => {

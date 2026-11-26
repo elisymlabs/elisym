@@ -39,8 +39,16 @@ import {
 import { resolveStoreAuth, storeAuthAddress } from './events/store-auth';
 import { type StoreProfile, parseStoreProfile } from './events/store-profile';
 import { NO_FUTURE_LIMIT, isLapsed, newestDeletion, newestSigned } from './newest';
-import { nowSecs } from './tags';
-import { isEventShaped } from './verify';
+import { nowSecs, tagValues } from './tags';
+import { isEventShaped, isGenuineEvent } from './verify';
+
+/** The owner's events an owner catalog is computed from: payouts, authorizations, their deletions. */
+const OWNER_CATALOG_KINDS: readonly number[] = [
+  KIND_PAYTO,
+  KIND_CATALOG_AUTH,
+  KIND_STORE_AUTH,
+  KIND_DELETION,
+];
 
 /**
  * A: the merchant's domain names both the store and the owner.
@@ -380,7 +388,9 @@ function evaluateCatalogOffer(
   }
   const { ownerPubkey } = trust.anchor;
 
-  const writers = catalogWriters(bundle.events, ownerPubkey, now);
+  // The owner's word only: writers and payouts never come from a store event.
+  const ownerEvents = onlyFrom(bundle.events, new Set([ownerPubkey]), OWNER_CATALOG_KINDS);
+  const writers = catalogWriters(ownerEvents, ownerPubkey, now);
   if (!writers.ok) {
     return refuse(
       'too_many_writers',
@@ -401,7 +411,7 @@ function evaluateCatalogOffer(
     return refuse('product_not_on_sale', `The listing is ${listing.visibility}`);
   }
 
-  const paytoEvent = newestSigned(bundle.events, KIND_PAYTO, ownerPubkey, now);
+  const paytoEvent = newestSigned(ownerEvents, KIND_PAYTO, ownerPubkey, now);
   if (!paytoEvent || isLapsed(paytoEvent, now)) {
     return refuse('payto_missing', 'The owner has no current payout addresses');
   }
@@ -661,6 +671,38 @@ function onlyFrom(
   );
 }
 
+/** Round 1's answer cut to what it asked for: the store's listing for `d`, its profile, its deletions of that listing. */
+function roundOneEvents(
+  events: readonly NostrEvent[],
+  storePubkey: string,
+  d: string,
+): NostrEvent[] {
+  const address = productAddress({ storePubkey, d });
+  return onlyFrom(events, new Set([storePubkey]), [
+    KIND_PRODUCT,
+    KIND_STORE_PROFILE,
+    KIND_DELETION,
+  ]).filter((event) => {
+    if (event.kind === KIND_PRODUCT) {
+      return tagValues(event.tags, 'd').includes(d);
+    }
+    if (event.kind === KIND_DELETION) {
+      return tagValues(event.tags, 'a').includes(address);
+    }
+    return true;
+  });
+}
+
+/** Whether any genuine copy of the store's profile declares the `catalog` capability. */
+function declaredCatalog(storeEvents: readonly NostrEvent[]): boolean {
+  return storeEvents.some(
+    (event) =>
+      event.kind === KIND_STORE_PROFILE &&
+      parseStoreProfile(event)?.catalog === true &&
+      isGenuineEvent(event),
+  );
+}
+
 /**
  * Rounds 2-4 for a store that sells its owner's catalog: (2) the owners'
  * 10133 and every 30497 and 30490; (3) the deletions of those authorizations
@@ -673,6 +715,8 @@ async function readOwnerCatalog(
   storePubkey: string,
   d: string,
   now: number,
+  /** Everything already in the bundle: an owner-signed grant there needs its deletions read too. */
+  earlier: readonly NostrEvent[],
 ): Promise<NostrEvent[] | undefined> {
   const ownerList = [...owners];
   const authority = await deps.fetchEvents([
@@ -691,7 +735,7 @@ async function readOwnerCatalog(
   const deletions = await deps.fetchEvents(
     ownerList.flatMap((owner) =>
       authorityDeletionFilters(owner, [
-        ...new Set([...authorityCandidates(grants, owner), storePubkey]),
+        ...new Set([...authorityCandidates([...earlier, ...grants], owner), storePubkey]),
       ]),
     ),
   );
@@ -738,10 +782,18 @@ export async function verifyOffer(
     { kinds: [KIND_STORE_PROFILE], authors: [storePubkey] },
     { kinds: [KIND_DELETION], authors: [storePubkey], '#a': [productAddress({ storePubkey, d })] },
   ]);
-  const storeEvents = storeRead.events;
+  // Only what round 1 asked for: an owner grant riding along would join the
+  // bundle without its deletions being read.
+  const storeEvents = roundOneEvents(storeRead.events, storePubkey, d);
   const now = options.now ?? nowSecs();
   const profileEvent = newestSigned(storeEvents, KIND_STORE_PROFILE, storePubkey, now);
   const profile = profileEvent ? parseStoreProfile(profileEvent) : undefined;
+  // A relay serving an older profile must not downgrade a store that sells the
+  // owner catalog to the store-only path: once any copy declares the
+  // capability, the read must be complete before the newest profile decides.
+  if (declaredCatalog(storeEvents) && !passesEoseGate(storeRead.eose)) {
+    return RELAY_UNAVAILABLE;
+  }
 
   let domain: OfferBundle['domain'];
   if (profile?.nip05 !== undefined) {
@@ -769,7 +821,7 @@ export async function verifyOffer(
   if (owners.size === 0) {
     ownerOnly = [];
   } else if (sellsCatalog) {
-    const catalogEvents = await readOwnerCatalog(deps, owners, storePubkey, d, now);
+    const catalogEvents = await readOwnerCatalog(deps, owners, storePubkey, d, now, storeEvents);
     if (catalogEvents === undefined) {
       return RELAY_UNAVAILABLE;
     }
