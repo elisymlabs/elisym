@@ -298,9 +298,12 @@ export class TranslationRunner {
         // asks the others and still ends.
         if ((!wrote && !struck && !state.renewed) || outcome.stopped) {
           // Nothing usable came back, the run hit its cap or budget, or the lease was lost: the
-          // next run tries again, unless this run made no paid progress at its cap.
-          if (!progressed && outcome.unfit === 'cap' && outcome.stalled !== undefined) {
-            await this.holdBack(job, outcome.stalled, strikes, STALL_LOG);
+          // next run tries again, unless this run made no paid progress and stopped at its cap, or
+          // at a canary or a retry the budget refused after a paid failing call (`stalled`, set
+          // only then).
+          if (!progressed && outcome.stalled !== undefined) {
+            const why = outcome.unfit === 'budget' ? UNCHECKED_LOG : STALL_LOG;
+            await this.holdBack(job, outcome.stalled, strikes, why);
           }
           if (outcome.error !== undefined) {
             throw outcome.error;
@@ -357,8 +360,12 @@ export class TranslationRunner {
    * one fresh run's cap every 20 hours. A struck string whose own estimate beside the cheapest
    * canary's room never fits the cap is so renewed every 20 hours at no cost, never sent: the
    * merchant types its translation, or the operator raises ASKR_TRANSLATION_MAX_USD. A run that
-   * made paid progress, or one stopped by the store's budget (`unfit` 'budget': a refused
-   * reservation costs nothing), strikes nothing: the string waits for the next run. A string is
+   * made paid progress, or one stopped by the store's budget before a paid call failed (`unfit`
+   * 'budget': a refused reservation costs nothing), strikes nothing: the string waits for the next
+   * run. A canary the budget refused after the call it checks came back unusable (`canaryStopped`),
+   * or a full-answer retry the budget refused after its paid cut call, is held back as one the cap
+   * refused, logged UNCHECKED_LOG: nothing checked that paid answer, so the next runs would pay for
+   * it again on every run. A string is
    * kept only by `setAside`, with a usable answer after its own failed one, or by `numberChanged`,
    * with other strings' numbers seen intact. The same holds back a failing string with nothing to
    * check it against (`withCanary`, `why` UNCHECKED_LOG). Such a strike shows no failure of the
@@ -409,8 +416,9 @@ export class TranslationRunner {
    * halves; so is a batch of several strings sent before any answer of its top-level batch
    * resolved a string, when its estimate and its canary's together do not fit what is left of the
    * cap (F3: the canary can always be paid for). A single string that does not fit what is left
-   * stops the run (`stopped`, `unfit` with its reason, `stalled`) and waits for a later one (the
-   * progress rule in `holdBack` decides whether it gets a strike; it is never kept). A string
+   * stops the run (`stopped`, `unfit` with its reason, `stalled` at the cap, or for a retry the
+   * budget refused after its paid cut call) and waits for a later one (the progress rule in `holdBack` decides whether it gets a strike; it is never kept).
+   * A string
    * whose call alone is above the run's whole cap is never asked: `run` skips it. An answer cut at its token cap (F2) is asked again in halves within the
    * run; a single string cut is asked once more at TRANSLATE_MAX_TOKENS under its own reservation
    * (a script a tokenizer reads byte by byte can need more than its per-character room): a retry
@@ -507,7 +515,17 @@ export class TranslationRunner {
         // whole cap, so the `retryOf` check only narrows its type.
         return this.afterUnusable(input, batch, input.retryOf, records);
       }
-      return { ...records, stopped: true, paid: false, unfit, stalled: first };
+      // A single string the budget refused before any call of its own cost nothing: it waits for
+      // the next run, no stall. A retry the budget refused follows its paid cut call: it stalls,
+      // so the progress rule holds it back rather than paying for the cut call on every run.
+      const stalls = unfit === 'cap' || input.retryOf !== undefined;
+      return {
+        ...records,
+        stopped: true,
+        paid: false,
+        unfit,
+        ...(stalls ? { stalled: first } : {}),
+      };
     }
     let outcome: { cost: Decimal } | { error: unknown } = { error: undefined };
     let result: TranslationResult | undefined;
@@ -784,9 +802,9 @@ export class TranslationRunner {
    * error (F3), so the run stores what it paid for and then fails. A
    * canary that answers is the evidence: the batch is asked in halves (the canaries left out), or
    * the single string asked is judged (`setAside`). A canary that does not fit, or a lease
-   * lost during it, stops the run (`canaryStopped`): at its cap, the progress rule strikes the
-   * first string of `batch` (or renews its strike), never keeping it; that string may be the
-   * canary itself, since a fresh canary is picked from every missing string.
+   * lost during it, stops the run (`canaryStopped`): refused by the cap or the store's budget, the
+   * progress rule strikes the first string of `batch` (or renews its strike), never keeping it;
+   * that string may be the canary itself, since a fresh canary is picked from every missing string.
    */
   private async withCanary(
     input: BatchInput,
@@ -1254,10 +1272,12 @@ interface BatchOutcome extends Records {
   unfit?: UnfitReason;
   /**
    * With `unfit`, the first sendable string of the call the run stopped at: the single string (or
-   * its retry) that did not fit, the first string of a batch found with no cap left before
-   * halving reached a single string, or the first string of a call whose canary the cap refused
-   * (`canaryStopped`). The progress rule strikes it or renews its strike and never keeps it
-   * (`holdBack`).
+   * its retry) that did not fit what is left of the cap, the first string of a batch found with no
+   * cap left before halving reached a single string, or the first string of a call whose canary
+   * the cap or the store's budget refused (`canaryStopped`). Also a full-answer retry the store's
+   * budget refused, after its cut call was paid. Never set for a single string the budget refused
+   * before any call of its own (it cost nothing). The progress rule strikes it or renews its strike and never
+   * keeps it (`holdBack`).
    */
   stalled?: TranslationSource;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
@@ -1267,10 +1287,11 @@ interface BatchOutcome extends Records {
 }
 
 /**
- * A canary call that stopped the run (`withCanary`). One its cap refused (`unfit` 'cap') stops the
- * run at its cap with the first string of `batch`, the call that needed the canary, as `stalled`,
- * so the progress rule applies (`holdBack`): without it, a run whose canary
- * no longer fits what is left would pay for the same calls on every run and store nothing (the
+ * A canary call that stopped the run (`withCanary`). One its cap or the store's budget refused
+ * (`unfit`) stops the run with the first string of `batch`, the call that needed the canary, as
+ * `stalled`, so the progress rule applies (`holdBack`): without it, a run whose canary no longer
+ * fits what is left, or whose canary the budget refuses after the paid call, would pay for the
+ * same failing calls on every run and store nothing (the
  * second canary, which no room is kept for, evidence from a probe, which stores nothing, or a call
  * billed above its estimate). The string judged is that call's first, since the call's own answer
  * was the unusable one: it may also be the canary (a fresh canary is picked from every missing
@@ -1280,8 +1301,8 @@ interface BatchOutcome extends Records {
  * it is asked and comes back unusable, and the second canary is asked too and fails the run,
  * keeping nothing, unless the run's cap can no longer hold it (or a probe vouched for the call, so
  * no room was kept). One run cannot tell that from a bad string, so the string waits until a run
- * can check its answer (`setAside`). A canary the store's budget refused (it costs nothing),
- * or a lease lost during it, judges nothing.
+ * can check its answer (`setAside`). A lease lost during the canary judges nothing: another
+ * holder runs the job.
  */
 function canaryStopped(
   canary: BatchOutcome,
@@ -1290,8 +1311,8 @@ function canaryStopped(
   paid: boolean,
 ): BatchOutcome {
   const [stalled] = batch;
-  if (canary.unfit === 'cap' && stalled !== undefined) {
-    return { ...records, stopped: true, paid, unfit: 'cap', stalled };
+  if (canary.unfit !== undefined && stalled !== undefined) {
+    return { ...records, stopped: true, paid, unfit: canary.unfit, stalled };
   }
   return { ...records, stopped: true, paid };
 }

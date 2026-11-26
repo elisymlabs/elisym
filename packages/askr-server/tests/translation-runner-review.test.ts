@@ -170,6 +170,8 @@ const STALL_STRUCK_LOG = 'struck: a fresh run could not translate or check it wi
 /** What the runner logs for a string whose old strike moved to now for the same reason (5.8). */
 const STALL_RENEWED_LOG =
   'strike renewed: a fresh run could not translate or check it within its cap';
+/** What the runner logs for a string held back with nothing to check its answer (5.8). */
+const UNCHECKED_LOG = 'nothing could check its answer, asked again in 20 hours';
 const DAY_SECS = 86_400;
 /** What the runner logs for a string struck after its answer was cut, alone, at its answer cap. */
 const CUT_STRUCK_LOG = 'a string whose answer was cut at its answer cap is asked again in 20 hours';
@@ -1129,7 +1131,11 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
   });
 
-  it("a single string cut whose retry the store's budget refuses keeps nothing: it waits, and the next run translates it", async () => {
+  // Before (2026-11-26) this pinned "keeps nothing, struck nothing: the next run, at once, asks it
+  // again and translates it", so the paid cut call repeated on every run while the budget refused
+  // the retry. Now the paid cut call holds Soup back 20 hours (no failed answer of its own), and
+  // the run 20 hours on translates it.
+  it("a single string cut whose retry the store's budget refuses keeps nothing: it is held back 20 hours, then translated", async () => {
     const cut = (_asked: Record<string, string>, request: TurnRequest) =>
       request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
     const uncapped = await setup([itemFor('a', 'Soup', '')]);
@@ -1157,14 +1163,78 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect(provider.asked).toEqual([['Soup']]);
     expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
     expect(logs.some((line) => line.includes(PROGRESS_LOG))).toBe(false);
-    // The next run asks it again and its retry answers.
-    await data.runner(provider, { maxUsd: cap }).enqueueFor(data.owner);
-    await data.runner(provider, { maxUsd: cap }).tick();
+    expect(logs.filter((line) => line.includes(`struck: ${UNCHECKED_LOG}`))).toEqual([
+      expect.stringContaining(contentHash('Soup')),
+    ]);
+    expect(await strikeRows(data)).toEqual([[contentHash('Soup'), 0]]);
+    expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), false]]);
+    await data.seeded.db.query("delete from translation_jobs where status in ('done', 'failed')");
+    // Not asked again within 20 hours; 20 hours on, its retry answers.
+    expect(await runAt(data, provider, NOW + 3_600, { maxUsd: cap })).toBe('done');
+    expect(provider.asked).toEqual([['Soup']]);
+    expect(await runAt(data, provider, NOW + 20 * 3_600, { maxUsd: cap })).toBe('done');
     expect(provider.asked).toEqual([['Soup'], ['Soup'], ['Soup']]);
+    expect(await strikeRows(data)).toEqual([]);
     expect(await data.translations.lookup(data.owner, 'de', [contentHash('Soup')])).toEqual(
       new Map([[contentHash('Soup'), 'DE Soup']]),
     );
     expect((await data.translations.listing(data.owner, 'de'))[0]?.keptSource).toBeUndefined();
+  });
+
+  it("a single string the store's budget refuses before any call of its own is not held back: nothing was paid, and the next run translates it", async () => {
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    let reservations = 0;
+    data.jobs.reserve = async (...args) => {
+      reservations += 1;
+      return reservations === 1 ? false : reserve(...args);
+    };
+    const provider = translator();
+    const logs: string[] = [];
+    expect(await runOn(data, provider, 0, { log: (line) => logs.push(line) })).toBe('done');
+    expect(provider.asked).toEqual([]);
+    expect(await strikeRows(data)).toEqual([]);
+    expect(logs.filter((line) => line.includes('struck'))).toEqual([]);
+    expect(await runOn(data, provider, 0)).toBe('done');
+    expect(provider.asked).toEqual([['Soup']]);
+    expect(await listedPairs(data)).toEqual([['DE Soup', false]]);
+  });
+
+  it("a single string cut whose retry the store's budget refuses on every run: runs at +0h to +3h pay for its cut call once, then nothing until 20 hours on, never kept", async () => {
+    const cut = (_asked: Record<string, string>, request: TurnRequest) =>
+      request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
+    const data = await setup([itemFor('a', 'Soup', '')]);
+    // Each run's second reservation, the retry's, is refused.
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    let reservations = 0;
+    data.jobs.reserve = async (...args) => {
+      reservations += 1;
+      return reservations % 2 === 0 ? false : reserve(...args);
+    };
+    const provider = translator(cut);
+    const logs: string[] = [];
+    const log = (line: string) => logs.push(line);
+    const asked: number[] = [];
+    for (const hours of [0, 1, 2, 3]) {
+      expect(await runAt(data, provider, NOW + hours * 3_600, { log }), `${hours}`).toBe('done');
+      asked.push(provider.asked.length);
+    }
+    expect(await runAt(data, provider, NOW + 20 * 3_600 - 1, { log })).toBe('done');
+    asked.push(provider.asked.length);
+    expect(asked).toEqual([1, 1, 1, 1, 1]);
+    expect(await strikeRows(data)).toEqual([[contentHash('Soup'), 0]]);
+    expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), false]]);
+    // 20 hours on its cut call is paid once more, the retry refused again: the strike renewed.
+    expect(await runAt(data, provider, NOW + 20 * 3_600, { log })).toBe('done');
+    expect(provider.asked).toEqual([['Soup'], ['Soup']]);
+    expect(await strikeRows(data)).toEqual([[contentHash('Soup'), 20 * 3_600]]);
+    expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), false]]);
+    expect((await data.translations.translated(data.owner, 'de')).size).toBe(0);
+    expect(logs.filter((line) => line.includes(`struck: ${UNCHECKED_LOG}`))).toHaveLength(1);
+    expect(logs.filter((line) => line.includes(`strike renewed: ${UNCHECKED_LOG}`))).toHaveLength(
+      1,
+    );
+    expect(logs.some((line) => line.includes('kept in its source language'))).toBe(false);
   });
 
   it('a string whose retry never fits after its cut cascade is struck, never kept, by the first run that stores nothing: the strings after it are translated and spend stops growing', async () => {
@@ -2179,6 +2249,69 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
     expect(await listedPairs(data)).toEqual([['DE 2 eggs', false]]);
     expect(await strikeRows(data)).toEqual([[contentHash('5 oz tea'), 20 * hour]]);
     expect(await strikeFlags(data)).toEqual([[contentHash('5 oz tea'), true]]);
+  });
+
+  for (const check of ['refused', 'dropped'] as const) {
+    it(`a struck check canary ${check} brings no number evidence: the changed string is not kept, its strike renewed to now (F2)`, async () => {
+      const data = await setup([itemFor('w', '5 oz tea', ''), itemFor('e', '2 eggs', '')]);
+      await strikeAgo(data, '5 oz tea', DAY_SECS);
+      await strikeAgo(data, '2 eggs', DAY_SECS);
+      // No probe: the check canary is the struck 2 eggs, whose every answer is refused (or drops it).
+      const provider = translator((asked) => {
+        if (Object.values(asked).some((value) => value.includes('eggs'))) {
+          return check === 'refused'
+            ? { stopReason: 'refusal' }
+            : { text: JSON.stringify({ translations: {} }) };
+        }
+        return mangled(asked);
+      });
+      const logs: string[] = [];
+      expect(await runOn(data, provider, 0, { log: (line) => logs.push(line) })).toBe('failed');
+      // 5 oz tea alone, its check 2 eggs; then 2 eggs alone, with nothing left to check it.
+      expect(provider.asked).toEqual([
+        ['\u27e61:5\u27e7 oz tea'],
+        ['\u27e61:2\u27e7 eggs'],
+        ['\u27e61:2\u27e7 eggs'],
+      ]);
+      expect(await listedPairs(data)).toEqual([]);
+      expect(await strikeRows(data)).toEqual(
+        [
+          [contentHash('2 eggs'), 0],
+          [contentHash('5 oz tea'), 0],
+        ].sort(),
+      );
+      expect(await strikeFlags(data)).toEqual(
+        [
+          [contentHash('2 eggs'), true],
+          [contentHash('5 oz tea'), true],
+        ].sort(),
+      );
+      expect(logs.filter((line) => line.includes(CHANGED_KEPT_LOG))).toEqual([]);
+      expect(logs.filter((line) => line.includes(NUMBERS_UNSEEN_LOG))).toEqual([
+        expect.stringContaining(contentHash('5 oz tea')),
+      ]);
+    });
+  }
+
+  it('a lease lost during the call whose number changed: the check is never sent and the strike stays as it was (F3)', async () => {
+    const data = await setup([itemFor('w', '5 oz tea', ''), itemFor('e', '2 eggs', '')]);
+    await probeOf(data, '2 eggs');
+    await strikeAgo(data, '5 oz tea', DAY_SECS);
+    const provider = translator(async (asked) => {
+      await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return mangled(asked);
+    });
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['\u27e61:5\u27e7 oz tea']]);
+    expect(await listedPairs(data)).toEqual([['DE 2 eggs', false]]);
+    expect(await strikeRows(data)).toEqual([[contentHash('5 oz tea'), -DAY_SECS]]);
+    expect(await strikeFlags(data)).toEqual([[contentHash('5 oz tea'), true]]);
+    expect(logs.filter((line) => line.includes(CHANGED_KEPT_LOG))).toEqual([]);
+    expect(logs.filter((line) => line.includes(NUMBERS_UNSEEN_LOG))).toEqual([]);
+    expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
   });
 });
 
@@ -3409,7 +3542,9 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     expect(await lone.translations.listing(lone.owner, 'de')).toEqual([]);
   });
 
-  it('a budget refusal during the canary or the probe keeps and strikes nothing', async () => {
+  // Was "keeps and strikes nothing" (F1, 2026-11-26): a canary the budget refuses after the paid
+  // refused call now holds the first string of that call back, so the next runs do not pay for it.
+  it('a budget refusal during the canary or the probe keeps nothing and holds the first string of the refused call back', async () => {
     for (const probe of [false, true]) {
       const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
       if (probe) {
@@ -3436,7 +3571,12 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
       ).toBe('done');
       expect(provider.asked, `${probe}`).toEqual(probe ? [['Soup']] : [SOUP_TEA]);
       expect(await listedPairs(data), `${probe}`).toEqual(probe ? [['Tee', false]] : []);
-      expect(await strikeRows(data), `${probe}`).toEqual([]);
+      expect(await strikeRows(data), `${probe}`).toEqual(struck(['Soup'], 0));
+      expect(await strikeFlags(data), `${probe}`).toEqual([[contentHash('Soup'), false]]);
+      expect(
+        logs.filter((line) => line.includes(`struck: ${UNCHECKED}`)),
+        `${probe}`,
+      ).toEqual([expect.stringContaining(contentHash('Soup'))]);
       expect(
         logs.filter((line) => line.includes('kept in its source language')),
         `${probe}`,
@@ -4071,7 +4211,9 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     expect((await data.job())?.status).toBe('done');
   });
 
-  it('a budget refusal of the second canary keeps and strikes nothing', async () => {
+  // Was "keeps and strikes nothing" (F1, 2026-11-26): the second canary the budget refuses now
+  // holds the first string of the refused batch (Soup, not the bad Cake) back, never kept.
+  it('a budget refusal of the second canary keeps nothing and holds the first string of the refused batch back', async () => {
     const data = await setup(dishes());
     const provider = failing(['Cake']);
     const reserve = data.jobs.reserve.bind(data.jobs);
@@ -4083,7 +4225,8 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     expect(await runOn(data, provider, 0, { pickCanary: pickFirst(['Cake']) })).toBe('done');
     expect(provider.asked).toEqual([DISHES, ['Cake']]);
     expect(await data.translations.listing(data.owner, 'de')).toEqual([]);
-    expect(await strikeRows(data)).toEqual([]);
+    expect(await strikeRows(data)).toEqual(struck(['Soup'], 0));
+    expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), false]]);
   });
 
   it('a strike holds a string back for 20 hours, not a calendar day: 19 hours old it waits, 20 or 21 it is asked and kept (F3)', async () => {
@@ -5107,7 +5250,9 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
       }
     });
 
-    it('a canary the store budget refuses keeps nothing: the refused reservation cost nothing', async () => {
+    // Was "keeps nothing" with no strike asserted (F1, 2026-11-26): the canary the budget refuses
+    // now holds Cake, the refused call's string, back for 20 hours, never kept.
+    it('a canary the store budget refuses keeps nothing and holds the refused string back for 20 hours', async () => {
       const data = await setup(named(['Cake', 'Tea']));
       await translatedBefore(data, ['Tea']);
       const provider = failing(['Cake']);
@@ -5121,6 +5266,38 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
       expect(await runOn(data, provider, 0, { log: (line) => logs.push(line) })).toBe('done');
       expect(provider.asked).toEqual([['Cake']]);
       expect(progressLogs(logs)).toEqual([]);
+      expect(stallStrikes(logs)).toEqual([]);
+      expect(await listedPairs(data)).toEqual([['DE Tea', false]]);
+      expect(await strikeRows(data)).toEqual(struck(['Cake'], 0));
+      expect(await strikeFlags(data)).toEqual([[contentHash('Cake'), false]]);
+    });
+
+    it('a missing string always refused whose probe the budget refuses every second reservation: runs at +0h to +3h pay for it once, then nothing until 20 hours on (F1)', async () => {
+      const data = await setup(named(['Cake', 'Tea']));
+      await translatedBefore(data, ['Tea']);
+      const provider = failing(['Cake']);
+      let reservations = 0;
+      const reserve = data.jobs.reserve.bind(data.jobs);
+      data.jobs.reserve = async (...args) => {
+        reservations += 1;
+        return reservations % 2 === 0 ? false : reserve(...args);
+      };
+      const asked: number[] = [];
+      for (const at of [0, HOUR_SECS, 2 * HOUR_SECS, 3 * HOUR_SECS, 20 * HOUR_SECS - 1]) {
+        expect(await runAt(data, provider, NOW + at), `${at}`).toBe('done');
+        asked.push(provider.asked.length);
+      }
+      expect(asked).toEqual([1, 1, 1, 1, 1]);
+      expect(provider.asked).toEqual([['Cake']]);
+      expect(await listedPairs(data)).toEqual([['DE Tea', false]]);
+      expect(await strikeRows(data)).toEqual(struck(['Cake'], 0));
+      expect(await strikeFlags(data)).toEqual([[contentHash('Cake'), false]]);
+      // 20 hours on, Cake is asked alone again (reservation 3), and its probe refused again
+      // (reservation 4): the strike is renewed, never kept.
+      expect(await runAt(data, provider, NOW + 20 * HOUR_SECS)).toBe('done');
+      expect(provider.asked).toEqual([['Cake'], ['Cake']]);
+      expect(await strikeRows(data)).toEqual([[contentHash('Cake'), 20 * HOUR_SECS]]);
+      expect(await strikeFlags(data)).toEqual([[contentHash('Cake'), false]]);
       expect(await listedPairs(data)).toEqual([['DE Tea', false]]);
     });
 
