@@ -184,15 +184,25 @@ export class TranslationRunner {
     // whole cap on the call it stopped at and the cascade before it (the progress rule, 5.8).
     let progressed = false;
     const seed = `${job.id}:${this.now()}`;
-    // The language's machine translations (the probes), read once a run and again after a write,
-    // and each canary candidate's estimate.
-    const cache: RunCache = { machine: undefined, estimates: new Map() };
+    // The language's machine translations and the probes sorted from them, worked out once a run
+    // and again after a write or a catalog change, and each canary candidate's estimate.
+    const cache: RunCache = {
+      catalog: undefined,
+      machine: undefined,
+      probes: undefined,
+      estimates: new Map(),
+    };
     try {
       for (;;) {
         const catalog = this.deps.catalogFor(job.owner);
         const languages = await this.deps.languagesFor(job.owner);
         if (catalog === undefined || !languages.includes(job.lang)) {
           break;
+        }
+        if (catalog !== cache.catalog) {
+          // Another catalog has other strings: its probes are sorted anew.
+          cache.catalog = catalog;
+          cache.probes = undefined;
         }
         const strings = catalogStrings(catalog);
         const have = await this.deps.translations.translated(job.owner, job.lang);
@@ -236,6 +246,7 @@ export class TranslationRunner {
         if (wrote) {
           // What this run wrote may be a probe for its next batch.
           cache.machine = undefined;
+          cache.probes = undefined;
         }
         const struck =
           !lease.lost() &&
@@ -248,7 +259,9 @@ export class TranslationRunner {
           // Nothing usable came back, the run hit its cap or budget, or the lease was lost: the
           // next run tries again, unless this run made no paid progress at its cap.
           if (!progressed && outcome.unfit === 'cap' && outcome.stalled !== undefined) {
-            await this.keepStalled(job, outcome.stalled);
+            await (outcome.canaryStalled === true
+              ? this.strikeStalled(job, outcome.stalled, strikes)
+              : this.keepStalled(job, outcome.stalled));
           }
           if (outcome.error !== undefined) {
             throw outcome.error;
@@ -286,8 +299,8 @@ export class TranslationRunner {
    * the first string of the call that no longer fits is kept, though another string of the batch
    * may be what made its answers too long. That is accepted: it costs one string its translation,
    * never more money. A run stopped by the store's budget (`unfit` 'budget') keeps nothing: a
-   * refused reservation costs nothing, and the string waits until the budget has room. A canary
-   * that does not fit is never kept this way (`withCanary`): it is no string the run stalled on.
+   * refused reservation costs nothing, and the string waits until the budget has room. A run
+   * stopped by a canary the cap refused is judged by `strikeStalled` instead.
    */
   private async keepStalled(job: ClaimedTranslation, stalled: TranslationSource): Promise<void> {
     const wrote = await this.deps.translations.put(
@@ -300,6 +313,39 @@ export class TranslationRunner {
     if (wrote) {
       this.log(
         `translation ${job.id}: ${stalled.id} kept in its source language: a fresh run could not translate it within its cap`,
+      );
+    }
+  }
+
+  /**
+   * The progress rule for a run stopped by a canary its cap refused (`canaryStopped`): the first
+   * sendable string of the call that needed the canary came back unusable with nothing to check it
+   * against, as under a provider failure. It is so judged across runs, as a string asked alone is
+   * (`strikeOrKeep`): with no strike it gets one, fenced by the job's lease and logged, and waits
+   * STRIKE_SPACING_SECS, so the next runs ask the other strings instead of paying for the same
+   * cascade; one struck at least that long ago (a string struck more recently is not asked) is
+   * kept in its source language (`keepStalled`). One outage so leaves a strike at most, which the
+   * string's next translation or the merchant's own text deletes; a string is kept only after two
+   * such runs at least 20 hours apart.
+   */
+  private async strikeStalled(
+    job: ClaimedTranslation,
+    stalled: TranslationSource,
+    strikes: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    if (strikes.has(stalled.id)) {
+      await this.keepStalled(job, stalled);
+      return;
+    }
+    const struck = await this.deps.translations.strike(
+      job,
+      this.deps.holder,
+      [stalled.id],
+      this.now(),
+    );
+    if (struck) {
+      this.log(
+        `translation ${job.id}: ${stalled.id} struck: a fresh run could not check its answer within its cap, asked again in 20 hours`,
       );
     }
   }
@@ -390,7 +436,8 @@ export class TranslationRunner {
     // cannot fit even beside that stops the run at its cap (`stalled`), so the progress rule
     // applies, rather than paying for it on every run. The canary picked after it is the best one
     // that fits then (`canaryFor`). A canary call keeps no room for another: its second canary
-    // (`withCanary`) is refused by the cap like any call.
+    // (`withCanary`) is refused by the cap like any call, stopping the run at this call
+    // (`canaryStopped`).
     const room =
       !run.usableSeen && input.canary === undefined
         ? await this.canaryRoom(input, batch)
@@ -584,7 +631,8 @@ export class TranslationRunner {
    * When neither answers, or there is no second, the run fails, keeping and striking nothing. A
    * canary that answers is the evidence: the batch is asked in halves (the canaries left out), or
    * the single string asked is judged (`strikeOrKeep`). A canary that does not fit, or a lease
-   * lost during it, stops the run with nothing kept for it.
+   * lost during it, stops the run (`canaryStopped`): at its cap, the progress rule may strike (or,
+   * struck 20 hours before, keep) the first string of `batch`, never the canary.
    */
   private async withCanary(
     input: BatchInput,
@@ -601,8 +649,7 @@ export class TranslationRunner {
     const first = await this.askCanary(input, canary, records);
     let paid = first.paid;
     if (first.stopped) {
-      // Not the string the run stalled on: the progress rule never keeps a canary (F3).
-      return { ...records, stopped: true, paid };
+      return canaryStopped(first, batch, records, paid);
     }
     let failedFresh: TranslationSource | undefined;
     if (!input.run.usableSeen) {
@@ -612,7 +659,7 @@ export class TranslationRunner {
         const again = await this.askCanary(input, second, records);
         paid = paid || again.paid;
         if (again.stopped) {
-          return { ...records, stopped: true, paid };
+          return canaryStopped(again, batch, records, paid);
         }
         if (first.unusable !== undefined && canary.tier === 'fresh') {
           failedFresh = canary.source;
@@ -707,7 +754,10 @@ export class TranslationRunner {
     return this.cheapest(input, await this.canaryTiers(input, batch, new Set()))?.estimate;
   }
 
-  /** The cheapest canary of `tiers`, the first of equals in tier order; none of none. */
+  /**
+   * The cheapest canary of `tiers`, a linear pass; none of none. Which of equals is unobservable:
+   * the room is its estimate, and the one asked when none fits is refused by the cap unsent.
+   */
   private cheapest(input: BatchInput, tiers: readonly TierPool[]): Canary | undefined {
     let best: Canary | undefined;
     for (const { tier, pool } of tiers) {
@@ -735,20 +785,13 @@ export class TranslationRunner {
     if (run.witness !== undefined && !except.has(run.witness.id)) {
       tiers.push({ tier: 'witness', pool: [run.witness] });
     }
-    const machine = await this.machineOf(input);
-    // A canary above the run's whole cap could never be asked: no room is kept for it.
-    const usable = (source: TranslationSource) =>
-      !except.has(source.id) &&
-      !run.resolved.has(source.id) &&
-      this.aloneEstimate(input, source).lessThanOrEqualTo(this.deps.model.maxUsd);
-    // A never-sent string is always kept, never a machine translation: no probe.
-    const probes = [...run.strings]
-      .filter(([hash]) => machine.has(hash))
-      .map(([hash, text]) => ({ id: hash, text }))
-      .filter(usable)
-      .sort((left, right) => sentLength(right.text) - sentLength(left.text));
+    const candidate = (source: TranslationSource) =>
+      !except.has(source.id) && !run.resolved.has(source.id);
+    const probes = (await this.probesOf(input)).filter(candidate);
     const alone = batch.length === 1 ? batch[0]?.id : undefined;
-    const open = run.pool.filter((source) => source.id !== alone && usable(source));
+    const open = run.pool.filter(
+      (source) => source.id !== alone && candidate(source) && this.belowCap(input, source),
+    );
     tiers.push(
       { tier: 'probe', pool: probes },
       { tier: 'fresh', pool: open.filter((source) => !run.strikes.has(source.id)) },
@@ -764,6 +807,33 @@ export class TranslationRunner {
       run.cache.machine = await this.deps.translations.machineTranslated(job.owner, job.lang);
     }
     return run.cache.machine;
+  }
+
+  /**
+   * The probes (`canaryFor`): the catalog's strings this language has a machine translation of,
+   * none above the run's whole cap, longest first as sent (the first of equals). Sorted once a run,
+   * and again after the run wrote or the catalog changed, each string's length worked out once a
+   * sort, not in its comparator.
+   */
+  private async probesOf(input: BatchInput): Promise<readonly TranslationSource[]> {
+    const { run } = input;
+    if (run.cache.probes === undefined) {
+      const machine = await this.machineOf(input);
+      // A never-sent string is always kept, never a machine translation: no probe.
+      run.cache.probes = [...run.strings]
+        .filter(([hash]) => machine.has(hash))
+        .map(([hash, text]) => ({ id: hash, text }))
+        .filter((source) => this.belowCap(input, source))
+        .map((source) => ({ source, length: sentLength(source.text) }))
+        .sort((left, right) => right.length - left.length)
+        .map(({ source }) => source);
+    }
+    return run.cache.probes;
+  }
+
+  /** A canary above the run's whole cap could never be asked: no room is kept for it. */
+  private belowCap(input: BatchInput, source: TranslationSource): boolean {
+    return this.aloneEstimate(input, source).lessThanOrEqualTo(this.deps.model.maxUsd);
   }
 
   /** What `source` asked alone can cost at most, worked out once a run. */
@@ -879,8 +949,12 @@ interface RunState {
 
 /** A run's canary lookups (5.8). */
 interface RunCache {
+  /** The catalog the probes were sorted from: another one clears `probes`. */
+  catalog: StoreCatalog | undefined;
   /** The language's machine translations (`machineOf`), cleared when the run writes. */
   machine: ReadonlySet<string> | undefined;
+  /** The probes, longest first (`probesOf`), cleared with `machine` and when `catalog` changes. */
+  probes: readonly TranslationSource[] | undefined;
   /** Each canary candidate's call estimate asked alone, by hash (`aloneEstimate`). */
   estimates: Map<string, Decimal>;
 }
@@ -934,14 +1008,47 @@ interface BatchOutcome extends Records {
   unfit?: UnfitReason;
   /**
    * With `unfit`, the first sendable string of the call the run stopped at: the single string (or
-   * its retry) that did not fit, or the first string of a batch found with no cap left before
-   * halving reached a single string. The progress rule keeps it (`keepStalled`).
+   * its retry) that did not fit, the first string of a batch found with no cap left before
+   * halving reached a single string, or the first string of a call whose canary the cap refused
+   * (`canaryStopped`). The progress rule keeps it (`keepStalled`), or strikes it first when a
+   * canary stopped the run (`canaryStalled`, `strikeStalled`).
    */
   stalled?: TranslationSource;
+  /** `stalled` is the string of a call whose canary the cap refused (`canaryStopped`). */
+  canaryStalled?: boolean;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
   error?: unknown;
   /** A canary call came back unusable: `withCanary` decides what follows. */
   unusable?: TranslationUnusableError;
+}
+
+/**
+ * A canary call that stopped the run (`withCanary`). One its cap refused (`unfit` 'cap') stops the
+ * run at its cap with the first string of `batch`, the call that needed the canary, as `stalled`
+ * (`canaryStalled`), so the progress rule applies (`strikeStalled`): without it, a run whose canary
+ * no longer fits what is left would pay for the same calls on every run and store nothing (the
+ * second canary, which no room is kept for, evidence from a probe, which stores nothing, or a call
+ * billed above its estimate). The string judged is that call's, never the canary: a witness or a
+ * probe has its stored translation, and a fresh canary is any missing string, while the call's
+ * own answer was the unusable one (in a batch, its first string may not be the bad one, as in the
+ * progress rule's other cases). It is struck before it is kept, since a provider or model failure
+ * can get here: before any evidence, room is kept for the first canary, so under a failure it is
+ * asked and comes back unusable, and the second canary is asked too and fails the run, keeping
+ * nothing, unless the run's cap can no longer hold it (or a probe vouched for the call, so no
+ * room was kept). One run cannot tell that from a bad string; across runs, a strike can. A canary
+ * the store's budget refused (it costs nothing), or a lease lost during it, judges nothing.
+ */
+function canaryStopped(
+  canary: BatchOutcome,
+  batch: readonly TranslationSource[],
+  records: Records,
+  paid: boolean,
+): BatchOutcome {
+  const [stalled] = batch;
+  if (canary.unfit === 'cap' && stalled !== undefined) {
+    return { ...records, stopped: true, paid, unfit: 'cap', stalled, canaryStalled: true };
+  }
+  return { ...records, stopped: true, paid };
 }
 
 /** Struck less than STRIKE_SPACING_SECS before `now` (5.8): not asked yet. */

@@ -203,8 +203,9 @@ describe('the translation runner (7, N21)', () => {
       );
     });
     // The cap fits the first call's full estimate (reserved, never clamped) beside the room kept
-    // for its canary (one of its strings, before any evidence, 5.8 F3) but, once that call is
-    // charged, not another one: learned from what an uncapped run reserves for its first call.
+    // for its canary (the cheapest one it could pick, before any evidence, 5.8 F3) but, once that
+    // call is charged, not another one: learned from what an uncapped run reserves for its first
+    // call.
     const probe = await setup();
     const reserved: string[] = [];
     const reserve = probe.jobs.reserve.bind(probe.jobs);
@@ -219,15 +220,17 @@ describe('the translation runner (7, N21)', () => {
     if (firstEstimate === undefined) {
       throw new Error('the uncapped run reserved nothing');
     }
-    const canaryRoom = [...catalogStrings(data.catalog())].reduce((largest, [hash, text]) => {
-      const { estimate } = buildTranslationCall({
-        price: PRICE,
-        sources: [{ id: hash, text }],
-        from: CONFIG_FOR_TESTS.language,
-        to: 'de',
-      });
-      return estimate.greaterThan(largest) ? estimate : largest;
-    }, new Decimal(0));
+    const canaryRoom = [...catalogStrings(data.catalog())]
+      .map(
+        ([hash, text]) =>
+          buildTranslationCall({
+            price: PRICE,
+            sources: [{ id: hash, text }],
+            from: CONFIG_FOR_TESTS.language,
+            to: 'de',
+          }).estimate,
+      )
+      .reduce((cheapest, estimate) => (estimate.lessThan(cheapest) ? estimate : cheapest));
     const cap = new Decimal(firstEstimate).plus(canaryRoom).plus('0.0001').toString();
     const run = runner(data, model, cap);
     await run.enqueueFor(data.store.owner);
