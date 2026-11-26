@@ -2006,11 +2006,11 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
       ['\u27e61:5\u27e7 oz tea'],
     ]);
     expect(await listedPairs(data)).toEqual([['DE Tea', false]]);
-    // The witness Tea failed too, which points at the provider: Soup is not held back (F6).
     expect(await strikeRows(data)).toEqual(
       [
         [contentHash('2 eggs'), -DAY_SECS],
         [contentHash('5 oz tea'), 0],
+        [contentHash('Soup'), 0],
       ].sort(),
     );
     expect(logs.filter((line) => line.includes(CHANGED_KEPT_LOG))).toEqual([]);
@@ -2056,9 +2056,19 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
         ['\u27e61:7\u27e7 pears'],
       ]);
       expect(await listedPairs(data)).toEqual([['DE Box 5', false]]);
-      // 7 pears is renewed, never kept; the witness failed, so Soup is not held back (F6).
-      expect(await strikeRows(data)).toEqual([[contentHash('7 pears'), 0]]);
-      expect(await strikeFlags(data)).toEqual([[contentHash('7 pears'), true]]);
+      // 7 pears is renewed, never kept; no canary answered after Soup, so Soup is held back.
+      expect(await strikeRows(data)).toEqual(
+        [
+          [contentHash('7 pears'), 0],
+          [contentHash('Soup'), 0],
+        ].sort(),
+      );
+      expect(await strikeFlags(data)).toEqual(
+        [
+          [contentHash('7 pears'), true],
+          [contentHash('Soup'), false],
+        ].sort(),
+      );
       expect(logs.filter((line) => line.includes(CHANGED_KEPT_LOG))).toEqual([]);
       expect(logs.filter((line) => line.includes(NUMBERS_UNSEEN_LOG))).toEqual([
         expect.stringContaining(contentHash('7 pears')),
@@ -2114,7 +2124,7 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
     expect(await strikeFlags(data)).toEqual([[contentHash('5 oz tea'), true]]);
   });
 
-  it('a numbered canary the budget refuses stops the run, judging nothing: the strike is left as it was and the next string waits (F1, F7)', async () => {
+  it('a numbered canary the budget refuses stops the run: the strike is renewed and the next string waits (F1)', async () => {
     const data = await setup([
       itemFor('w', '5 oz tea', ''),
       itemFor('b', 'Cake', ''),
@@ -2134,10 +2144,41 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
     expect(provider.asked).toEqual([['\u27e61:5\u27e7 oz tea']]);
     expect(await strikeRows(data)).toEqual(
       [
-        [contentHash('5 oz tea'), -DAY_SECS],
+        [contentHash('5 oz tea'), 0],
         [contentHash('Cake'), -DAY_SECS],
       ].sort(),
     );
+  });
+
+  it('a numbered canary the budget refuses on every run renews the strike each time: runs at +0h, +1h and +2h pay one call, then nothing until 20 hours on (F1)', async () => {
+    const data = await setup([itemFor('w', '5 oz tea', ''), itemFor('e', '2 eggs', '')]);
+    await probeOf(data, '2 eggs');
+    await strikeAgo(data, '5 oz tea', DAY_SECS);
+    // The budget refuses the reservation that follows each answer: the check's.
+    let refuseNext = false;
+    const reserve = data.jobs.reserve.bind(data.jobs);
+    data.jobs.reserve = async (attempt, amount, until, now) => {
+      if (refuseNext) {
+        refuseNext = false;
+        return false;
+      }
+      return reserve(attempt, amount, until, now);
+    };
+    const provider = translator((asked) => {
+      refuseNext = true;
+      return mangled(asked);
+    });
+    const hour = 3_600;
+    const asked: number[] = [];
+    for (const at of [0, hour, 2 * hour, 20 * hour - 1, 20 * hour]) {
+      expect(await runAt(data, provider, NOW + at)).toBe('done');
+      asked.push(provider.asked.length);
+    }
+    expect(asked).toEqual([1, 1, 1, 1, 2]);
+    expect(provider.asked).toEqual([['\u27e61:5\u27e7 oz tea'], ['\u27e61:5\u27e7 oz tea']]);
+    expect(await listedPairs(data)).toEqual([['DE 2 eggs', false]]);
+    expect(await strikeRows(data)).toEqual([[contentHash('5 oz tea'), 20 * hour]]);
+    expect(await strikeFlags(data)).toEqual([[contentHash('5 oz tea'), true]]);
   });
 });
 
@@ -2996,7 +3037,7 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     }
   });
 
-  it('a mid-run failure after a usable batch keeps nothing and strikes nothing: 3 calls once it shows (F1)', async () => {
+  it('a mid-run failure after a usable batch keeps nothing and holds back one string a run, not as its failure: 3 calls once it shows (F1, F2)', async () => {
     const texts = names(45);
     const data = await setup(named(texts));
     let calls = 0;
@@ -3009,13 +3050,22 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     // The 5, the longest probe (of the 40 just written), then the next longest: 3 calls.
     expect(provider.asked.slice(1)).toEqual([texts.slice(40), ['Item AA'], ['Item AB']]);
     expect(await listedPairs(data)).toEqual(expected(texts.slice(0, 40), []));
-    expect(await strikeRows(data)).toEqual([]);
+    // No canary answered: the first string of the failing call is held back, never kept.
+    expect(await strikeRows(data)).toEqual(struckAt([[texts[40] ?? '', 0]]));
+    expect(await strikeFlags(data)).toEqual([[contentHash(texts[40] ?? ''), false]]);
     expect(logs.filter((line) => line.includes(NO_USABLE))).toHaveLength(1);
-    // The next day, still failing: the same 3 calls, and still nothing kept or struck.
+    // The next day, still failing: 3 calls on the fresh strings first, the next one held back,
+    // and still nothing kept.
     expect(await runOn(data, provider, 1)).toBe('failed');
-    expect(provider.asked.map((batch) => batch.length)).toEqual([40, 5, 1, 1, 5, 1, 1]);
+    expect(provider.asked.slice(4)).toEqual([texts.slice(41), ['Item AA'], ['Item AB']]);
     expect(await listedPairs(data)).toEqual(expected(texts.slice(0, 40), []));
-    expect(await strikeRows(data)).toEqual([]);
+    expect(await strikeRows(data)).toEqual(
+      struckAt([
+        [texts[40] ?? '', 0],
+        [texts[41] ?? '', DAY_SECS],
+      ]),
+    );
+    expect((await strikeFlags(data)).every(([, failedAlone]) => !failedAlone)).toBe(true);
   });
 
   it('a systemic refusal or bad JSON on 40 strings: 3 calls a run at most, nothing kept, over 3 days; with no probe one string a run is held back (F2)', async () => {
@@ -3074,7 +3124,8 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
       expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), false]]);
       expect(logs.filter((line) => line.includes(NO_USABLE))).toHaveLength(3);
     }
-    // Beside a translated string, the probe fails too: nothing struck or kept, its text unchanged.
+    // Beside a translated string, the probe fails too: nothing kept, the probe's text unchanged,
+    // and Soup held back 20 hours a run, not as its own failure.
     const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
     await data.seeded.db.query(
       `insert into translations (owner, lang, content_hash, text, created_at)
@@ -3087,7 +3138,8 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     }
     expect(provider.asked).toEqual([['Soup'], ['Tea'], ['Soup'], ['Tea'], ['Soup'], ['Tea']]);
     expect(await listedPairs(data)).toEqual([['Tee', false]]);
-    expect(await strikeRows(data)).toEqual([]);
+    expect(await strikeRows(data)).toEqual(struck(['Soup'], 2));
+    expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), false]]);
   });
 
   it('a lone bad string beside a translated one is struck on day 1 and kept on day 2; the probe answer is never stored', async () => {
@@ -3723,7 +3775,7 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
     expect(await listedPairs(data)).toEqual([['DE Soup', false]]);
   });
 
-  it('a failure that starts after an answer of the same batch keeps nothing and, its witness failing too, holds nothing back; a string struck on an earlier day waits unasked behind the fresh ones: 3 calls after it shows (F2, F6)', async () => {
+  it('a failure that starts after an answer of the same batch keeps nothing and only holds back the string it showed at; a string struck on an earlier day waits unasked behind the fresh ones: 3 calls after it shows (F2)', async () => {
     const data = await setup(dishes());
     await strikeAgo(data, 'Bread', DAY_SECS);
     // The batch is refused, its canary Soup answers, then the provider fails for good.
@@ -3750,10 +3802,19 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
       ['Cake'],
     ]);
     expect(await listedPairs(data)).toEqual([['DE Soup', false]]);
-    // The witness Soup, a string the model just translated, failed too: that points at the
-    // provider, so Tea is not held back (F6).
-    expect(await strikeRows(data)).toEqual(struckAt([['Bread', -DAY_SECS]]));
-    expect(await strikeFlags(data)).toEqual([[contentHash('Bread'), true]]);
+    // No canary answered after Tea: Tea is held back, not as its own failure.
+    expect(await strikeRows(data)).toEqual(
+      struckAt([
+        ['Bread', -DAY_SECS],
+        ['Tea', 0],
+      ]),
+    );
+    expect(await strikeFlags(data)).toEqual(
+      [
+        [contentHash('Bread'), true],
+        [contentHash('Tea'), false],
+      ].sort(),
+    );
     expect(logs.filter((line) => line.includes('kept in its source language'))).toEqual([]);
     expect(logs.filter((line) => line.includes(STRUCK_LOG))).toEqual([]);
   });
@@ -3815,6 +3876,57 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
       );
     }
   };
+
+  it('a refused string whose only check, the longest probe, is cut: held back once every 20 hours, never kept, until the probe answers, then struck and kept 20 hours later (confirming review)', async () => {
+    const long = 'Long '.repeat(200).trim();
+    const data = await setup([itemFor('b', 'Bad', long)]);
+    await translatedBefore(data, [long]);
+    let checkable = false;
+    const provider = translator((asked, request) => {
+      if (Object.values(asked).includes('Bad')) {
+        return { stopReason: 'refusal' };
+      }
+      return !checkable && request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
+    });
+    const logs: string[] = [];
+    const log = (line: string) => logs.push(line);
+    // While the probe is cut, no check can be made: each try is 2 calls, fails, keeps nothing and
+    // holds Bad back 20 hours, not as its own failure; a run in between asks nothing.
+    const runs: [number, string, number][] = [];
+    for (const at of [0, HOUR_SECS, 20 * HOUR_SECS - 1, 20 * HOUR_SECS, 40 * HOUR_SECS]) {
+      runs.push([
+        at,
+        (await runAt(data, provider, NOW + at, { log })) ?? '',
+        provider.asked.length,
+      ]);
+    }
+    expect(runs).toEqual([
+      [0, 'failed', 2],
+      [HOUR_SECS, 'done', 2],
+      [20 * HOUR_SECS - 1, 'done', 2],
+      [20 * HOUR_SECS, 'failed', 4],
+      [40 * HOUR_SECS, 'failed', 6],
+    ]);
+    expect(provider.asked).toEqual([['Bad'], [long], ['Bad'], [long], ['Bad'], [long]]);
+    expect(await listedPairs(data)).toEqual([[`DE ${long}`, false]]);
+    expect(await strikeRows(data)).toEqual(struckAt([['Bad', 40 * HOUR_SECS]]));
+    expect(await strikeFlags(data)).toEqual([[contentHash('Bad'), false]]);
+    expect(logs.filter((line) => line.includes(`struck: ${UNCHECKED}`))).toHaveLength(1);
+    expect(logs.filter((line) => line.includes(`strike renewed: ${UNCHECKED}`))).toHaveLength(2);
+    expect(logs.filter((line) => line.includes('kept in its source language'))).toEqual([]);
+    // Once the probe answers, Bad's refusal is checked: struck as its own failure, then kept.
+    checkable = true;
+    expect(await runAt(data, provider, NOW + 60 * HOUR_SECS, { log })).toBe('done');
+    expect(await strikeRows(data)).toEqual(struckAt([['Bad', 60 * HOUR_SECS]]));
+    expect(await strikeFlags(data)).toEqual([[contentHash('Bad'), true]]);
+    expect(await runAt(data, provider, NOW + 80 * HOUR_SECS, { log })).toBe('done');
+    expect(provider.asked.slice(6)).toEqual([['Bad'], [long], ['Bad'], [long]]);
+    expect(await listedPairs(data)).toEqual([
+      ['Bad', true],
+      [`DE ${long}`, false],
+    ]);
+    expect(logs.filter((line) => line.includes(UNUSABLE_KEPT_LOG))).toHaveLength(1);
+  });
 
   it('only bad strings missing, beside machine translations: the probe vouches, they are struck, and kept 20 hours later (F1)', async () => {
     const data = await setup(dishes());
@@ -4429,12 +4541,12 @@ describe('unusable answers: the canary and strikes across days (5.8)', () => {
         ['DE Alpha', false],
         ['DE Beta', false],
       ]);
-      // The witness Alpha failed too, which points at the provider: nothing is held back (F6).
-      expect(await strikeFlags(data)).toEqual([]);
+      // No canary answered after the half: Gamma is held back (F2).
+      expect(await strikeFlags(data)).toEqual([[contentHash('Gamma'), false]]);
       expect(logs.filter((line) => line.includes(NO_USABLE))).toHaveLength(1);
     });
 
-    it('a language with a probe that no longer fits what is left of the cap: two fresh canaries fail the run and the first string is held back, since no known-good string was asked (F6)', async () => {
+    it('a language with a probe that no longer fits what is left of the cap: two fresh canaries fail the run and the first string is held back (F2)', async () => {
       const long = 'Long '.repeat(450).trim();
       const data = await setup([...named(['Cake', 'Soup', 'Tea']), itemFor('l', 'Wine', long)]);
       await translatedBefore(data, [long]);

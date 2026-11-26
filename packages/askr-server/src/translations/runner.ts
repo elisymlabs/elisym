@@ -543,14 +543,8 @@ export class TranslationRunner {
     const resolved = resolvedHere.length > 0;
     const changed =
       answered === undefined ? [] : batch.filter((source) => answered.keptSource.has(source.id));
-    // Numbers survive only by evidence after the last answer that changed one (F1): a string of
-    // this call translated with its placeholders intact, else no change in this call (a probe's
-    // too) and evidence from before it.
-    if (resolvedHere.some((source) => holdsPlaceholder(source.text))) {
-      run.numbersSeen = true;
-    } else if (changed.length > 0) {
-      run.numbersSeen = false;
-    }
+    // Set by every call, so what `numberChanged` reads is this call's or its check canary's (F1).
+    run.numbersSeen = resolved;
     if (resolved) {
       // An answer that translated a string: the model and the provider work for this batch, until
       // the next unusable answer. A parsed answer that dropped everything, or only changed numbers,
@@ -571,10 +565,8 @@ export class TranslationRunner {
         records.texts.set(hash, text);
       }
       const check = await this.checkNumbers(input, batch, changed, records);
-      // A check canary stopped or thrown (a throw stops too) judged nothing: no strike is renewed
-      // for want of it (F7).
-      const judged = !check.stopped;
-      const kept = await this.numberChanged(input, changed, records, judged);
+      // A check that threw judged nothing (F7); one the cap or the budget refused found no evidence.
+      const kept = await this.numberChanged(input, changed, records, check.error === undefined);
       if (resolved || changed.length > 0) {
         // Strings dropped beside others are asked again in a later batch.
         return {
@@ -623,8 +615,8 @@ export class TranslationRunner {
    * string still cut at TRANSLATE_MAX_TOKENS or whose retry is above the run's whole cap
    * (`TranslationCutError`). That is the model's own answer to these strings, or a provider or
    * model failure: one run cannot tell them apart from what it sees, so the call is judged by
-   * evidence that comes after it: the evidence so far (`usableSeen`, and `numbersSeen` with it) is
-   * cleared, since the provider may have failed since, and the canary is asked (`withCanary`). When this call was itself a
+   * evidence that comes after it: the evidence so far (`usableSeen`) is cleared, since the provider
+   * may have failed since, and the canary is asked (`withCanary`). When this call was itself a
    * canary, its answer goes back to `withCanary` (`unusable`), which decides. A failure that starts
    * part way through a batch so costs about 3 calls at most and strikes or keeps nothing, and a
    * string is kept only across runs (`setAside`).
@@ -635,9 +627,7 @@ export class TranslationRunner {
     error: Error,
     records: Records,
   ): Promise<BatchOutcome> {
-    // A failure may be the provider's: what numbers showed before it says nothing now (F1).
     input.run.usableSeen = false;
-    input.run.numbersSeen = false;
     if (input.canary !== undefined) {
       return { ...records, stopped: false, paid: false, unusable: error };
     }
@@ -685,17 +675,17 @@ export class TranslationRunner {
    * no other string and no witness. Each is judged by the strike spacing (5.8) and by evidence
    * that numbers survive for other strings (F1): one a failed answer of its own struck at least
    * STRIKE_SPACING_SECS ago (`failedLongAgo`) keeps its source text, recorded as its own
-   * translation and logged, so it is never asked (and paid for) again, only when this top-level
-   * batch also translated another string holding a placeholder with its numbers intact, after its
-   * last unusable answer and its last answer that changed a number (`numbersSeen`: a batch-mate, a
-   * witness, a probe, or the canary `checkNumbers` asks); without that its strike is renewed
-   * (`refreshStrike`, its `failedAlone` flag kept), so a model that mangles every number, however
-   * long, keeps nothing. Not when `judged` is false (the `checkNumbers` canary stopped or threw,
-   * F7): that judged nothing, so the strike is left as it was and a later run asks it again. Any
-   * other gets a strike its own failure made (written by `run`; a progress rule strike is so made
-   * one and moved to now) and waits STRIKE_SPACING_SECS. A one-off mangled answer so never keeps
-   * a string. Either way it is not asked again by this top-level batch. True
-   * when a string was kept: paid progress.
+   * translation and logged, so it is never asked (and paid for) again, only when the canary
+   * `checkNumbers` asked right after its call, which holds a placeholder, came back translated
+   * with its numbers intact (`numbersSeen`); without that its strike is renewed (`refreshStrike`,
+   * its `failedAlone` flag kept), so a model that mangles every number, however long, keeps
+   * nothing, and a check the cap or the budget refused renews it too, so it waits 20 hours rather
+   * than being paid for on every run. Not when `judged` is false (the check canary threw, F7): that
+   * judged nothing, so the strike is left as it was. A lease lost during the check renews nothing
+   * either, since `refreshStrike` is fenced by the lease. Any other gets a strike its own failure
+   * made (written by `run`; a progress rule strike is so made one and moved to now) and waits
+   * STRIKE_SPACING_SECS. A one-off mangled answer so never keeps a string. Either way it is not
+   * asked again by this top-level batch. True when a string was kept: paid progress.
    */
   private async numberChanged(
     input: BatchInput,
@@ -740,11 +730,12 @@ export class TranslationRunner {
    * before it. Only a canary holding a placeholder can show numbers come back intact, so none is
    * asked when no candidate holds one: a store whose other texts hold no number never keeps a
    * string this way, its strike renewed every 20 hours at one call, until the merchant types its
-   * translation. A canary call asks none (its batch is judged by what its top-level batch saw). A
-   * fresh canary translated intact is kept as any translation (and makes the keep paid progress);
-   * a canary that stopped (its budget, the lease) stops the run, and one that threw returns its
-   * error after what was recorded (F3); either way it judged nothing, so no strike is renewed
-   * for want of it (F7).
+   * translation. A canary call asks none (its strings are judged by its own answer alone). A fresh
+   * canary translated intact is kept as any translation (and makes the keep paid progress); a
+   * canary that stopped (the cap, the budget, the lease) stops the run, and one that threw returns
+   * its error after what was recorded (F3). Only a throw judges nothing (F7); a
+   * canary the cap or the budget refused leaves the string with no evidence, so its strike is
+   * renewed.
    */
   private async checkNumbers(
     input: BatchInput,
@@ -782,15 +773,15 @@ export class TranslationRunner {
    * unusable or dropped is judged as any string asked alone (`setAside`: struck, it has no strike
    * yet); a witness or a probe keeps its stored translation and is not struck, and a canary struck
    * earlier waits for a later run. When neither canary answers, or there is no second, the run
-   * fails, keeping nothing (what was recorded, and paid for, so far is stored); when a canary asked
-   * was a witness or a probe it strikes nothing, since a known-good string failing points to the
-   * provider (F6). When every canary asked was a fresh or struck missing string, which may be bad
-   * itself, the first string of `batch` is held back (`holdBack`, a strike that shows no failure of
-   * it, F2), which may not be the one that failed: the next run asks the others, and each such
-   * string costs about 3 calls (4 for a cut one) at most every 20 hours. When there is no canary at
-   * all, the run fails and holds the first string back the same way, so a lone failing string
-   * costs one try every 20 hours, not every run. A canary or a half that throws returns what was
-   * recorded so far with its error (F3), so the run stores what it paid for and then fails. A
+   * fails, keeping nothing (what was recorded, and paid for, so far is stored), and, whatever the
+   * canaries were, the first string of `batch` is held back (`holdBack`, a strike that shows no
+   * failure of it, F2), which may not be the one that failed: the next run asks the others, and
+   * each such string costs about 3 calls (4 for a cut one) at most every 20 hours. A known-good
+   * canary that fails may point at the provider, but a hold-back is never a keep: an outage so
+   * keeps nothing and holds back one string a run. When there is no canary at all, the run fails
+   * and holds the first string back the same way, so a lone failing string costs one try every 20
+   * hours, not every run. A canary or a half that throws returns what was recorded so far with its
+   * error (F3), so the run stores what it paid for and then fails. A
    * canary that answers is the evidence: the batch is asked in halves (the canaries left out), or
    * the single string asked is judged (`setAside`). A canary that does not fit, or a lease
    * lost during it, stops the run (`canaryStopped`): at its cap, the progress rule strikes the
@@ -815,10 +806,6 @@ export class TranslationRunner {
       return { ...records, stopped: true, paid: false, error };
     }
     const asked = new Set([canary.source.id]);
-    // A known-good canary (a witness or a probe) that failed points at the provider (F6). The
-    // second is one only when the first was: the tiers are tried in order and a canary that does
-    // not fit stops the run before this matters.
-    const vouched = knownGood(canary.tier);
     let paid = false;
     try {
       const first = await this.askCanary(input, canary, records);
@@ -844,10 +831,11 @@ export class TranslationRunner {
       if (!input.run.usableSeen) {
         this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
         const [stalled] = batch;
-        if (stalled !== undefined && !vouched) {
-          // Every canary was a missing string that may be bad itself (F2): the first string of
-          // the failing call, which may not be the bad one, is held back, so the next run asks the
-          // others instead of paying the same calls again.
+        if (stalled !== undefined) {
+          // Whatever the canaries were (F2): the first string of the failing call, which may not
+          // be the bad one, is held back, never kept, so the next run asks the others instead of
+          // paying the same calls again, and a string no check can answer for costs one try every
+          // 20 hours.
           await this.holdBack(input.job, stalled, input.run.strikes, UNCHECKED_LOG);
         }
         return { ...records, stopped: true, paid, error };
@@ -881,7 +869,7 @@ export class TranslationRunner {
       ...input,
       batch: [canary.source],
       retryOf: undefined,
-      canary: knownGood(canary.tier) ? 'probe' : 'missing',
+      canary: canary.tier === 'witness' || canary.tier === 'probe' ? 'probe' : 'missing',
     });
     absorb(records, asked);
     return asked;
@@ -1168,10 +1156,13 @@ interface RunState {
    */
   usableSeen: boolean;
   /**
-   * An answer of this top-level batch translated a string holding a placeholder with its numbers
-   * intact (a probe's answer included) since its last unusable answer and its last answer that
-   * changed a number (unless that same call also translated one intact): numbers survive, so
-   * `numberChanged` may keep a string (F1).
+   * The last model call (`askBatch`) translated a string (a probe's answer included), set by every
+   * call that reached the model. `numberChanged` reads it right after its call and that call's
+   * `checkNumbers` canary, so the only number evidence that counts (F1) is that canary, which
+   * always holds a placeholder, translated with its numbers intact, or else the call itself. The
+   * call itself never counts in practice: a string that can be kept was struck, so it is asked
+   * alone (`runBatch`), and its own answer changed its number. A canary refused before its call
+   * leaves the call's value.
    */
   numbersSeen: boolean;
   /** `numberChanged` renewed a strike: progress, so the run loop goes on (`run`). */
@@ -1303,11 +1294,6 @@ function canaryStopped(
     return { ...records, stopped: true, paid, unfit: 'cap', stalled };
   }
   return { ...records, stopped: true, paid };
-}
-
-/** A witness or a probe: a string the model translated before, asked as evidence only (5.8). */
-function knownGood(tier: CanaryTier): boolean {
-  return tier === 'witness' || tier === 'probe';
 }
 
 /** Struck less than STRIKE_SPACING_SECS before `now` (5.8): not asked yet. */
