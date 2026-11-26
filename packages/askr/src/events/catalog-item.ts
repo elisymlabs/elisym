@@ -1,10 +1,12 @@
 import {
+  type PaytoAsset,
   type ProductPrice,
+  buildProductEvent,
   encodeProductNaddr,
+  isCatalogD,
+  listingPayability,
   nowSecs,
   parseProduct,
-  tagsNamed,
-  tagValues,
 } from '@elisym/commerce';
 import Decimal from 'decimal.js-light';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
@@ -13,7 +15,6 @@ import {
   ANY_OPTION_VALUE,
   ASKR_RELAYS,
   LIMITS,
-  PAYABLE_CHAIN_NETWORKS,
   RESERVED_ATTRS,
   VISIBILITIES,
   type Visibility,
@@ -48,15 +49,19 @@ export interface CatalogVariant {
 
 /** How a listing is bought through PayCore's checkout, when it can be. */
 export interface CatalogPayable {
-  /** The listing's `naddr`, with the Askr relay as its hint. */
+  /** The selling store's `naddr` for the listing's `d`, with the Askr relay as its hint. */
   naddr: string;
   network: 'mainnet' | 'devnet';
 }
 
 export interface CatalogItem {
+  /** The writer whose version is the owner catalog's word on `d`. */
   author: string;
   d: string;
-  /** `30402:<author>:<d>`. */
+  /**
+   * `30402:<selling store or author>:<d>`: the address the assistant names and
+   * the widget resolves by the owner and `d` (owner catalog).
+   */
   address: string;
   title: string;
   summary?: string;
@@ -75,7 +80,7 @@ export interface CatalogItem {
   variants: CatalogVariant[];
   visibility: Exclude<Visibility, 'hidden'>;
   createdAt: number;
-  /** Set only for a PayCore listing whose author the owner authorizes as a store now (C2). */
+  /** Set only when PayCore can sell the listing (`isPayableListing`) through a store of the owner. */
   payable?: CatalogPayable;
 }
 
@@ -106,162 +111,92 @@ function isVisibility(value: string): value is Visibility {
   return VISIBILITIES.some((visibility) => visibility === value);
 }
 
-function readOptions(tags: NostrEvent['tags']): CatalogOption[] {
-  const options: CatalogOption[] = [];
-  for (const tag of tagsNamed(tags, 'option').slice(0, LIMITS.MAX_OPTIONS)) {
-    const name = tag[1];
-    if (!name || name.length > LIMITS.ATTR_NAME_CHARS) {
-      continue;
-    }
-    const values = tag
-      .slice(2)
-      .filter((value) => value.length > 0 && value.length <= LIMITS.ATTR_VALUE_CHARS)
-      .slice(0, LIMITS.MAX_OPTION_VALUES);
-    options.push({ name, values });
-  }
-  return options;
-}
-
-/**
- * Variants that satisfy the 2.1 invariant: one value per option, each in that
- * option's values or `*`. Anything else is dropped, never repaired.
- */
-function readVariants(tags: NostrEvent['tags'], options: CatalogOption[]): CatalogVariant[] {
-  const variants: CatalogVariant[] = [];
-  for (const tag of tagsNamed(tags, 'variant').slice(0, LIMITS.MAX_VARIANTS)) {
-    const [, id, price, availableFlag, ...values] = tag;
-    if (!id || id.length > LIMITS.ATTR_VALUE_CHARS || !price || !PRICE_AMOUNT_RE.test(price)) {
-      continue;
-    }
-    if (availableFlag !== '0' && availableFlag !== '1') {
-      continue;
-    }
-    if (values.length !== options.length) {
-      continue;
-    }
-    const consistent = values.every((value, index) => {
-      const option = options[index];
-      return value === ANY_OPTION_VALUE || (option !== undefined && option.values.includes(value));
-    });
-    if (!consistent) {
-      continue;
-    }
-    variants.push({ id, price, available: availableFlag === '1', values });
-  }
-  return variants;
-}
-
 export interface ParseCatalogItemOptions {
   now?: number;
   /**
-   * The store's configured, authorized catalog key. Its listings are kept even
-   * when they carry `accept` (a PayCore store key S serving as the catalog
-   * key); any other author's payable listing is dropped.
+   * The owner's selling store (`sellingStore`): the store that sells every
+   * payable owner-catalog listing, whoever wrote it. The item's address names
+   * it.
    */
-  catalogKey?: string;
-  /** Keys the owner authorizes as PayCore stores now (an active 30490): only their listings get `payable`. */
-  payableKeys?: ReadonlySet<string>;
+  sellingStore?: string;
+  /**
+   * The owner's PayCore store keys (an active 30490). With no selling store (no
+   * store declares the catalog capability yet), a listing one of them wrote is
+   * still sold through that store, as an older checkout sells only a store's
+   * own listings.
+   */
+  storeKeys?: ReadonlySet<string>;
+  /** The coins of the owner's newest 10133 (`paytoAssets`): what a payable listing is paid in. */
+  assets?: readonly PaytoAsset[];
 }
 
-/** The one network every accepted coin is on, or none when they are mixed or a chain is unknown. */
-function acceptNetwork(accept: readonly string[]): 'mainnet' | 'devnet' | undefined {
-  const networks = new Set(
-    accept.map((caip19) => PAYABLE_CHAIN_NETWORKS[caip19.split('/', 1)[0] ?? '']),
-  );
-  const [only] = networks;
-  return networks.size === 1 ? only : undefined;
+/** The store that sells `author`'s listing, or none. */
+function sellerOf(author: string, options: ParseCatalogItemOptions): string | undefined {
+  if (options.sellingStore !== undefined) {
+    return options.sellingStore;
+  }
+  return options.storeKeys?.has(author) === true ? author : undefined;
 }
 
 /**
  * Read a 30402 listing for Askr, or `undefined` when it is not shown:
- * unreadable by `parseProduct`, `hidden`, an unknown visibility, or expired.
- * A catalog key K never publishes payment tags (1.1), so a listing that
- * carries `accept` is dropped, unless its author is the store's configured
- * catalog key: a PayCore store key S is both a store key and a catalog key,
- * and payment is gated by the owner's 30490 (`payableKeys`), not by the
- * 30497. The caller has checked the signature and that the author is
- * authorized.
+ * unreadable by `parseProduct`, a `d` outside the owner catalog, `hidden`, an
+ * unknown visibility, or expired. Any writer's listing reads alike, payment
+ * tags or not: whether it can be bought is `isPayableListing` over the
+ * owner's coins, never who wrote it. The caller has resolved the listing as
+ * the owner catalog's word on its `d` (`ownerListing`), which checks the
+ * signature and that the author writes the owner's catalog.
  */
-
 export function parseCatalogItem(
   event: Pick<NostrEvent, 'kind' | 'pubkey' | 'tags' | 'content' | 'created_at'>,
   parseOptions: ParseCatalogItemOptions = {},
 ): CatalogItem | undefined {
   const now = parseOptions.now ?? nowSecs();
   const product = parseProduct(event);
-  if (!product) {
+  if (!product || !isCatalogD(product.d)) {
     return undefined;
   }
-  if (product.accept.length > 0 && event.pubkey !== parseOptions.catalogKey) {
+  if (product.expiresAt !== undefined && product.expiresAt <= now) {
     return undefined;
-  }
-  const expiration = tagsNamed(event.tags, 'expiration');
-  if (expiration.length > 0) {
-    const value = expiration[0]?.[1] ?? '';
-    if (expiration.length > 1 || !/^\d{1,12}$/.test(value) || Number(value) <= now) {
-      return undefined;
-    }
   }
   if (!isVisibility(product.visibility) || product.visibility === 'hidden') {
     return undefined;
   }
-  const attrs: CatalogAttr[] = [];
-  let sku: string | undefined;
-  let sourceId: string | undefined;
-  for (const tag of tagsNamed(event.tags, 'attr')) {
-    const name = tag[1];
-    const value = tag[2];
-    if (!name || value === undefined || name.length > LIMITS.ATTR_NAME_CHARS) {
-      continue;
-    }
-    if (value.length === 0 || value.length > LIMITS.ATTR_VALUE_CHARS) {
-      continue;
-    }
-    if (name === 'sku') {
-      sku ??= value;
-    } else if (name === 'source-id') {
-      sourceId ??= value;
-    } else if (attrs.length < LIMITS.MAX_ATTRS) {
-      attrs.push({ name, value });
-    }
-  }
-  const options = readOptions(event.tags);
+  const seller = sellerOf(event.pubkey, parseOptions);
   const item: CatalogItem = {
     author: event.pubkey,
     d: product.d,
-    address: catalogAddress(event.pubkey, product.d),
+    address: catalogAddress(parseOptions.sellingStore ?? event.pubkey, product.d),
     title: product.title,
     description: product.description,
     price: product.price,
-    priceFrom: tagValues(event.tags, 'price-from').includes('1'),
+    priceFrom: product.priceFrom,
     images: product.images.slice(0, LIMITS.MAX_IMAGES),
     topics: product.topics.slice(0, LIMITS.MAX_TOPICS),
-    links: tagValues(event.tags, 'r').filter((link) => link.startsWith('https://')),
-    attrs,
-    options,
-    variants: readVariants(event.tags, options),
+    links: product.links,
+    attrs: product.attrs,
+    options: product.options,
+    variants: product.variants,
     visibility: product.visibility,
     createdAt: event.created_at,
   };
   if (product.summary !== undefined) {
     item.summary = product.summary;
   }
-  if (sku !== undefined) {
-    item.sku = sku;
+  if (product.sku !== undefined) {
+    item.sku = product.sku;
   }
-  if (sourceId !== undefined) {
-    item.sourceId = sourceId;
+  if (product.sourceId !== undefined) {
+    item.sourceId = product.sourceId;
   }
-  const network = acceptNetwork(product.accept);
-  if (
-    product.accept.length > 0 &&
-    network !== undefined &&
-    parseOptions.payableKeys?.has(event.pubkey) === true
-  ) {
-    item.payable = {
-      naddr: encodeProductNaddr({ storePubkey: event.pubkey, d: product.d }, [...ASKR_RELAYS]),
-      network,
-    };
+  if (seller !== undefined) {
+    const payability = listingPayability(product, parseOptions.assets ?? [], now);
+    if (payability.payable) {
+      item.payable = {
+        naddr: encodeProductNaddr({ storePubkey: seller, d: product.d }, [...ASKR_RELAYS]),
+        network: payability.network,
+      };
+    }
   }
   return item;
 }
@@ -313,7 +248,10 @@ const variantSchema = z.object({
  * always checked with `CatalogItemInputSchema`.
  */
 export const CatalogItemFieldsSchema = z.object({
-  d: z.string().regex(D_TAG_RE),
+  d: z
+    .string()
+    .regex(D_TAG_RE)
+    .refine((d) => isCatalogD(d), 'a product ID cannot be . or ..'),
   title: z.string().min(1).max(LIMITS.TAG_VALUE_CHARS),
   summary: z.string().max(LIMITS.TAG_VALUE_CHARS).optional(),
   description: z.string().max(LIMITS.DESCRIPTION_CHARS).default(''),
@@ -419,68 +357,31 @@ export const CatalogItemInputSchema = CatalogItemFieldsSchema.superRefine((input
 export type CatalogItemInput = z.input<typeof CatalogItemInputSchema>;
 
 /**
- * Build an Askr 30402 listing: no payment tags, ever. The caller signs it
- * with an authorized catalog key K.
+ * Build an Askr 30402 listing: the owner catalog's one listing schema
+ * (commerce's `buildProductEvent`) within Askr's own caps. No payment tags:
+ * the listing is paid in the owner's 10133 coins. The caller signs it with a
+ * key the owner authorizes to write its catalog.
  */
 export function buildCatalogItemEvent(input: CatalogItemInput): EventTemplate {
   const item = CatalogItemInputSchema.parse(input);
-  const tags: string[][] = [
-    ['d', item.d],
-    ['title', item.title],
-  ];
-  if (item.summary !== undefined) {
-    tags.push(['summary', item.summary]);
-  }
-  tags.push(
-    item.price.frequency === undefined
-      ? ['price', item.price.amount, item.price.currency]
-      : ['price', item.price.amount, item.price.currency, item.price.frequency],
-  );
-  // "from $X" when variants differ in price (2.1): derived from the listed variants, or
-  // stated by a caller that listed only some of them (an explicit `priceFrom: true`).
-  const variantPrices = new Set(
-    item.variants.map((variant) => new Decimal(variant.price).toString()),
-  );
-  if (variantPrices.size > 1 || item.priceFrom === true) {
-    tags.push(['price-from', '1']);
-  }
-  for (const image of item.images) {
-    tags.push(['image', image]);
-  }
-  for (const topic of item.topics) {
-    tags.push(['t', topic]);
-  }
-  if (item.url !== undefined) {
-    tags.push(['r', item.url]);
-  }
-  if (item.sku !== undefined) {
-    tags.push(['attr', 'sku', item.sku]);
-  }
-  if (item.sourceId !== undefined) {
-    tags.push(['attr', 'source-id', item.sourceId]);
-  }
-  for (const attr of item.attrs) {
-    tags.push(['attr', attr.name, attr.value]);
-  }
-  for (const option of item.options) {
-    tags.push(['option', option.name, ...option.values]);
-  }
-  for (const variant of item.variants) {
-    tags.push([
-      'variant',
-      variant.id,
-      variant.price,
-      variant.available ? '1' : '0',
-      ...variant.values,
-    ]);
-  }
-  tags.push(['visibility', item.visibility]);
-  return {
-    kind: KIND_PRODUCT,
-    created_at: item.createdAt ?? nowSecs(),
-    tags,
-    content: item.description,
-  };
+  return buildProductEvent({
+    d: item.d,
+    title: item.title,
+    ...(item.summary === undefined ? {} : { summary: item.summary }),
+    description: item.description,
+    price: item.price,
+    images: item.images,
+    topics: item.topics,
+    ...(item.url === undefined ? {} : { url: item.url }),
+    ...(item.sku === undefined ? {} : { sku: item.sku }),
+    ...(item.sourceId === undefined ? {} : { sourceId: item.sourceId }),
+    attrs: item.attrs,
+    options: item.options,
+    variants: item.variants,
+    ...(item.priceFrom === undefined ? {} : { priceFrom: item.priceFrom }),
+    visibility: item.visibility,
+    createdAt: item.createdAt ?? nowSecs(),
+  });
 }
 
 /**

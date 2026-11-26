@@ -143,7 +143,16 @@ describe('init edges', () => {
     setup.fake.stored = [
       { event: configBy(secret, setup, { createdAt: ahead }), published: false, stopped: false },
       {
-        event: finalizeEvent(askr.buildCatalogRevocation(setup.fake.catalogKey, ahead), secret),
+        // Lapsed, not revoked: a new 30497 for the key may be signed, dated after this one.
+        event: finalizeEvent(
+          askr.buildCatalogAuth({
+            key: setup.fake.catalogKey,
+            mode: 'hosted',
+            expiresAt: nowSecs() - 1,
+            createdAt: ahead,
+          }),
+          secret,
+        ),
         published: false,
         stopped: false,
       },
@@ -156,6 +165,27 @@ describe('init edges', () => {
       [askr.KIND_CONFIG, ahead + 1],
       [askr.KIND_CATALOG_AUTH, ahead + 1],
     ]);
+  });
+
+  it('D10: a catalog key the owner revoked is never authorized again, nothing posted', async () => {
+    const setup = await harness();
+    await setup.run(initInvocation(), INIT_ARGS);
+    const secret = await ownerSecret(setup);
+    setup.fake.stored.push({
+      event: finalizeEvent(
+        askr.buildCatalogRevocation(setup.fake.catalogKey, nowSecs() + 1),
+        secret,
+      ),
+      published: false,
+      stopped: false,
+    });
+    const before = postedEvents(setup.fake.calls).length;
+    const outcome = await setup.run({ command: 'init', options: { greeting: 'Hi' } }, ['init']);
+    expect(outcome).toMatchObject({
+      exitCode: 3,
+      output: { error: { code: 'catalog_key_revoked' } },
+    });
+    expect(postedEvents(setup.fake.calls).slice(before)).toEqual([]);
   });
 
   it('S4: a shop address whose origin is not an --origin is exit 1, nothing posted', async () => {
@@ -518,7 +548,11 @@ describe('S10: reads trust only genuine events', () => {
       setup.fake.signedByK(deletion(`${askr.KIND_POLICY}:${key}:shipping`)),
       signedAt(policy('warranty'), setup.fake.catalogSecret, now + 60 * 60),
     );
-    const listings = await drive(readListings(session, key));
+    const owner = setup.fake.owner;
+    if (owner === undefined) {
+      throw new Error('the store has an owner');
+    }
+    const listings = await drive(readListings(session, owner, key));
     // A listing dated ahead still counts against the plan, as the server counts it.
     expect([...listings.listed].sort()).toEqual(['a', 'e']);
     expect(await drive(readPolicySlugs(session, key))).toEqual(['returns']);

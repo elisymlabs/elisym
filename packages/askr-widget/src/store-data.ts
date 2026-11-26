@@ -4,12 +4,19 @@ import {
   KIND_CONFIG,
   KIND_CONFIG_DELEGATION,
   type StoreConfig,
+  authorityFollowUpFilters,
   configAddress,
   configCandidates,
   delegateConfigFilters,
   readConfigDelegates,
 } from '@elisym/askr';
-import { KIND_DELETION, KIND_STORE_AUTH, newestDeletion } from '@elisym/commerce';
+import {
+  KIND_DELETION,
+  KIND_PAYTO,
+  KIND_STORE_AUTH,
+  KIND_STORE_PROFILE,
+  newestDeletion,
+} from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import type { Filter } from 'nostr-tools/filter';
 
@@ -19,8 +26,9 @@ export type RelayQuery = (filters: Filter[]) => Promise<NostrEvent[]>;
 export interface StoreData {
   config: StoreConfig;
   /**
-   * The owner's 30497, 30490 and kind 5 events: what `readCatalogAuthority` and
-   * `readPayableKeys` read.
+   * What the owner catalog's writers and selling store are read from: the
+   * owner's 30497, 30490, 10133 and kind 5 events (the authorities' deletions
+   * also by chunked `#a`), and the store keys' profiles (kind 0).
    */
   authorityEvents: NostrEvent[];
 }
@@ -29,15 +37,23 @@ export function storeFilters(owner: string): Filter[] {
   return [
     { kinds: [KIND_CONFIG], authors: [owner], '#d': [CONFIG_D_TAG] },
     {
-      kinds: [KIND_CATALOG_AUTH, KIND_STORE_AUTH, KIND_CONFIG_DELEGATION, KIND_DELETION],
+      kinds: [
+        KIND_CATALOG_AUTH,
+        KIND_STORE_AUTH,
+        KIND_CONFIG_DELEGATION,
+        KIND_PAYTO,
+        KIND_DELETION,
+      ],
       authors: [owner],
     },
   ];
 }
 
 /**
- * The owner's events from `storeFilters`, plus its active config delegates'
- * configs and deletions when it has any (a second read, 1.3).
+ * The owner's events from `storeFilters`, plus, in one second read: its
+ * active config delegates' configs and deletions when it has any (1.3), the
+ * deletions of its catalog and store authorizations by chunked `#a`, and the
+ * store keys' profiles (owner catalog).
  */
 export async function readStoreEvents(
   owner: string,
@@ -46,9 +62,11 @@ export async function readStoreEvents(
 ): Promise<NostrEvent[]> {
   const events = await query(storeFilters(owner));
   const delegates = readConfigDelegates(events, owner, now);
-  return delegates.length === 0
-    ? events
-    : [...events, ...(await query(delegateConfigFilters(delegates)))];
+  const followUps = [
+    ...(delegates.length === 0 ? [] : delegateConfigFilters(delegates)),
+    ...authorityFollowUpFilters(events, owner),
+  ];
+  return followUps.length === 0 ? events : [...events, ...(await query(followUps))];
 }
 
 /**
@@ -75,16 +93,21 @@ export function readStoreConfig(
 }
 
 function isAuthorityEvent(event: NostrEvent, owner: string): boolean {
+  if (event.kind === KIND_STORE_PROFILE) {
+    // A store key's profile: which owner it names and whether it sells the catalog.
+    return true;
+  }
   return (
     event.pubkey === owner &&
     (event.kind === KIND_CATALOG_AUTH ||
       event.kind === KIND_STORE_AUTH ||
+      event.kind === KIND_PAYTO ||
       event.kind === KIND_DELETION)
   );
 }
 
 /**
- * Fetch the store's 30496 config and the owner's authority events (6), from
+ * Fetch the store's 30496 config and the owner catalog's authority events (6), from
  * the Askr relay only: compiled in, neither the gateway nor the snippet can
  * change it.
  */

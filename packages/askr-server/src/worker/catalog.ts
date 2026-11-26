@@ -9,18 +9,22 @@ import {
   configAddress,
   configCandidates,
   decryptPrivateConfig,
+  ownerCatalogItems,
   parseAddress,
-  parseCatalogItem,
   parsePolicy,
   policiesInUse,
-  readPayableKeys,
   resolveStoreKeys,
+  writerDeletionFilters,
+  writerListingsFilters,
 } from '@elisym/askr';
 import { StoreCatalog } from '@elisym/askr-agent';
 import {
+  type CatalogWriters,
   KIND_DELETION,
+  KIND_PAYTO,
   KIND_PRODUCT,
   KIND_STORE_AUTH,
+  catalogWriters,
   newestDeletion,
   newestSigned,
 } from '@elisym/commerce';
@@ -32,32 +36,40 @@ const AUTHORITY_KINDS: readonly number[] = [KIND_CATALOG_AUTH, KIND_STORE_AUTH, 
 
 /**
  * The owner's events a store needs first: its config, authority (30497, 30490),
- * config delegations (30498) and deletions. Active delegates' configs are a
- * second read (`delegateConfigFilters`).
+ * payout list (10133), config delegations (30498) and deletions. Active
+ * delegates' configs and the authorities' deletions by chunked `#a`
+ * (`authorityFollowUpFilters`) are a second read.
  */
 export function ownerFilters(owner: string): Filter[] {
   return [
     {
-      kinds: [KIND_CONFIG, ...AUTHORITY_KINDS, KIND_CONFIG_DELEGATION],
+      kinds: [KIND_CONFIG, ...AUTHORITY_KINDS, KIND_CONFIG_DELEGATION, KIND_PAYTO],
       authors: [owner],
     },
   ];
 }
 
+/** The keys that write the owner's catalog, from the owner's events and the authorities' deletions. */
+export function writersOf(
+  events: readonly NostrEvent[],
+  owner: string,
+  now: number,
+): CatalogWriters {
+  return catalogWriters(
+    events.filter((event) => event.pubkey === owner),
+    owner,
+    now,
+  );
+}
+
 /**
- * The keys' events once the config names them: listings and policies. Their
- * deletions are read apart, for the addresses read here only
- * (`deletionFilters`): a key's kind 5s only grow, and read whole they would
- * crowd listings out of the page cap.
+ * The third read: every writer's listings (owner catalog) and the policies of
+ * the policy key. Their deletions are read apart (`deletionFilters`), for the
+ * addresses in play only: a key's kind 5s only grow, and read whole they
+ * would crowd listings out of the page cap.
  */
-export function keyFilters(
-  productKey: string | undefined,
-  policyKey: string | undefined,
-): Filter[] {
-  const filters: Filter[] = [];
-  if (productKey !== undefined) {
-    filters.push({ kinds: [KIND_PRODUCT], authors: [productKey] });
-  }
+export function keyFilters(writers: Iterable<string>, policyKey: string | undefined): Filter[] {
+  const filters = writerListingsFilters(writers);
   if (policyKey !== undefined) {
     filters.push({ kinds: [KIND_POLICY], authors: [policyKey] });
   }
@@ -67,33 +79,37 @@ export function keyFilters(
 /** Addresses per deletion filter: keeps each REQ well under the relay's message size limit. */
 const DELETION_ADDRESSES_PER_FILTER = 100;
 
-/** The deletions of the listings and policies in `events`, by their own authors only. */
+/**
+ * The fourth read: each writer's deletions of its listing at every `d` any
+ * writer lists (a tombstone counts even when the relay kept nothing of the
+ * listing it removed), and the policy key's deletions of its policies.
+ */
 export function deletionFilters(
   events: readonly NostrEvent[],
-  productKey: string | undefined,
+  writers: ReadonlySet<string>,
   policyKey: string | undefined,
 ): Filter[] {
-  const byAuthor = new Map<string, Set<string>>();
+  const ds = new Set<string>();
+  const slugs = new Set<string>();
   for (const event of events) {
-    const kindOk =
-      (event.kind === KIND_PRODUCT && event.pubkey === productKey) ||
-      (event.kind === KIND_POLICY && event.pubkey === policyKey);
     const d = tagValue(event, 'd');
-    if (!kindOk || d === undefined) {
+    if (d === undefined) {
       continue;
     }
-    const addresses = byAuthor.get(event.pubkey) ?? new Set<string>();
-    addresses.add(`${event.kind}:${event.pubkey}:${d}`);
-    byAuthor.set(event.pubkey, addresses);
+    if (event.kind === KIND_PRODUCT && writers.has(event.pubkey)) {
+      ds.add(d);
+    } else if (event.kind === KIND_POLICY && event.pubkey === policyKey) {
+      slugs.add(d);
+    }
   }
-  const filters: Filter[] = [];
-  for (const [author, addresses] of byAuthor) {
-    const list = [...addresses];
-    for (let start = 0; start < list.length; start += DELETION_ADDRESSES_PER_FILTER) {
+  const filters = ds.size === 0 ? [] : writerDeletionFilters(writers, ds);
+  if (policyKey !== undefined) {
+    const addresses = [...slugs].map((slug) => `${KIND_POLICY}:${policyKey}:${slug}`);
+    for (let start = 0; start < addresses.length; start += DELETION_ADDRESSES_PER_FILTER) {
       filters.push({
         kinds: [KIND_DELETION],
-        authors: [author],
-        '#a': list.slice(start, start + DELETION_ADDRESSES_PER_FILTER),
+        authors: [policyKey],
+        '#a': addresses.slice(start, start + DELETION_ADDRESSES_PER_FILTER),
       });
     }
   }
@@ -161,9 +177,11 @@ export function isOwnerSigned(config: Pick<StoreConfig, 'owner' | 'signer'>): bo
 
 /**
  * Build a store's catalog from everything read for it (5.1): the config must
- * name this worker's assistant key; listings and policies come only from keys
- * the owner currently authorizes (1.2, 1.4), newest per address, minus deleted
- * ones. Returns undefined when the store is not servable.
+ * name this worker's assistant key; products are the owner catalog (per `d`,
+ * the newest version across the keys the owner authorizes by 30497 or 30490),
+ * policies come from the config's policy key while it is an authorized catalog
+ * key (1.4), newest per address, minus deleted ones. Returns undefined when the
+ * store is not servable.
  */
 export function buildStoreCatalog(
   events: readonly NostrEvent[],
@@ -186,16 +204,11 @@ export function buildStoreCatalog(
     (event) => event.pubkey === owner && AUTHORITY_KINDS.includes(event.kind),
   );
   const keys = resolveStoreKeys(config, authority, now);
-  const payableKeys = readPayableKeys(authority, owner, now);
-  const items: CatalogItem[] = [];
-  if (keys.productKey !== undefined) {
-    for (const event of newestPerAddress(events, KIND_PRODUCT, keys.productKey, now)) {
-      const item = parseCatalogItem(event, { now, catalogKey: keys.productKey, payableKeys });
-      if (item) {
-        items.push(item);
-      }
-    }
-  }
+  // The owner catalog: per `d`, the newest version across every key the owner authorizes to write
+  // it; the config's catalog key is the selling store when it is a capable one (D1). More than
+  // the writers a reader reads fails closed: no products.
+  const owned = ownerCatalogItems(events, owner, now, config.catalogKey);
+  const items: CatalogItem[] = owned.ok ? owned.items : [];
   // The cap counts only products in the store's currency: the catalog leaves the others out
   // anyway (and names them), so they must not take a place on the plan.
   const inCurrency = items.filter((item) => item.price.currency === config.currency);
@@ -228,14 +241,17 @@ export function buildStoreCatalog(
   );
 }
 
-/** Whether `address` (`30402:<key>:<d>`) is a listing in this cached catalog. */
+/**
+ * Whether `address` (`30402:<key>:<d>`) names a listing in this cached catalog:
+ * by the store's owner (the catalog it was built for) and `d`, whichever
+ * writer's version the owner catalog took, so the key part is not compared.
+ */
 export function isListed(catalog: StoreCatalog | undefined, address: string): boolean {
   const parsed = parseAddress(address);
   return (
     catalog !== undefined &&
     parsed !== undefined &&
     parsed.kind === KIND_PRODUCT &&
-    parsed.author === catalog.config.catalogKey &&
     catalog.items.has(parsed.d)
   );
 }

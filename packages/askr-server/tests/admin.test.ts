@@ -3,9 +3,11 @@ import {
   LIMITS,
   type SyncRelayClient,
   buildCatalogAuth,
+  buildCatalogItemEvent,
   buildConfigEvent,
   parseCatalogItem,
 } from '@elisym/askr';
+import { buildStoreAuthEvent } from '@elisym/commerce';
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { matchFilter } from 'nostr-tools/filter';
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from 'nostr-tools/pure';
@@ -1552,5 +1554,80 @@ describe('read-back of stored events (7.3)', () => {
     const read = await call('GET', '/v1/admin/store/events');
     expect(read.body.events).toHaveLength(MAX_UNPUBLISHED_EVENTS);
     expect(read.body.truncated).toBe(false);
+  });
+});
+
+describe('the plan cap counts the owner catalog (D8)', () => {
+  it("counts another writer's products: an upsert adds them, a replace keeps them as it never hides them", async () => {
+    const { call, store, relay, state } = await setup();
+    const server = await state.store(store.owner);
+    if (!server) {
+      throw new Error('store missing');
+    }
+    const payCoreSecret = generateSecretKey();
+    const payCore = getPublicKey(payCoreSecret);
+    await relay.publish(
+      [],
+      finalizeEvent(
+        buildCatalogAuth({ key: server.catalogKey, mode: 'hosted', createdAt: NOW - 10 }),
+        store.ownerSecret,
+      ),
+    );
+    await relay.publish(
+      [],
+      finalizeEvent(
+        buildStoreAuthEvent({ storePubkey: payCore, mode: 'self-host', createdAt: NOW - 10 }),
+        store.ownerSecret,
+      ),
+    );
+    for (const d of ['pc-1', 'pc-2']) {
+      await relay.publish(
+        [],
+        finalizeEvent(
+          buildCatalogItemEvent({
+            d,
+            title: d,
+            price: { amount: '5', currency: 'USD' },
+            createdAt: NOW - 5,
+          }),
+          payCoreSecret,
+        ),
+      );
+    }
+    const many = (count: number) =>
+      Array.from({ length: count }, (_unused, index) => ({
+        d: `n-${index}`,
+        title: `n ${index}`,
+        price: { amount: '5', currency: 'USD' },
+      }));
+    const dry = (body: Record<string, unknown>) =>
+      call('POST', '/v1/admin/catalog', { dryRun: true, ...body });
+    expect((await dry({ items: many(998) })).status).toBe(200);
+    expect((await dry({ items: many(999) })).body).toEqual({
+      error: 'too_many_products',
+      max: 1000,
+    });
+    expect((await dry({ mode: 'upsert', items: many(998) })).status).toBe(200);
+    expect((await dry({ mode: 'upsert', items: many(999) })).body).toEqual({
+      error: 'too_many_products',
+      max: 1000,
+    });
+    // Hiding one of the foreign products by ID frees its place in an upsert.
+    expect((await dry({ mode: 'upsert', items: many(999), hide: ['pc-1'] })).status).toBe(200);
+    // Writing the same ID as K takes no second place.
+    expect(
+      (
+        await dry({
+          items: [
+            ...many(998),
+            ...many(1).map(() => ({
+              d: 'pc-1',
+              title: 'x',
+              price: { amount: '5', currency: 'USD' },
+            })),
+          ],
+        })
+      ).status,
+    ).toBe(200);
   });
 });

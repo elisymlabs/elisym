@@ -220,13 +220,13 @@ export async function runProducts(
     extra.urlWarnings = linkWarnings.slice(0, SAMPLE_SIZE);
   }
   if (localDryRun) {
-    const local = await localDiff(session, view.catalogKey, items, mode);
+    const local = await localDiff(session, key.owner, view.catalogKey, items, mode);
     return { exitCode: EXIT.OK, output: { ...summary, ...local, ...extra } };
   }
   for (;;) {
     const diff = await flow.dryRun();
     if (mode === 'upsert' && extra.warning === undefined) {
-      const warning = await absentWarning(session, view.catalogKey, items);
+      const warning = await absentWarning(session, key.owner, view.catalogKey, items);
       if (warning !== undefined) {
         extra.warning = warning;
       }
@@ -274,15 +274,19 @@ export async function runProducts(
  */
 async function localDiff(
   session: Session,
+  owner: string,
   catalogKey: string,
   items: readonly CatalogItemInput[],
   mode: 'replace' | 'upsert',
 ): Promise<Record<string, unknown>> {
-  const { listed } = await readListings(session, catalogKey);
+  const { listed, foreign } = await readListings(session, owner, catalogKey);
   const inFile = new Set(items.map((item) => item.d));
   const listedIds = new Set(listed);
+  const editedElsewhere = new Set(foreign);
   const created = items.filter((item) => !listedIds.has(item.d)).map((item) => item.d);
-  const hidden = mode === 'replace' ? listed.filter((d) => !inFile.has(d)) : [];
+  // A replace hides only what is still this key's word: a product edited elsewhere since stays.
+  const hidden =
+    mode === 'replace' ? listed.filter((d) => !inFile.has(d) && !editedElsewhere.has(d)) : [];
   return {
     checked: 'local',
     published: false,
@@ -310,10 +314,14 @@ function countsOf(diff: SyncDiff): Record<string, unknown> {
 /** An upsert that leaves many listed products out of the file: probably the whole catalog (5.2). */
 async function absentWarning(
   session: Session,
+  owner: string,
   catalogKey: string,
   items: readonly CatalogItemInput[],
 ): Promise<string | undefined> {
-  const { listed } = await readListings(session, catalogKey);
+  const listings = await readListings(session, owner, catalogKey);
+  // Products edited elsewhere since are not this key's to miss from a file.
+  const editedElsewhere = new Set(listings.foreign);
+  const listed = listings.listed.filter((d) => !editedElsewhere.has(d));
   if (listed.length === 0) {
     return undefined;
   }

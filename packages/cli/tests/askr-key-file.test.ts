@@ -141,6 +141,7 @@ describe('signing parity with the admin', () => {
     const cli = signSettings({
       askr,
       secretKey: owner,
+      authorityEvents: [],
       config: configInputOf(
         {
           name: 'Example Shop',

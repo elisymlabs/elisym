@@ -11,6 +11,7 @@ import { type CliDeps, migratesFirst, runCli } from './cli';
 import {
   billingFromEnv,
   freeTierFromEnv,
+  mirrorRelaysFromEnv,
   freeTierWarning,
   publicBaseOf,
   serveConfigFromEnv,
@@ -133,9 +134,11 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     log,
   });
   leasedBy = worker;
-  const publisher = new StoreEventPublisher({ directory, pool, relayUrl, log });
+  // Refuses to start on a malformed ASKR_MIRROR_RELAYS.
+  const mirrorRelays = mirrorRelaysFromEnv(process.env, relayUrl);
+  const publisher = new StoreEventPublisher({ directory, pool, relayUrl, mirrorRelays, log });
   const catalogs = worker.catalogs;
-  const syncClient = poolSyncClient(pool, relayUrl);
+  const syncClient = poolSyncClient(pool, relayUrl, { mirrorRelays });
   // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
   const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
   let storesChanged: () => void = () => undefined;

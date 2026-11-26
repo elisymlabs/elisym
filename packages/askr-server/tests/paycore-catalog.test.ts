@@ -56,11 +56,11 @@ describe('a PayCore store as a catalog source on the server', () => {
     const store = syntheticStore();
     expect(ownerFilters(store.owner)).toEqual([
       {
-        kinds: [KIND_CONFIG, KIND_CATALOG_AUTH, STORE_AUTH_KIND, 5, KIND_CONFIG_DELEGATION],
+        kinds: [KIND_CONFIG, KIND_CATALOG_AUTH, STORE_AUTH_KIND, 5, KIND_CONFIG_DELEGATION, 10133],
         authors: [store.owner],
       },
     ]);
-    const keyKinds = keyFilters(store.catalogKey, store.catalogKey).flatMap(
+    const keyKinds = keyFilters(new Set([store.catalogKey]), store.catalogKey).flatMap(
       (filter) => filter.kinds ?? [],
     );
     expect(keyKinds).not.toContain(STORE_AUTH_KIND);
@@ -76,18 +76,18 @@ describe('a PayCore store as a catalog source on the server', () => {
     ).toBe(2);
   });
 
-  it('a 30490 gives the catalog key neither products nor policies', () => {
+  it('a 30490 alone makes the key a writer of the owner catalog: its products, never its policies', () => {
     const store = syntheticStore();
     const events = [
       ...store.events.filter((event) => event.kind !== KIND_CATALOG_AUTH),
       storeAuthOf(store),
     ];
     const catalog = buildStoreCatalog(events, store.owner, store.assistantSecret, NOW);
-    expect(catalog?.items.size).toBe(0);
+    expect(catalog?.items.size).toBe(2);
     expect(catalog?.policies).toEqual([]);
   });
 
-  it('a listing of the catalog key that carries payment terms is shown, payable only with an active 30490', () => {
+  it('a listing of the catalog key that carries payment terms is shown, payable in the owner coins only with an active 30490', () => {
     const store = syntheticStore();
     const paid = paidListingOf(store);
     const without = buildStoreCatalog(
@@ -98,17 +98,24 @@ describe('a PayCore store as a catalog source on the server', () => {
     );
     expect(without?.items.size).toBe(3);
     expect(without?.items.get('paid')?.payable).toBeUndefined();
-    const withAuth = buildStoreCatalog(
+    const noCoins = buildStoreCatalog(
       [...store.events, paid, storeAuthOf(store)],
       store.owner,
       store.assistantSecret,
       NOW,
     );
+    expect(noCoins?.items.get('paid')?.payable).toBeUndefined();
+    const withAuth = buildStoreCatalog(
+      [...store.events, paid, storeAuthOf(store), paytoOf(store)],
+      store.owner,
+      store.assistantSecret,
+      NOW,
+    );
     expect(withAuth?.items.get('paid')?.payable?.network).toBe('devnet');
-    // Listings without payment terms never become payable.
+    // A listing without `accept` is paid in every coin of the owner's 10133 (owner catalog).
     const unpaid = [...(withAuth?.items.values() ?? [])].filter((item) => item.d !== 'paid');
     expect(unpaid.length).toBe(2);
-    expect(unpaid.every((item) => item.payable === undefined)).toBe(true);
+    expect(unpaid.every((item) => item.payable?.network === 'devnet')).toBe(true);
   });
 
   it('a 30490 that expires later gives Buy now', () => {
@@ -123,7 +130,7 @@ describe('a PayCore store as a catalog source on the server', () => {
       store.ownerSecret,
     );
     const catalog = buildStoreCatalog(
-      [...store.events, paidListingOf(store), later],
+      [...store.events, paidListingOf(store), later, paytoOf(store)],
       store.owner,
       store.assistantSecret,
       NOW,
@@ -178,6 +185,7 @@ describe('a PayCore store as a catalog source on the server', () => {
     const delegated = [
       ...store.events,
       paidListingOf(store),
+      paytoOf(store),
       finalizeEvent(
         buildConfigDelegation({ key: delegate, createdAt: NOW - 90 }),
         store.ownerSecret,
@@ -263,5 +271,23 @@ function paidListingOf(store: SyntheticStore): NostrEvent {
       createdAt: NOW - 50,
     }),
     store.catalogSecret,
+  );
+}
+
+/** The owner's payout list (10133) naming the devnet USDC coin: what a payable listing is paid in. */
+function paytoOf(store: SyntheticStore): NostrEvent {
+  return finalizeEvent(
+    {
+      kind: 10133,
+      created_at: NOW - 100,
+      tags: [
+        [
+          'accept',
+          'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1/token:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',
+        ],
+      ],
+      content: '',
+    },
+    store.ownerSecret,
   );
 }

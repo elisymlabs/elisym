@@ -2,23 +2,30 @@ import {
   D_TAG_RE,
   type CatalogItem,
   type CatalogItemInput,
+  type CatalogQuery,
   KIND_CATALOG_AUTH,
   KIND_POLICY,
+  type OwnerCatalogItems,
   type Policy,
   type StoreConfig,
+  authorityFollowUpFilters,
   configCandidates,
   delegateConfigFilters,
+  ownerAuthorityFilters,
+  ownerCatalogItems,
   parseCatalogItem,
   parsePolicy,
   readCatalogAuthority,
   readConfigDelegates,
+  readOwnerCatalog,
   storeConfigFilters,
 } from '@elisym/askr';
 import {
+  type CatalogWriters,
   KIND_DELETION,
   KIND_PRODUCT,
-  KIND_STORE_AUTH,
   MAX_FUTURE_SKEW_SECS,
+  catalogWriters,
   newestDeletion,
 } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
@@ -153,20 +160,43 @@ export interface AuthorityRead {
   newestAt: Map<string, number>;
   /** The PayCore store keys the owner signed a 30490 for, newest first (C7). */
   stores: PayCoreStoreAuth[];
+  /**
+   * The keys that write the owner catalog now (active 30497 and 30490 keys),
+   * or the refusal when the owner authorizes more than a reader reads.
+   */
+  writers: CatalogWriters;
+  /**
+   * The owner's authorizations, payout list, their deletions and the store
+   * profiles, as read: what `assertNotRevoked` checks a new 30497 against (D10).
+   */
+  events: NostrEvent[];
 }
 
-/** The owner's authorizations, signature checked (the shared reader does not check signatures). */
+/** `reader`'s reads, one filter at a time, as one query; only signature-checked events. */
+function catalogQueryOf(reader: RelayReader): CatalogQuery {
+  return async (filters) => {
+    const events: NostrEvent[] = [];
+    for (const filter of filters) {
+      events.push(...(await reader.query(filter)));
+    }
+    return events.filter((event) => verifyEvent(event));
+  };
+}
+
+/**
+ * The owner's authorizations, signature checked (the shared reader does not
+ * check signatures). Their deletions are read by chunked `#a`, never by an
+ * unfiltered kind 5 read a page cap could cut.
+ */
 export async function readAuthority(
   reader: RelayReader,
   owner: string,
   now: number = nowSecs(),
 ): Promise<AuthorityRead> {
-  const events = (
-    await reader.query({
-      kinds: [KIND_CATALOG_AUTH, KIND_STORE_AUTH, KIND_DELETION],
-      authors: [owner],
-    })
-  ).filter((event) => verifyEvent(event));
+  const query = catalogQueryOf(reader);
+  const ownerEvents = await query(ownerAuthorityFilters(owner));
+  const followUps = authorityFollowUpFilters(ownerEvents, owner);
+  const events = [...ownerEvents, ...(followUps.length === 0 ? [] : await query(followUps))];
   const newestAt = new Map<string, number>();
   for (const event of newestByD(events, KIND_CATALOG_AUTH, owner, now)) {
     const key = dOf(event);
@@ -178,7 +208,43 @@ export async function readAuthority(
     keys: readCatalogAuthority(events, owner, now),
     newestAt,
     stores: payCoreStoresOf(events, owner, now),
+    writers: catalogWriters(events, owner, now),
+    events,
   };
+}
+
+/**
+ * The owner catalog as the assistant and the widget read it (owner catalog,
+ * P1): per `d`, the newest version across every key the owner authorizes to
+ * write, payable through its selling store. `preferredStore` is the config's
+ * `catalogKey` (D1).
+ */
+export async function readOwnerCatalogItems(
+  reader: RelayReader,
+  owner: string,
+  now: number = nowSecs(),
+  preferredStore?: string,
+): Promise<OwnerCatalogItems> {
+  const read = await readOwnerCatalog(catalogQueryOf(reader), owner, { now });
+  if (!read.ok) {
+    return read;
+  }
+  return ownerCatalogItems(read.events, owner, now, preferredStore);
+}
+
+/**
+ * How many products in `currency` the owner catalog shows shoppers now, as
+ * the assistant counts them against the plan (hidden, deleted and other
+ * currencies left out); none when the owner authorizes too many writers.
+ */
+export async function countOwnerListed(
+  reader: RelayReader,
+  owner: string,
+  currency: string,
+  now: number = nowSecs(),
+): Promise<number> {
+  const catalog = await readOwnerCatalogItems(reader, owner, now);
+  return catalog.ok ? catalog.items.filter((item) => item.price.currency === currency).length : 0;
 }
 
 function isHidden(event: NostrEvent): boolean {
@@ -223,7 +289,7 @@ function listingsOf(events: readonly NostrEvent[], key: string, now: number): Ca
             ),
           }
         : event;
-      const item = parseCatalogItem(readable, { now, catalogKey: key });
+      const item = parseCatalogItem(readable, { now });
       return item === undefined ? [] : [inputOfListing(item, hidden)];
     });
 }
@@ -258,8 +324,9 @@ function listedIdsOf(events: readonly NostrEvent[], key: string, now: number): s
 }
 
 /**
- * How many products in `currency` a catalog key shows shoppers now (hidden and
- * deleted ones left out), read as the assistant reads them, from the Askr relay.
+ * How many products in `currency` one catalog key shows shoppers now (hidden
+ * and deleted ones left out). The assistant counts the whole owner catalog
+ * against the plan: see {@link countOwnerListed}.
  */
 export async function countListed(
   reader: RelayReader,
@@ -274,7 +341,7 @@ export async function countListed(
       return false;
     }
     // Only the store's currency counts against the plan: the assistant leaves the rest out.
-    return parseCatalogItem(event, { now, catalogKey: key })?.price.currency === currency;
+    return parseCatalogItem(event, { now })?.price.currency === currency;
   }).length;
 }
 

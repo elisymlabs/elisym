@@ -6,7 +6,8 @@
  */
 import type { ProductSource, StoreConfigInput, StorePrivateConfig } from '@elisym/askr';
 import type { NostrEvent } from 'nostr-tools';
-import { finalizeEvent } from 'nostr-tools/pure';
+import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
+import { AskrExit, EXIT } from './errors';
 import type { Askr } from './session';
 
 /** A store's settings as the CLI merges them: the previous config, then the flags given. */
@@ -57,6 +58,11 @@ export interface SignInput {
   config?: StoreConfigInput;
   /** The hosted authorization of server K to sign, or none when it is in force. */
   authorize?: { key: string; createdAt: number };
+  /**
+   * The owner's authorizations and their deletions as read (`readSigned`):
+   * a key the owner revoked is never authorized again (D10).
+   */
+  authorityEvents: readonly NostrEvent[];
 }
 
 /** The O-signed events to store: the 30496 (private part sealed to A) and the 30497. */
@@ -68,6 +74,17 @@ export function signSettings(input: SignInput): NostrEvent[] {
     );
   }
   if (input.authorize !== undefined) {
+    try {
+      input.askr.assertCatalogKeyNotRevoked(
+        input.authorityEvents,
+        getPublicKey(input.secretKey),
+        input.authorize.key,
+      );
+    } catch {
+      throw new AskrExit(EXIT.REFUSED, 'catalog_key_revoked', {
+        hint: 'you revoked the store catalog key, and a revoked key is never authorized again: rotate it to a new key in the Askr admin',
+      });
+    }
     events.push(
       finalizeEvent(
         input.askr.buildCatalogAuth({

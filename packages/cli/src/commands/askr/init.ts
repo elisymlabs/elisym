@@ -602,6 +602,7 @@ export async function runInit(session: Session, options: InitOptions): Promise<C
   const events: NostrEvent[] = signSettings({
     askr: session.askr,
     secretKey: key.secretKey,
+    authorityEvents: signed.authorityEvents,
     ...(configChanged
       ? {
           config: configInputOf(

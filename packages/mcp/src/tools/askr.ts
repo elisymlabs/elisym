@@ -8,7 +8,8 @@
 import {
   ASKR_RELAYS,
   CatalogItemFieldsSchema,
-  type SyncDiff,
+  NOT_AUTHORIZED_MESSAGE,
+  type SyncOutcome,
   type SyncRelayClient,
   configCandidates,
   connectSyncClient,
@@ -34,7 +35,7 @@ import { defineTool, errorResult, textResult } from './types.js';
 const MAX_PRODUCTS_PER_CALL = 200;
 
 /** `syncCatalog`'s refusal when the owner has not authorized the key (exactly; a relay's own refusal reads otherwise). */
-const NOT_AUTHORIZED = 'This key is not authorized as a catalog key by the store owner';
+const NOT_AUTHORIZED = NOT_AUTHORIZED_MESSAGE;
 
 const NO_KEY =
   'This agent has no Askr catalog key. Run `elisym askr-key <agent> --store <owner npub>` in a ' +
@@ -118,8 +119,11 @@ function messageOf(error: unknown): string {
 
 /**
  * Why visitors would not see what this key writes, or undefined when they
- * would: the store's config (30496, signed by the owner or an active config
- * delegate, 1.3) names the key its products (or policies) are read from.
+ * would. Products: the store needs a config (30496, signed by the owner or an
+ * active config delegate, 1.3); which key it names does not matter, since a
+ * reader takes every key the owner authorizes to write its catalog (the
+ * owner catalog), and the write itself checked this key is one. Policies: the
+ * config must name this key its policy key.
  */
 export async function configWarning(
   client: SyncRelayClient,
@@ -141,9 +145,8 @@ export async function configWarning(
   if (config === undefined) {
     return 'The store has no published config yet: visitors see nothing until the owner finishes onboarding in the Askr admin.';
   }
-  const named = role === 'products' ? config.catalogKey : config.policyKey;
-  if (named !== key) {
-    return `The store config reads its ${role} from another key: visitors will not see these ${role} until the owner names this catalog key as the store's ${role === 'products' ? 'product source' : 'policy key'} in the Askr admin.`;
+  if (role === 'policies' && config.policyKey !== key) {
+    return "The store config reads its policies from another key: visitors will not see these policies until the owner names this catalog key as the store's policy key in the Askr admin.";
   }
   return undefined;
 }
@@ -158,7 +161,7 @@ async function queryAll(
 
 function diffText(
   store: string,
-  diff: SyncDiff,
+  diff: SyncOutcome,
   dryRun: boolean,
   warning: string | undefined,
 ): string {
@@ -170,6 +173,31 @@ function diffText(
       updated: diff.updated,
       hidden: diff.hidden,
       unchanged: diff.unchanged,
+      ...(diff.foreign === undefined
+        ? {}
+        : {
+            edited_elsewhere: diff.foreign,
+            edited_elsewhere_note:
+              'Another writer of the store (such as its PayCore store) changed these after this key: they were left as they are. Send a changed product to replace that version.',
+          }),
+      ...(diff.pending === undefined
+        ? {}
+        : {
+            pending: diff.pending.map((entry) => ({
+              id: entry.d,
+              by: nip19.npubEncode(entry.key),
+              dated: entry.createdAt,
+              note: `a pending ${entry.kind} by ${nip19.npubEncode(entry.key)} dated ${entry.createdAt} will replace this`,
+            })),
+          }),
+      ...(diff.mirrorShortfalls === undefined
+        ? {}
+        : {
+            mirror_shortfalls: diff.mirrorShortfalls.map((entry) => ({
+              relay: entry.relay,
+              events: entry.events,
+            })),
+          }),
       ...(warning === undefined ? {} : { warning }),
     },
     null,

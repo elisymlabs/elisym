@@ -1,4 +1,5 @@
 import {
+  type PaytoAsset,
   buildStoreAuthEvent,
   buildStoreRevocationEvent,
   buildProductEvent,
@@ -12,7 +13,7 @@ import {
   readCatalogAuthority,
   readPayableKeys,
 } from '../src/events/catalog-auth';
-import { parseCatalogItem } from '../src/events/catalog-item';
+import { buildCatalogItemEvent, parseCatalogItem } from '../src/events/catalog-item';
 import { ASKR_RELAYS, KIND_CATALOG_AUTH, PAYABLE_CHAIN_NETWORKS } from '../src/index';
 import { NOW, sign, testKey } from './fixtures';
 
@@ -49,83 +50,119 @@ function storeAuth(createdAt = NOW - 100, expiresAt?: number) {
   );
 }
 
+const DEVNET_COIN: PaytoAsset = { caip19: DEVNET_USDC, network: 'devnet' };
+const MAINNET_COIN: PaytoAsset = { caip19: MAINNET_USDC, network: 'mainnet' };
+
 describe('PayCore listings in an Askr catalog', () => {
   const devnetListing = sign(listing([DEVNET_USDC]), store);
+  const seller = testKey();
 
-  it('keeps a listing with accept tags by the configured catalog key, without payable when no 30490 is active', () => {
-    const item = parseCatalogItem(devnetListing, { now: NOW, catalogKey: store.pubkey });
+  it('keeps a listing with accept tags, whoever wrote it (no author rule)', () => {
+    const item = parseCatalogItem(devnetListing, { now: NOW });
     expect(item?.title).toBe('Course');
     expect(item?.payable).toBeUndefined();
-    const empty = parseCatalogItem(devnetListing, {
-      now: NOW,
-      catalogKey: store.pubkey,
-      payableKeys: new Set(),
-    });
-    expect(empty).toBeDefined();
-    expect(empty?.payable).toBeUndefined();
+    expect(item?.address).toBe(`30402:${store.pubkey}:course`);
   });
 
-  it('drops a listing with accept tags by any other author, and without a catalog key', () => {
-    expect(parseCatalogItem(devnetListing, { now: NOW, catalogKey: other.pubkey })).toBeUndefined();
-    expect(parseCatalogItem(devnetListing, { now: NOW })).toBeUndefined();
-    // payableKeys alone never admits a listing.
-    expect(
-      parseCatalogItem(devnetListing, { now: NOW, payableKeys: new Set([store.pubkey]) }),
-    ).toBeUndefined();
-  });
-
-  it('marks it payable with its naddr and network when its author is a payable key', () => {
+  it('is payable through the selling store in the owner coins, and names the store in its address', () => {
     const item = parseCatalogItem(devnetListing, {
       now: NOW,
-      catalogKey: store.pubkey,
-      payableKeys: new Set([store.pubkey]),
+      sellingStore: seller.pubkey,
+      assets: [DEVNET_COIN],
     });
     expect(item?.payable?.network).toBe('devnet');
+    expect(item?.address).toBe(`30402:${seller.pubkey}:course`);
     const pointer = decodeProductNaddr(item?.payable?.naddr ?? '');
-    expect(pointer).toEqual({ storePubkey: store.pubkey, d: 'course', relays: [...ASKR_RELAYS] });
+    expect(pointer).toEqual({ storePubkey: seller.pubkey, d: 'course', relays: [...ASKR_RELAYS] });
     const mainnet = parseCatalogItem(sign(listing([MAINNET_USDC]), store), {
       now: NOW,
-      catalogKey: store.pubkey,
-      payableKeys: new Set([store.pubkey]),
+      sellingStore: seller.pubkey,
+      assets: [MAINNET_COIN],
     });
     expect(mainnet?.payable?.network).toBe('mainnet');
   });
 
-  it('a listing without accept is never payable', () => {
-    const plain = sign(
-      {
-        kind: 30402,
-        created_at: NOW - 10,
-        content: '',
-        tags: [...listing([DEVNET_USDC]).tags].filter((tag) => tag[0] !== 'accept'),
-      },
-      store,
-    );
-    const item = parseCatalogItem(plain, {
+  it('with no selling store, a store key sells its own listing, nothing else', () => {
+    const own = parseCatalogItem(devnetListing, {
       now: NOW,
-      catalogKey: store.pubkey,
-      payableKeys: new Set([store.pubkey]),
+      storeKeys: new Set([store.pubkey]),
+      assets: [DEVNET_COIN],
     });
-    expect(item).toBeDefined();
-    expect(item?.payable).toBeUndefined();
+    expect(decodeProductNaddr(own?.payable?.naddr ?? '')?.storePubkey).toBe(store.pubkey);
+    const foreign = parseCatalogItem(sign(listing([]), other), {
+      now: NOW,
+      storeKeys: new Set([store.pubkey]),
+      assets: [DEVNET_COIN],
+    });
+    expect(foreign).toBeDefined();
+    expect(foreign?.payable).toBeUndefined();
   });
 
-  it('mixed networks or an unknown chain leave the listing shown but not payable', () => {
-    const options = { now: NOW, catalogKey: store.pubkey, payableKeys: new Set([store.pubkey]) };
-    const mixed = parseCatalogItem(sign(listing([DEVNET_USDC, MAINNET_USDC]), store), options);
+  it('a listing without accept is paid in every owner coin on one network', () => {
+    const plain = sign(listing([]), other);
+    const item = parseCatalogItem(plain, {
+      now: NOW,
+      sellingStore: seller.pubkey,
+      assets: [DEVNET_COIN],
+    });
+    expect(item?.payable?.network).toBe('devnet');
+    const none = parseCatalogItem(plain, { now: NOW, sellingStore: seller.pubkey, assets: [] });
+    expect(none).toBeDefined();
+    expect(none?.payable).toBeUndefined();
+  });
+
+  it('mixed networks, or accept naming no owner coin, leave the listing shown but not payable', () => {
+    const options = { now: NOW, sellingStore: seller.pubkey, assets: [DEVNET_COIN, MAINNET_COIN] };
+    const mixed = parseCatalogItem(sign(listing([]), store), options);
     expect(mixed).toBeDefined();
     expect(mixed?.payable).toBeUndefined();
-    const template = listing([DEVNET_USDC]);
-    const unknown = sign(
-      {
-        ...template,
-        tags: [...template.tags, ['accept', 'cosmos:cosmoshub-4/token:uatom']],
-      },
-      store,
+    const cut = parseCatalogItem(sign(listing([MAINNET_USDC]), store), options);
+    expect(cut?.payable?.network).toBe('mainnet');
+    const unknown = parseCatalogItem(sign(listing([DEVNET_USDC]), store), {
+      ...options,
+      assets: [MAINNET_COIN],
+    });
+    expect(unknown).toBeDefined();
+    expect(unknown?.payable).toBeUndefined();
+  });
+
+  it('variants, a subscription or a non-USD price are not payable', () => {
+    const options = { now: NOW, sellingStore: seller.pubkey, assets: [DEVNET_COIN] };
+    const variants = sign(
+      buildCatalogItemEvent({
+        d: 'tee',
+        title: 'Tee',
+        price: { amount: '10', currency: 'USD' },
+        options: [{ name: 'size', values: ['S', 'M'] }],
+        variants: [
+          { id: 's', price: '10', available: true, values: ['S'] },
+          { id: 'm', price: '10', available: true, values: ['M'] },
+        ],
+        createdAt: NOW - 10,
+      }),
+      other,
     );
-    const read = parseCatalogItem(unknown, options);
-    expect(read).toBeDefined();
-    expect(read?.payable).toBeUndefined();
+    expect(parseCatalogItem(variants, options)?.payable).toBeUndefined();
+    const monthly = sign(
+      buildCatalogItemEvent({
+        d: 'club',
+        title: 'Club',
+        price: { amount: '10', currency: 'USD', frequency: 'month' },
+        createdAt: NOW - 10,
+      }),
+      other,
+    );
+    expect(parseCatalogItem(monthly, options)?.payable).toBeUndefined();
+    const euro = sign(
+      buildCatalogItemEvent({
+        d: 'eu',
+        title: 'EU',
+        price: { amount: '10', currency: 'EUR' },
+        createdAt: NOW - 10,
+      }),
+      other,
+    );
+    expect(parseCatalogItem(euro, options)?.payable).toBeUndefined();
   });
 });
 

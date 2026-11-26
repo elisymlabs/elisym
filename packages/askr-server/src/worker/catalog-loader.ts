@@ -1,4 +1,4 @@
-import { delegateConfigFilters, readConfigDelegates } from '@elisym/askr';
+import { authorityFollowUpFilters, delegateConfigFilters, readConfigDelegates } from '@elisym/askr';
 import type { StoreCatalog } from '@elisym/askr-agent';
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { CONNECTION_TIMEOUT_MS, STABLE_CONNECTION_MS } from '../constants';
@@ -14,6 +14,7 @@ import {
   keyFilters,
   ownerFilters,
   storeConfig,
+  writersOf,
 } from './catalog';
 
 export interface CatalogLoaderDeps {
@@ -51,6 +52,11 @@ export class CatalogLoader {
    * first config, which is what makes such a store servable.
    */
   private readonly delegates = new Map<string, readonly string[]>();
+  /**
+   * Each store's catalog writers as its last reload read them (owner catalog):
+   * the live REQ must see a writer's new listing, deletion or profile.
+   */
+  private readonly writers = new Map<string, readonly string[]>();
   private readonly dirty = new Set<string>();
   /** Paces reload retries; reset by a reload that succeeded. */
   private readonly backoff = new Backoff();
@@ -117,6 +123,7 @@ export class CatalogLoader {
     this.catalogs.delete(owner);
     this.unservable.delete(owner);
     this.delegates.delete(owner);
+    this.writers.delete(owner);
   }
 
   private async pump(): Promise<void> {
@@ -171,23 +178,36 @@ export class CatalogLoader {
       return false;
     }
     const delegates = readConfigDelegates(ownerOnly, store.owner, now);
-    const delegateEvents =
-      delegates.length === 0 ? [] : await this.readAll(delegateConfigFilters(delegates));
-    if (!delegateEvents) {
+    // Delegates' configs, and the authorities' deletions by chunked `#a` with the store profiles.
+    const secondFilters = [
+      ...(delegates.length === 0 ? [] : delegateConfigFilters(delegates)),
+      ...authorityFollowUpFilters(ownerOnly, store.owner),
+    ];
+    const secondEvents = secondFilters.length === 0 ? [] : await this.readAll(secondFilters);
+    if (!secondEvents) {
       return false;
     }
-    const ownerEvents = [...ownerOnly, ...delegateEvents];
+    const ownerEvents = [...ownerOnly, ...secondEvents];
     this.noteDelegates(store.owner, delegates);
     const config = storeConfig(ownerEvents, store.owner, now);
     if (!config) {
+      this.noteWriters(store.owner, []);
       this.settle(store.owner, undefined);
       return true;
     }
-    const keyEvents = await this.readAll(keyFilters(config.catalogKey, config.policyKey));
+    const writers = writersOf(ownerEvents, store.owner, now);
+    if (!writers.ok) {
+      this.deps.log(
+        `store ${store.owner}: ${writers.count} catalog writers, more than a reader reads: no products served`,
+      );
+    }
+    const writerSet = writers.ok ? writers.writers : new Set<string>();
+    this.noteWriters(store.owner, [...writerSet]);
+    const keyEvents = await this.readAll(keyFilters(writerSet, config.policyKey));
     if (!keyEvents) {
       return false;
     }
-    const deletions = deletionFilters(keyEvents, config.catalogKey, config.policyKey);
+    const deletions = deletionFilters(keyEvents, writerSet, config.policyKey);
     const deletionEvents = deletions.length === 0 ? [] : await this.readAll(deletions);
     if (!deletionEvents) {
       return false;
@@ -239,6 +259,14 @@ export class CatalogLoader {
     }
   }
 
+  private noteWriters(owner: string, writers: readonly string[]): void {
+    if (writers.length === 0) {
+      this.writers.delete(owner);
+    } else {
+      this.writers.set(owner, writers);
+    }
+  }
+
   /** Read in full, and nothing to serve (3). */
   isUnservable(owner: string): boolean {
     return this.unservable.has(owner);
@@ -246,7 +274,7 @@ export class CatalogLoader {
 
   /**
    * Author to owners for every leased store: the owner, its active config
-   * delegates, and the keys its cached config names.
+   * delegates, its catalog writers, and the keys its cached config names.
    */
   private authors(): Map<string, Set<string>> {
     const authors = new Map<string, Set<string>>();
@@ -259,6 +287,9 @@ export class CatalogLoader {
       add(store.owner, store.owner);
       for (const delegate of this.delegates.get(store.owner) ?? []) {
         add(delegate, store.owner);
+      }
+      for (const writer of this.writers.get(store.owner) ?? []) {
+        add(writer, store.owner);
       }
       const config = this.catalogs.get(store.owner)?.config;
       if (config) {

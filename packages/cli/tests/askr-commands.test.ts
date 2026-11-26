@@ -1097,8 +1097,9 @@ describe('askr status', () => {
     const setup = await activeStore();
     setup.fake.seedProducts([product('a'), product('b', { visibility: 'hidden' })]);
     const outcome = await setup.run({ command: 'status', options: { probe: true } }, ['status']);
+    // The owner catalog's count, the plan's: a hidden product is no longer listed in it.
     expect(outcome.output).toMatchObject({
-      products: { listed: 2, visible: 1 },
+      products: { listed: 1, visible: 1 },
       probe: { origin: ORIGIN, result: 'ok' },
       usage: { conversations: 2, todaySpentUsd: '0.1', monthSpentUsd: '1.5' },
       connector: null,

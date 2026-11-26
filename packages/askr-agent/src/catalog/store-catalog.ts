@@ -27,8 +27,8 @@ export function availabilityOf(item: CatalogItem): Availability {
 }
 
 /**
- * Whether the product's card offers Buy: a PayCore listing the owner
- * authorizes now (`payable`), on sale (C5). The page must also load the
+ * Whether the product's card offers Buy: a listing PayCore can sell through
+ * a store of the owner (`payable`, `isPayableListing`), on sale (C5). The page must also load the
  * checkout, which the agent cannot see.
  */
 export function hasBuyButton(item: CatalogItem): boolean {

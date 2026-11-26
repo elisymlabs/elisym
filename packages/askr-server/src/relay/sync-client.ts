@@ -1,4 +1,5 @@
 import type { SyncRelayClient } from '@elisym/askr';
+import type { NostrEvent } from 'nostr-tools';
 import { CONNECTION_TIMEOUT_MS } from '../constants';
 import type { ServerPool } from './pool';
 import { publishToRelay } from './publish';
@@ -12,9 +13,31 @@ import { readAllPages } from './read-all';
 export function poolSyncClient(
   pool: Pick<ServerPool, 'ensureRelay'>,
   relayUrl: string,
-  options: { pageTimeoutMs?: number } = {},
+  options: {
+    pageTimeoutMs?: number;
+    /**
+     * Offer relays a catalog event is copied to once `relayUrl` took it
+     * (owner catalog): through the pool, each publish counting only on the
+     * relay's OK. None: events reach `relayUrl` only.
+     */
+    mirrorRelays?: readonly string[];
+  } = {},
 ): SyncRelayClient {
+  const mirrorRelays = (options.mirrorRelays ?? []).filter((relay) => relay !== relayUrl);
   return {
+    ...(mirrorRelays.length === 0
+      ? {}
+      : {
+          mirror: {
+            relays: mirrorRelays,
+            async publish(relay: string, event: NostrEvent) {
+              const outcome = await publishToRelay(pool, relay, event);
+              if (outcome.status !== 'accepted') {
+                throw new Error(`${relay} did not accept ${event.id}: ${outcome.reason}`);
+              }
+            },
+          },
+        }),
     async query(_relays, filter) {
       const read = await readAllPages(pool, relayUrl, [filter], {
         connectionTimeoutMs: CONNECTION_TIMEOUT_MS,

@@ -11,16 +11,18 @@ import {
   PolicyInputSchema,
   SHOPIFY_POLICY_SLUGS,
   type SyncDiff,
+  type SyncOutcome,
   type StoreConfig,
   type SyncRelayClient,
   decryptPrivateConfig,
   parseConfig,
   removePolicy,
+  readOwnerCatalog,
   setPolicy,
   syncCatalog,
 } from '@elisym/askr';
-import { HEX_PUBKEY_RE, KIND_PRODUCT } from '@elisym/commerce';
-import type { NostrEvent } from 'nostr-tools';
+import { HEX_PUBKEY_RE, ownerCatalog } from '@elisym/commerce';
+import type { Filter, NostrEvent } from 'nostr-tools';
 import { decode } from 'nostr-tools/nip19';
 import { verifyEvent } from 'nostr-tools/pure';
 import * as z from 'zod';
@@ -125,39 +127,65 @@ const CatalogRequestSchema = z.object({
   hide: z.array(z.string().regex(D_TAG_RE)).max(MAX_HIDE).optional(),
 });
 
+/** The owner catalog's products, as a catalog request is counted against the plan (D8). */
+interface OwnerCatalogCount {
+  /** Every `d` the owner catalog lists now, whichever writer's version it took. */
+  listed: Set<string>;
+  /** Those whose word is another writer's (a PayCore store, an agent key): a replace leaves them (D6). */
+  foreign: Set<string>;
+}
+
 /**
- * Every product ID K lists on the relay, hidden ones included (a replace
- * counts hidden products too): a valid `d` whose newest signed version,
- * however dated, is not deleted (NIP-09) at or after it. The admin reads the
- * same IDs (`readCatalog`) and removes the ones its draft does not hold.
+ * The owner catalog as the plan cap counts it: per `d`, the newest version
+ * across every key the owner authorizes to write it (owner catalog), listed
+ * now. A replace counts its items plus the products another writer's version
+ * holds, which it never hides; an upsert counts what is listed, changed as asked.
  */
-async function listedOnRelay(client: SyncRelayClient, key: string): Promise<Set<string>> {
-  const events = await client.query(ASKR_RELAYS, {
-    kinds: [KIND_PRODUCT, KIND_DELETION],
-    authors: [key],
-  });
-  const genuine = events.filter((event) => event.pubkey === key && verifyEvent(event));
-  const newest = new Map<string, number>();
-  for (const event of genuine) {
-    const d = event.tags.find((tag) => tag[0] === 'd')?.[1];
-    if (event.kind === KIND_PRODUCT && d !== undefined && D_TAG_RE.test(d)) {
-      newest.set(d, Math.max(newest.get(d) ?? -1, event.created_at));
+async function ownerCatalogCount(
+  client: SyncRelayClient,
+  owner: string,
+  serverKey: string,
+  now: number,
+): Promise<OwnerCatalogCount | { refusal: 'too_many_writers'; count: number }> {
+  const query = async (filters: Filter[]): Promise<NostrEvent[]> => {
+    const events: NostrEvent[] = [];
+    for (const filter of filters) {
+      events.push(...(await client.query(ASKR_RELAYS, filter)));
     }
+    return events;
+  };
+  const read = await readOwnerCatalog(query, owner, { now });
+  if (!read.ok) {
+    return { refusal: read.refusal, count: read.count };
   }
-  const deletedAt = new Map<string, number>();
-  const prefix = `${KIND_PRODUCT}:${key}:`;
-  for (const event of genuine) {
-    if (event.kind !== KIND_DELETION) {
+  const listings = ownerCatalog(read.events, read.writers.writers, now);
+  const listed = new Set<string>();
+  const foreign = new Set<string>();
+  for (const [d, listing] of listings) {
+    if (listing.status !== 'listed') {
       continue;
     }
-    for (const tag of event.tags) {
-      if (tag[0] === 'a' && tag[1]?.startsWith(prefix)) {
-        const d = tag[1].slice(prefix.length);
-        deletedAt.set(d, Math.max(deletedAt.get(d) ?? -1, event.created_at));
-      }
+    listed.add(d);
+    if (listing.author !== serverKey) {
+      foreign.add(d);
     }
   }
-  return new Set([...newest].flatMap(([d, at]) => ((deletedAt.get(d) ?? -1) >= at ? [] : [d])));
+  return { listed, foreign };
+}
+
+/** What a sync left or could not copy (owner catalog), in the log beside its outcome. */
+function notesLine(owner: string, outcome: SyncOutcome): string | undefined {
+  const parts: string[] = [];
+  if (outcome.foreign !== undefined && outcome.foreign.length > 0) {
+    parts.push(`${outcome.foreign.length} product(s) edited by another writer left as they are`);
+  }
+  if (outcome.pending !== undefined && outcome.pending.length > 0) {
+    parts.push(`${outcome.pending.length} pending foreign version(s) will replace edits`);
+  }
+  for (const shortfall of outcome.mirrorShortfalls ?? []) {
+    parts.push(`${shortfall.relay} missed ${shortfall.events} event(s): ${shortfall.error}`);
+  }
+  return parts.length === 0 ? undefined : `catalog sync of ${owner}: ${parts.join('; ')}`;
 }
 
 const PolicyRequestSchema = z.object({ title: z.string(), body: z.string() });
@@ -632,23 +660,35 @@ export function createAdminApi(
     if (store.tier === undefined) {
       return undefined;
     }
-    let total = items.length;
-    if (change.mode === 'upsert') {
-      let listed: Set<string>;
-      try {
-        listed = await listedOnRelay(deps.syncClient, store.catalogKey);
-      } catch (error) {
-        return json({ error: 'sync_refused', message: errorText(error) }, 409);
-      }
-      for (const d of change.hide ?? []) {
-        listed.delete(d);
-      }
-      for (const item of items) {
-        listed.add(item.d);
-      }
-      total = listed.size;
+    let counted: Awaited<ReturnType<typeof ownerCatalogCount>>;
+    try {
+      counted = await ownerCatalogCount(deps.syncClient, store.owner, store.catalogKey, now());
+    } catch (error) {
+      return json({ error: 'sync_refused', message: errorText(error) }, 409);
     }
-    return total > store.tier.maxProducts
+    if ('refusal' in counted) {
+      return json(
+        {
+          error: 'sync_refused',
+          message: `The owner authorizes ${counted.count} catalog writers, more than a reader reads: revoke some first`,
+        },
+        409,
+      );
+    }
+    const total = new Set(items.map((item) => item.d));
+    if (change.mode === 'upsert') {
+      const hidden = new Set(change.hide ?? []);
+      for (const d of counted.listed) {
+        if (!hidden.has(d)) {
+          total.add(d);
+        }
+      }
+    } else {
+      for (const d of counted.foreign) {
+        total.add(d);
+      }
+    }
+    return total.size > store.tier.maxProducts
       ? json({ error: 'too_many_products', max: store.tier.maxProducts }, 400)
       : undefined;
   };
@@ -691,7 +731,13 @@ export function createAdminApi(
     await deps.directory.startCatalogSync(store.owner, holder, syncId, diff, now());
     void syncCatalog(options)
       .then(
-        (done) => release({ state: 'done', diff: done }),
+        (done) => {
+          const notes = notesLine(store.owner, done);
+          if (notes !== undefined) {
+            log(notes);
+          }
+          return release({ state: 'done', diff: done });
+        },
         (error: unknown) => release({ state: 'failed', diff, error: errorText(error) }),
       )
       .catch((error: unknown) => log(`catalog sync status not saved: ${errorText(error)}`));

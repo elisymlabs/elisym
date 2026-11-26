@@ -1,13 +1,14 @@
 import {
   type CatalogItem,
   type StoreConfig,
+  catalogContext,
+  catalogItemOf,
   parseAddress,
-  parseCatalogItem,
-  readCatalogAuthority,
-  readPayableKeys,
+  writerDeletionFilters,
+  writerListingsFilters,
 } from '@elisym/askr';
 import type { Component } from '@elisym/askr/chat';
-import { KIND_DELETION, isEventShaped, newestDeletion, newestSigned } from '@elisym/commerce';
+import { catalogWriters, isEventShaped, ownerListing } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import {
   CARD_CACHE_PREFIX,
@@ -35,35 +36,26 @@ export function componentAddresses(components: readonly Component[]): string[] {
   return [...new Set(addresses)];
 }
 
-/**
- * Whether `author` is the store's product key right now: the config's
- * `catalog-key`, an authorized catalog key per `readCatalogAuthority`.
- */
-export function isProductAuthor(
-  author: string,
-  config: Pick<StoreConfig, 'owner' | 'catalogKey'>,
-  authorityEvents: readonly NostrEvent[],
-  now: number,
-): boolean {
-  if (author !== config.catalogKey) {
-    return false;
-  }
-  return readCatalogAuthority(authorityEvents, config.owner, now).has(author);
-}
-
 interface CachedCard {
   /** When it was fetched, unix seconds. */
   at: number;
-  /** The listing as fetched, or null for an address confirmed missing or deleted. */
+  /**
+   * The owner catalog's winning version of the `d` as fetched, or null for a
+   * `d` no writer lists (missing, deleted or hidden).
+   */
   event: NostrEvent | null;
 }
 
-/** Resolved listings in sessionStorage (4.3), re-read through the same parser on every use. */
+/**
+ * Resolved listings in sessionStorage (4.3), keyed by the owner and `d` (one
+ * owner catalog, whichever writer an address names), re-read through the same
+ * parser on every use.
+ */
 export class CardCache {
   constructor(private readonly storage: KeyValueStorage | undefined) {}
 
-  get(address: string, now: number): CachedCard | undefined {
-    const raw = readItem(this.storage, `${CARD_CACHE_PREFIX}${address}`);
+  get(owner: string, d: string, now: number): CachedCard | undefined {
+    const raw = readItem(this.storage, `${CARD_CACHE_PREFIX}${owner}:${d}`);
     if (raw === undefined) {
       return undefined;
     }
@@ -86,13 +78,14 @@ export class CardCache {
     }
   }
 
-  set(address: string, card: CachedCard): void {
-    writeItem(this.storage, `${CARD_CACHE_PREFIX}${address}`, JSON.stringify(card));
+  set(owner: string, d: string, card: CachedCard): void {
+    writeItem(this.storage, `${CARD_CACHE_PREFIX}${owner}:${d}`, JSON.stringify(card));
   }
 }
 
 export interface ResolveCardsOptions {
   config: StoreConfig;
+  /** `StoreData.authorityEvents`: what the writers, the selling store and the coins are read from. */
   authorityEvents: readonly NostrEvent[];
   query: RelayQuery;
   cache: CardCache;
@@ -100,78 +93,72 @@ export interface ResolveCardsOptions {
   now: number;
 }
 
-/** The newest listing at `address` that no later NIP-09 deletion of its author removed. */
-function liveListing(
-  events: readonly NostrEvent[],
-  author: string,
-  d: string,
-  address: string,
-  now: number,
-): NostrEvent | null {
-  const listing = newestSigned(events, KIND_PRODUCT, author, now, d);
-  if (!listing) {
-    return null;
-  }
-  // Dated past the clock skew, a deletion counts no more than a listing would: the same rule as
-  // the assistant's server and the admin, so all three read a deletion alike.
-  const deletion = newestDeletion(events, address, author, now);
-  return deletion && deletion.created_at >= listing.created_at ? null : listing;
-}
-
 /**
  * Resolve an answer's addresses into cards (4.3): never from message text,
- * always from the widget's own fetch of the catalog. At most 50 distinct
- * addresses per answer; an author that is not the store's current product key
- * is dropped without a fetch; one batched REQ (listings by `authors` + `#d`, plus
- * the kind 5 deletions naming those addresses) covers the rest. Deleted,
- * expired, hidden, unknown-visibility and unresolvable listings are absent
- * from the result.
+ * always from the widget's own fetch of the owner catalog. At most 50
+ * distinct addresses per answer; an address is resolved by the owner and its
+ * `d`, and only when it names a key that writes the owner's catalog now
+ * (anything else is dropped without a fetch). One batched REQ (the writers'
+ * listings by `#d`, plus their kind 5 deletions naming those `d`s) covers the
+ * `d`s not cached; per `d` the newest version across the writers wins.
+ * Removed, expired, hidden, unknown-visibility and unresolvable listings are
+ * absent from the result, which is keyed by the addresses asked for.
  */
 export async function resolveCards(
   addresses: readonly string[],
   options: ResolveCardsOptions,
 ): Promise<Map<string, CatalogItem>> {
   const { config, now } = options;
+  const { owner } = config;
+  const writers = catalogWriters(options.authorityEvents, owner, now);
+  if (!writers.ok) {
+    return new Map();
+  }
   const budgeted = [...new Set(addresses)].slice(0, MAX_CARD_ADDRESSES);
-  const wanted = budgeted.filter((address) => {
+  const wanted = new Map<string, string>();
+  for (const address of budgeted) {
     const parsed = parseAddress(address);
-    return (
+    if (
       parsed !== undefined &&
       parsed.kind === KIND_PRODUCT &&
-      isProductAuthor(parsed.author, config, options.authorityEvents, now)
-    );
-  });
-  const listings = new Map<string, NostrEvent | null>();
+      writers.writers.has(parsed.author)
+    ) {
+      wanted.set(address, parsed.d);
+    }
+  }
+  const winners = new Map<string, NostrEvent | null>();
   const missing: string[] = [];
-  for (const address of wanted) {
-    const cached = options.cache.get(address, now);
-    if (cached) {
-      listings.set(address, cached.event);
+  for (const d of new Set(wanted.values())) {
+    const cached = options.cache.get(owner, d, now);
+    // A cached version by a key that no longer writes the catalog is read again.
+    if (cached && (cached.event === null || writers.writers.has(cached.event.pubkey))) {
+      winners.set(d, cached.event);
     } else {
-      missing.push(address);
+      missing.push(d);
     }
   }
   if (missing.length > 0) {
-    const ds = missing.map((address) => parseAddress(address)?.d ?? '');
     const events = await options.query([
-      { kinds: [KIND_PRODUCT], authors: [config.catalogKey], '#d': ds },
-      { kinds: [KIND_DELETION], authors: [config.catalogKey], '#a': missing },
+      ...writerListingsFilters(writers.writers, missing),
+      ...writerDeletionFilters(writers.writers, missing),
     ]);
-    missing.forEach((address, index) => {
-      const listing = liveListing(events, config.catalogKey, ds[index] ?? '', address, now);
-      listings.set(address, listing);
-      options.cache.set(address, { at: now, event: listing });
-    });
+    for (const d of missing) {
+      const word = ownerListing(events, writers.writers, d, now);
+      const winner = word?.status === 'listed' ? word.event : null;
+      winners.set(d, winner);
+      options.cache.set(owner, d, { at: now, event: winner });
+    }
   }
+  const context = catalogContext(options.authorityEvents, owner, writers, now, config.catalogKey);
   const cards = new Map<string, CatalogItem>();
-  // Buy only while the owner's PayCore authorization (30490) for the key is live; the products
-  // themselves show either way.
-  const payableKeys = readPayableKeys(options.authorityEvents, config.owner, now);
-  for (const [address, listing] of listings) {
-    const item = listing
-      ? parseCatalogItem(listing, { now, catalogKey: config.catalogKey, payableKeys })
-      : undefined;
-    if (item && item.address === address) {
+  for (const [address, d] of wanted) {
+    const winner = winners.get(d);
+    if (!winner) {
+      continue;
+    }
+    // The winner was signature checked when it won; a cached copy is re-read by the same rules.
+    const item = catalogItemOf(ownerListing([winner], writers.writers, d, now), context);
+    if (item && item.d === d) {
       cards.set(address, item);
     }
   }

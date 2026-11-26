@@ -6,7 +6,7 @@
  */
 import type * as AskrModule from '@elisym/askr';
 import type { StoreConfig, StorePrivateConfig } from '@elisym/askr';
-import type { NostrEvent } from 'nostr-tools';
+import type { Filter, NostrEvent } from 'nostr-tools';
 import * as nip44 from 'nostr-tools/nip44';
 import { verifyEvent } from 'nostr-tools/pure';
 import { MAX_AHEAD_SECS } from './constants';
@@ -16,6 +16,7 @@ import type { StoredEventsView } from './types';
 
 const KIND_DELETION = 5;
 const KIND_PRODUCT = 30402;
+const KIND_STORE_AUTH = 30490;
 
 function isEventShaped(value: unknown): value is NostrEvent {
   if (typeof value !== 'object' || value === null) {
@@ -116,6 +117,11 @@ export interface SignedSettings {
   authorized: Set<string>;
   /** The newest 30497 date per key: a new one for that key is dated after it. */
   authNewestAt: Map<string, number>;
+  /**
+   * The owner's genuine authorizations and deletions, however dated: what a
+   * new 30497 is checked against (`assertNotRevoked`, D10).
+   */
+  authorityEvents: NostrEvent[];
 }
 
 /** O's config and authorizations, from the relay and the stored events (init step 4). */
@@ -126,10 +132,22 @@ export async function readSigned(
 ): Promise<SignedSettings> {
   const { askr } = session;
   const now = session.nowSecs();
-  const relayEvents = await session.relayQuery({
-    kinds: [askr.KIND_CONFIG, askr.KIND_CATALOG_AUTH, askr.KIND_CONFIG_DELEGATION, KIND_DELETION],
+  const ownerRead = await session.relayQuery({
+    kinds: [
+      askr.KIND_CONFIG,
+      askr.KIND_CATALOG_AUTH,
+      KIND_STORE_AUTH,
+      askr.KIND_CONFIG_DELEGATION,
+      KIND_DELETION,
+    ],
     authors: [owner],
   });
+  // The authorizations' deletions again by chunked `#a`: the read above takes the owner's kind
+  // 5s whole, which a page cap could cut, and a missed deletion would let a revoked key back (D10).
+  const relayEvents = [
+    ...ownerRead,
+    ...(await relayQueries(session, askr.authorityFollowUpFilters(ownerRead, owner))),
+  ];
   const stored = await session.call<StoredEventsView>('GET', '/v1/admin/store/events');
   if (!stored.ok) {
     throw refusalExit(session, stored);
@@ -169,7 +187,17 @@ export async function readSigned(
     privatePart,
     authorized: askr.readCatalogAuthority(events, owner, now),
     authNewestAt,
+    authorityEvents: ownerEvents,
   };
+}
+
+/** Every filter's events, read one after another within the run's deadline. */
+async function relayQueries(session: Session, filters: readonly Filter[]): Promise<NostrEvent[]> {
+  const events: NostrEvent[] = [];
+  for (const filter of filters) {
+    events.push(...(await session.relayQuery(filter)));
+  }
+  return events;
 }
 
 function unique(events: readonly NostrEvent[]): NostrEvent[] {
@@ -204,14 +232,35 @@ export interface ListingCounts {
   listed: string[];
   /** Listed and not `visibility: hidden`. */
   visible: number;
+  /**
+   * Of `listed`, the `d`s another writer edited after this key (the owner
+   * catalog's word on them is not this key's): a replace leaves them, and
+   * they are not this key's to miss from a file.
+   */
+  foreign: string[];
+  /**
+   * What the plan limit counts (5.5): every `d` the owner catalog lists now,
+   * across every key the owner authorizes to write it, the server's count.
+   */
+  ownerListed: number;
+  /** Of `ownerListed`, the products shoppers see. */
+  ownerVisible: number;
 }
 
-/** What a catalog key lists on the relay: what the plan limit counts (5.5). */
-export async function readListings(session: Session, key: string): Promise<ListingCounts> {
-  // No future bound, on purpose: this is the count the plan limit is checked against, and the
-  // server's `listedOnRelay` (askr-server admin/api.ts) and the admin's `listedIdsOf` take every
-  // listing and deletion of the key however dated. A bound here would make `products.listed`
-  // disagree with the `too_many_products` the server answers. Only signature and author are checked.
+/** The owner catalog's word on each `d`. */
+type OwnerWords = Extract<
+  ReturnType<Session['askr']['ownerCatalogItems']>,
+  { ok: true }
+>['listings'];
+
+/** What a catalog key lists on the relay, and what the owner catalog it writes lists. */
+export async function readListings(
+  session: Session,
+  owner: string,
+  key: string,
+): Promise<ListingCounts> {
+  // No future bound, on purpose: the key's own count takes every listing and deletion of the
+  // key however dated, as the admin's `listedIdsOf` does. Only signature and author are checked.
   const events = genuine(
     await session.relayQuery({ kinds: [KIND_PRODUCT, KIND_DELETION], authors: [key] }),
     key,
@@ -221,11 +270,30 @@ export async function readListings(session: Session, key: string): Promise<Listi
   const live = [...newestPerD(events, KIND_PRODUCT)].filter(
     ([, event]) => !deletedAfter(event, deletions),
   );
+  const now = session.nowSecs();
+  const read = await session.askr.readOwnerCatalog(
+    (filters) => relayQueries(session, filters),
+    owner,
+    { now },
+  );
+  const catalog = read.ok
+    ? session.askr.ownerCatalogItems(read.events, owner, now)
+    : { ok: false as const };
+  const words: OwnerWords = catalog.ok ? catalog.listings : new Map();
+  const ownerListed = [...words.values()].filter((word) => word.status === 'listed');
   return {
     listed: live.map(([d]) => d),
     visible: live.filter(
       ([, event]) => !event.tags.some((tag) => tag[0] === 'visibility' && tag[1] === 'hidden'),
     ).length,
+    foreign: live
+      .map(([d]) => d)
+      .filter((d) => {
+        const word = words.get(d);
+        return word !== undefined && word.author !== key;
+      }),
+    ownerListed: ownerListed.length,
+    ownerVisible: catalog.ok ? catalog.items.length : 0,
   };
 }
 

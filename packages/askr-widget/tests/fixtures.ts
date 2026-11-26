@@ -361,3 +361,19 @@ export async function settle(rounds = 20): Promise<void> {
     await Promise.resolve();
   }
 }
+
+/**
+ * The owner's payout list (10133) as a catalog reader reads it: only its
+ * `accept` coins (`paytoAssets`), no proofs or addresses checked.
+ */
+export function paytoOf(owner: TestKey, accept: readonly string[], createdAt = localSecs() - 200) {
+  return sign(
+    {
+      kind: 10133,
+      created_at: createdAt,
+      tags: accept.map((caip19) => ['accept', caip19]),
+      content: '',
+    },
+    owner,
+  );
+}

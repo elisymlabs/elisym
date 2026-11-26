@@ -46,6 +46,7 @@ export {
 export {
   type CatalogAuthInput,
   type StoreKeys,
+  assertCatalogKeyNotRevoked,
   buildCatalogAuth,
   buildCatalogRevocation,
   isCatalogKey,
@@ -99,21 +100,51 @@ export {
   clockOffsetFromTicket,
 } from './ticket';
 export {
+  type PendingForeignVersion,
   type SyncCatalogOptions,
   type SyncDiff,
+  type SyncNotes,
+  type SyncOutcome,
   type SyncRelayClient,
   type PolicyWriteOptions,
   DEFAULT_SYNC_EVENTS_PER_SEC,
+  MIRROR_RELAYS,
+  NOT_AUTHORIZED_MESSAGE,
   removePolicy,
   setPolicy,
   syncCatalog,
 } from './sync';
 export {
+  type ConnectSyncClientOptions,
   type ConnectableRelay,
   type SyncRelayConnection,
   connectSyncClient,
   relaySyncClient,
 } from './relay-client';
+export {
+  type MirrorShortfall,
+  type RelayMirrorOptions,
+  DEFAULT_MIRROR_EVENTS_PER_SEC,
+  RATE_LIMIT_RE,
+  RelayMirror,
+} from './mirror';
+export {
+  type CatalogContext,
+  type CatalogQuery,
+  type OwnerCatalogItems,
+  type OwnerCatalogRead,
+  type ReadOwnerCatalogOptions,
+  LISTING_ADDRESSES_PER_FILTER,
+  authorityFollowUpFilters,
+  catalogContext,
+  catalogItemOf,
+  ownerAuthorityFilters,
+  ownerCatalogItem,
+  ownerCatalogItems,
+  readOwnerCatalog,
+  writerDeletionFilters,
+  writerListingsFilters,
+} from './owner-catalog';
 export { type VariantInput, listingPriceOf } from './variants';
 export {
   type CsvImport,

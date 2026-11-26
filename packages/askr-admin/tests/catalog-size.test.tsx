@@ -200,20 +200,24 @@ describe('the catalog size against the plan', () => {
     expect(await countListed(reader, SERVER_KEY, 'EUR', NOW)).toBe(0);
   });
 
-  it('reads 30490s beside 30497s and kind 5s, but a 30490 never authorizes a catalog key', async () => {
+  it('reads 30490s beside 30497s, their deletions by #a only and the store profiles, but a 30490 never authorizes a catalog key', async () => {
     const asked: number[] = [];
     const reader = fakeReader([STORE_AUTH, CATALOG_AUTH]);
     const authority = await readAuthority(
       {
         query: async (filter) => {
           asked.push(...(filter.kinds ?? []));
+          // Never an unfiltered kind 5 read: a page cap could cut it and fail open.
+          if (filter.kinds?.includes(5) === true) {
+            expect(filter['#a']?.length).toBeGreaterThan(0);
+          }
           return reader.query(filter);
         },
       },
       OWNER,
       NOW,
     );
-    expect(asked.sort((left, right) => left - right)).toEqual([5, 30490, 30497]);
+    expect(asked.sort((left, right) => left - right)).toEqual([0, 5, 10133, 30490, 30497]);
     expect(authority.keys).toEqual(new Set([SERVER_KEY]));
     expect(authority.stores.map((store) => store.key)).toEqual([SERVER_KEY]);
   });

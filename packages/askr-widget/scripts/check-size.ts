@@ -11,6 +11,13 @@ import { gzipSync } from 'node:zlib';
 
 const PACKAGE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 const WIDGET_BUDGET_BYTES = 100 * 1024;
+/**
+ * The bundle's gzip size measured before the owner catalog's readers (plan
+ * owner-catalog P1, after P0), and how much those readers may add on top: the
+ * budget stays 100 KB, but the owner catalog alone may not take the headroom.
+ */
+const WIDGET_BASELINE_BYTES = 94_813;
+const MAX_GROWTH_BYTES = 5 * 1024;
 const FORBIDDEN_SINKS: readonly string[] = [
   'innerHTML',
   'outerHTML',
@@ -66,6 +73,11 @@ if (import.meta.main) {
   if (size > WIDGET_BUDGET_BYTES) {
     problems.push(`widget.js is over its ${WIDGET_BUDGET_BYTES / 1024} KB gzip budget`);
   }
+  if (size > WIDGET_BASELINE_BYTES + MAX_GROWTH_BYTES) {
+    problems.push(
+      `widget.js grew ${size - WIDGET_BASELINE_BYTES} B gzip over its ${WIDGET_BASELINE_BYTES} B baseline, more than ${MAX_GROWTH_BYTES} B`,
+    );
+  }
   problems.push(...sinkProblems(), ...lazyLoadProblems());
   if (problems.length > 0) {
     console.error(problems.join('\n'));
@@ -73,4 +85,4 @@ if (import.meta.main) {
   }
 }
 
-export { WIDGET_BUDGET_BYTES };
+export { MAX_GROWTH_BYTES, WIDGET_BASELINE_BYTES, WIDGET_BUDGET_BYTES };

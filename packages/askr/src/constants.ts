@@ -1,3 +1,5 @@
+import { OFFER_RELAYS, REQUIRED_RELAY } from '@elisym/commerce';
+
 /**
  * Askr event kinds. Every number except 30402 (NIP-99) is PROVISIONAL: not
  * registered anywhere yet, and named only here so that changing one is a
@@ -18,6 +20,16 @@ export const KIND_SESSION_TICKET = 27495;
 
 /** The only relay Askr writes to and reads from (K20). Compiled in, never taken from a message. */
 export const ASKR_RELAYS: readonly string[] = ['wss://relay.elisym.network'];
+
+/**
+ * Where a catalog key's listings, the owner's catalog keys (30497) and their
+ * revocations and deletions are published: the required relay first (a buyer
+ * that reached its end of stored events there has seen them), then every other
+ * offer relay, which buyers also read from (owner catalog, P1).
+ */
+export const CATALOG_RELAYS: readonly string[] = [
+  ...new Set([REQUIRED_RELAY, ...ASKR_RELAYS, ...OFFER_RELAYS]),
+];
 
 /** The public API host: gateway, `widget.js`, admin. NIP-98 `u` is checked against it. */
 export const ASKR_API_BASE = 'https://app.askr.elisym.network';
@@ -116,22 +128,10 @@ export const RESERVED_ATTRS: readonly string[] = ['sku', 'source-id'];
 export const ANY_OPTION_VALUE = '*';
 
 /**
- * The network of each chain a PayCore listing can name in `accept` (CAIP-2),
- * so a reader can tell mainnet from devnet without the payment registry. A
- * test keeps it equal to `@elisym/pay-core`'s chain table.
+ * The network of each chain a payout can name (CAIP-2): commerce's table, the
+ * one the owner catalog's payability reads. Kept under this name for callers.
  */
-export const PAYABLE_CHAIN_NETWORKS: Readonly<Record<string, 'mainnet' | 'devnet'>> = {
-  'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp': 'mainnet',
-  'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1': 'devnet',
-  'eip155:4217': 'mainnet',
-  'eip155:42431': 'devnet',
-  'eip155:1': 'mainnet',
-  'eip155:11155111': 'devnet',
-  'eip155:42161': 'mainnet',
-  'eip155:421614': 'devnet',
-  'eip155:8453': 'mainnet',
-  'eip155:84532': 'devnet',
-};
+export { CHAIN_NETWORKS as PAYABLE_CHAIN_NETWORKS } from '@elisym/commerce';
 
 export const PRODUCT_SOURCES = ['catalog', 'admin', 'connector'] as const;
 export type ProductSourceKind = (typeof PRODUCT_SOURCES)[number];

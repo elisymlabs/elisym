@@ -1,6 +1,7 @@
 import {
   KIND_STORE_AUTH,
   activeAuthorizedKeys,
+  assertNotRevoked,
   buildStoreAuthEvent,
   buildStoreRevocationEvent,
   nowSecs,
@@ -39,6 +40,20 @@ export function buildCatalogAuth(input: CatalogAuthInput): EventTemplate {
 /** Revoke a catalog key. Newest wins; the caller signs with the OWNER key. */
 export function buildCatalogRevocation(key: string, createdAt?: number): EventTemplate {
   return buildStoreRevocationEvent(key, createdAt, KIND_CATALOG_AUTH);
+}
+
+/**
+ * Throw when the owner revoked `key` as a catalog key (a 30497 `revoked`, or a
+ * NIP-09 deletion of its address): a revoked key is never authorized again
+ * (D10), it is rotated to a new key. Every path that signs a 30497 calls this
+ * first, with the owner's authorizations and their deletions (read by chunked `#a`).
+ */
+export function assertCatalogKeyNotRevoked(
+  events: readonly NostrEvent[],
+  owner: string,
+  key: string,
+): void {
+  assertNotRevoked(events, owner, key, KIND_CATALOG_AUTH);
 }
 
 /** Whether the owner's 30497 authorizes `key` as a catalog key now, with full revocation, deletion and expiry semantics. */

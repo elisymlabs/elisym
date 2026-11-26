@@ -8,13 +8,7 @@ export {
   type RetryReason,
   ChatClient,
 } from './client';
-export {
-  type ResolveCardsOptions,
-  CardCache,
-  componentAddresses,
-  isProductAuthor,
-  resolveCards,
-} from './cards';
+export { type ResolveCardsOptions, CardCache, componentAddresses, resolveCards } from './cards';
 export { type Gateway, type SessionGrant, type SessionResult, httpGateway } from './gateway';
 export {
   type HistoryRead,

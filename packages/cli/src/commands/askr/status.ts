@@ -214,7 +214,7 @@ export async function runStatus(session: Session, options: StatusOptions): Promi
   const { config } = await readSigned(session, key.owner, key.secretKey);
   const catalogKey = config?.catalogKey ?? view.catalogKey;
   const policyKey = config?.policyKey ?? view.catalogKey;
-  const listings = await readListings(session, catalogKey);
+  const listings = await readListings(session, key.owner, catalogKey);
   const policies = await readPolicySlugs(session, policyKey);
   const awaitingPlan = awaitingPlanOf(view);
   const output: Record<string, unknown> = {
@@ -229,7 +229,8 @@ export async function runStatus(session: Session, options: StatusOptions): Promi
     language: config?.language ?? null,
     currency: config?.currency ?? null,
     source: config === undefined ? null : config.source,
-    products: { listed: listings.listed.length, visible: listings.visible },
+    // The plan limit counts the owner catalog (every key the owner authorizes), as the server does.
+    products: { listed: listings.ownerListed, visible: listings.ownerVisible },
     policies,
     catalogSync: view.catalogSync === null ? null : { state: view.catalogSync.state },
     connector: connectorOf(view),

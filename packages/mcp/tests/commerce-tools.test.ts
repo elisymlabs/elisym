@@ -659,6 +659,61 @@ describe('buy_product', () => {
     expect(await orders(run)).toEqual([]);
   });
 
+  it('quotes a product PayCore cannot sell in its own words, ordering nothing', async () => {
+    const run = await world();
+    run.events.push(
+      // A store that sells the owner catalog: its listings are checked with isPayableListing.
+      sign(
+        buildStoreProfileEvent({
+          name: 'Shop',
+          ownerPubkey: run.shop.owner.pubkey,
+          createdAt: T0 + 1,
+          catalog: true,
+        }),
+        run.shop.store,
+      ),
+      sign(
+        buildProductEvent({
+          d: D,
+          title: 'Agents 101',
+          description: 'Twelve lessons.',
+          price: { amount: '49', currency: 'USD', frequency: 'month' },
+          accept: [USDC_DEVNET_CAIP19],
+          createdAt: T0 + 1,
+        }),
+        run.shop.store,
+      ),
+    );
+    const refused = await tool('buy_product').handler(run.ctx, { product: run.shop.naddr });
+    const shown = text(refused as never);
+    expect((refused as { isError?: boolean }).isError).toBe(true);
+    expect(shown).toContain('cannot be bought through PayCore');
+    expect(shown).not.toContain('store-provided');
+    expect(await orders(run)).toEqual([]);
+  });
+
+  it('an owner catalog no relay read whole is a retryable refusal in its own words', async () => {
+    const run = await world();
+    run.events.push(
+      sign(
+        buildStoreProfileEvent({
+          name: 'Shop',
+          ownerPubkey: run.shop.owner.pubkey,
+          createdAt: T0 + 1,
+          catalog: true,
+        }),
+        run.shop.store,
+      ),
+    );
+    run.relays.eoseRelays = [];
+    const refused = await tool('buy_product').handler(run.ctx, { product: run.shop.naddr });
+    const shown = text(refused as never);
+    expect((refused as { isError?: boolean }).isError).toBe(true);
+    expect(shown).toContain('Retry in a moment');
+    expect(shown).not.toContain('store-provided');
+    expect(await orders(run)).toEqual([]);
+  });
+
   it('a product sold out since the quote: nothing ordered or paid', async () => {
     const run = await world();
     const quote = await quoteId(run);

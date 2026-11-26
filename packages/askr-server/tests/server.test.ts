@@ -273,7 +273,7 @@ describe('deletions dated ahead (one rule for the server, the admin and the widg
     );
   }
 
-  it('a listing deletion within the clock skew counts; one further ahead is ignored', () => {
+  it('a listing deletion by its own writer counts however far ahead it is dated (owner catalog)', () => {
     const store = syntheticStore();
     const address = `30402:${store.catalogKey}:jacket-wool`;
     const ids = (createdAt: number) =>
@@ -286,7 +286,7 @@ describe('deletions dated ahead (one rule for the server, the admin and the widg
         )?.items.keys() ?? []),
       ].sort();
     expect(ids(NOW + SKEW - 60)).toEqual(['jacket-rain']);
-    expect(ids(NOW + SKEW + 60)).toEqual(['jacket-rain', 'jacket-wool']);
+    expect(ids(NOW + SKEW + 60)).toEqual(['jacket-rain']);
   });
 
   it('a config deletion within the clock skew counts; one further ahead is ignored', () => {
