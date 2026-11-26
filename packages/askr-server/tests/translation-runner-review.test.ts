@@ -2379,18 +2379,19 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
     expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
   });
 
-  it('a lease lost while the number check runs: whether its numbers came back intact or the check was refused, nothing is kept and the strike stays as it was (F3)', async () => {
+  it('a lease lost while the number check runs: whether its numbers came back intact, the check was refused or it threw, nothing is kept, the strike stays as it was, and a throw still fails the run (F3)', async () => {
     // The call changes the number again; the lease is lost while the canary, the probe 2 eggs,
-    // runs, and it comes back translated with its number intact, or refused. Either another holder
-    // takes it, or the renewals during the canary find it gone while the row still names this
-    // holder, so a put or a strike renewal would not be fenced out by the store: only the runner's
-    // own check stops it.
+    // runs, and it comes back translated with its number intact, refused, or a provider failure.
+    // Either another holder takes it, or the renewals during the canary find it gone while the row
+    // still names this holder, so a put or a strike renewal would not be fenced out by the store:
+    // only the runner's own check stops it. A check that threw still fails the run with its error.
     const cases = [
-      { name: 'stolen', stolen: true, refused: false },
-      { name: 'found lost', stolen: false, refused: false },
-      { name: 'found lost, the check refused', stolen: false, refused: true },
+      { name: 'stolen', stolen: true, refused: false, threw: false },
+      { name: 'found lost', stolen: false, refused: false, threw: false },
+      { name: 'found lost, the check refused', stolen: false, refused: true, threw: false },
+      { name: 'found lost, the check threw', stolen: false, refused: false, threw: true },
     ];
-    for (const { name, stolen, refused } of cases) {
+    for (const { name, stolen, refused, threw } of cases) {
       const data = await setup([itemFor('w', '5 oz tea', ''), itemFor('e', '2 eggs', '')]);
       await probeOf(data, '2 eggs');
       await strikeAgo(data, '5 oz tea', DAY_SECS);
@@ -2404,6 +2405,9 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
           await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
         }
         await new Promise((resolve) => setTimeout(resolve, 60));
+        if (threw) {
+          throw new LlmError('LLM request failed with status 500', 500, new Decimal('0.0011'));
+        }
         return refused ? { stopReason: 'refusal' } : {};
       });
       const logs: string[] = [];
@@ -2425,6 +2429,10 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
         logs.filter((line) => line.includes(NUMBERS_UNSEEN_LOG)),
         name,
       ).toEqual([]);
+      expect(
+        logs.filter((line) => line.includes(' failed: ')),
+        name,
+      ).toEqual(threw ? [expect.stringContaining('LLM request failed with status 500')] : []);
       expect(await data.job(), name).toMatchObject({
         status: 'running',
         lease_holder: stolen ? 'thief' : HOLDER,
@@ -5937,6 +5945,117 @@ describe('strikes that show no failure, a lone string with no canary, and a fail
     );
     expect(await runOn(data2, cutting, 0)).toBe('done');
     expect(await strikeFlags(data2)).toEqual([[contentHash('Soup'), true]]);
+  });
+
+  describe('a call that comes back after the lease was found lost judges nothing (F3)', () => {
+    // The renewals during the call find the lease gone while the row still names this holder, so
+    // a strike would not be fenced out by the store: only the runner's own checks stop it.
+    const NO_USABLE = 'no usable answer this run: the provider or model looks unavailable';
+    const loseLeaseAfter = (data: Setup, lost: () => boolean) => {
+      const original = data.translations.renew.bind(data.translations);
+      data.translations.renew = async (job, holder, now, onHeld) =>
+        onHeld !== undefined && lost() ? false : original(job, holder, now, onHeld);
+      return () => {
+        data.translations.renew = original;
+      };
+    };
+
+    it('a lone string with no canary, refused: no strike and no outage logged', async () => {
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      let calls = 0;
+      const provider = translator(async () => {
+        calls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return { stopReason: 'refusal' };
+      });
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const restore = loseLeaseAfter(data, () => calls > 0);
+      await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+      restore();
+      expect(provider.asked).toEqual([['Soup']]);
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs.filter((line) => line.includes(NO_USABLE))).toEqual([]);
+      expect(logs.filter((line) => line.includes(UNCHECKED_LOG))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
+
+    it('a lone string with no canary, cut, whose retry comes back cut after the loss: no strike and no outage logged', async () => {
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      let calls = 0;
+      const provider = translator(async () => {
+        calls += 1;
+        if (calls > 1) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        return { stopReason: 'max_tokens' };
+      });
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const restore = loseLeaseAfter(data, () => calls > 1);
+      await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+      restore();
+      expect(provider.asked).toEqual([['Soup'], ['Soup']]);
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs.filter((line) => line.includes(NO_USABLE))).toEqual([]);
+      expect(logs.filter((line) => line.includes(UNCHECKED_LOG))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
+
+    it('a canary that comes back unusable after the loss, with no second canary: no strike, no renewal and no outage logged', async () => {
+      // Soup was struck by its own failure a day ago; Tea is fresh. Whichever is asked first is
+      // refused, the other is its only canary, and it comes back refused after the loss.
+      const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+      await strikeAgo(data, 'Soup', DAY_SECS);
+      let calls = 0;
+      const provider = translator(async () => {
+        calls += 1;
+        if (calls > 1) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        return { stopReason: 'refusal' };
+      });
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const restore = loseLeaseAfter(data, () => calls > 1);
+      await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+      restore();
+      expect([...provider.asked].sort()).toEqual([['Soup'], ['Tea']]);
+      expect(await strikeRows(data)).toEqual([[contentHash('Soup'), -DAY_SECS]]);
+      expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), true]]);
+      expect(logs.filter((line) => line.includes(NO_USABLE))).toEqual([]);
+      expect(logs.filter((line) => line.includes(UNCHECKED_LOG))).toEqual([]);
+      expect(logs.filter((line) => line.includes('asked again in 20 hours'))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
+
+    it('a cut retry the budget refuses while the lease is found lost holds nothing back', async () => {
+      // The cut call is paid; the reservation of its retry is refused while the renewals find the
+      // lease gone, so the run stalls at the retry with a lost lease.
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      const provider = translator(() => ({ stopReason: 'max_tokens' }));
+      let reserves = 0;
+      const original = data.jobs.reserve.bind(data.jobs);
+      data.jobs.reserve = async (attempt, amount, leaseUntil, now) => {
+        reserves += 1;
+        if (reserves < 2) {
+          return original(attempt, amount, leaseUntil, now);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return false;
+      };
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const restore = loseLeaseAfter(data, () => reserves > 1);
+      await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+      restore();
+      data.jobs.reserve = original;
+      expect(provider.asked).toEqual([['Soup']]);
+      expect(reserves).toBe(2);
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs.filter((line) => line.includes(UNCHECKED_LOG))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
   });
 
   it('a lease lost before a lone string with no canary is held back writes no strike (F3)', async () => {

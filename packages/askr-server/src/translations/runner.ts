@@ -303,7 +303,7 @@ export class TranslationRunner {
           // only then).
           if (!progressed && outcome.stalled !== undefined) {
             const why = outcome.unfit === 'budget' ? UNCHECKED_LOG : STALL_LOG;
-            await this.holdBack(job, outcome.stalled, strikes, why);
+            await this.holdBack(job, lease, outcome.stalled, strikes, why);
           }
           if (outcome.error !== undefined) {
             throw outcome.error;
@@ -369,14 +369,19 @@ export class TranslationRunner {
    * kept only by `setAside`, with a usable answer after its own failed one, or by `numberChanged`,
    * with other strings' numbers seen intact. The same holds back a failing string with nothing to
    * check it against (`withCanary`, `why` UNCHECKED_LOG). Such a strike shows no failure of the
-   * string (`failedAlone` false), and a renewal leaves that flag as it was.
+   * string (`failedAlone` false), and a renewal leaves that flag as it was. A lease found lost
+   * holds nothing back, as `put` and `strike` in `run` write nothing then.
    */
   private async holdBack(
     job: ClaimedTranslation,
+    lease: BatchInput['lease'],
     stalled: TranslationSource,
     strikes: ReadonlyMap<string, Strike>,
     why: string,
   ): Promise<void> {
+    if (lease.lost()) {
+      return;
+    }
     const now = this.now();
     if (strikes.has(stalled.id)) {
       const refreshed = await this.deps.translations.refreshStrike(
@@ -590,9 +595,16 @@ export class TranslationRunner {
       }
       const check = await this.checkNumbers(input, batch, changed, records);
       if (input.lease.lost()) {
-        // A lease lost during the check judges nothing (a lease found lost may still be named by
-        // the row, so a fenced `refreshStrike` would still renew).
-        return { ...records, stopped: true, paid: false };
+        // A lease lost during the check judges nothing. In production a lost lease never matches
+        // the fence again (a claim bumps the attempt), so this is belt-and-braces: it keeps the
+        // logs honest, under a stubbed renew too. A check that threw still fails the run with its
+        // error, so a provider failure on the check canary is logged.
+        return {
+          ...records,
+          stopped: true,
+          paid: false,
+          ...(check.error === undefined ? {} : { error: check.error }),
+        };
       }
       // A check that threw judged nothing (F7); one the cap or the budget refused found no evidence.
       const kept = await this.numberChanged(input, changed, records, check.error === undefined);
@@ -711,8 +723,9 @@ export class TranslationRunner {
    * nothing, and a check the cap or the budget refused renews it too, so it waits 20 hours rather
    * than being paid for on every run. Not when `judged` is false (the check canary threw, F7): that
    * judged nothing, so the strike is left as it was. A lease lost during the check judges nothing
-   * (keeps nothing, renews nothing): the runner checks lease.lost(), since a lease found lost may
-   * still be named by the row, so `askBatch` never calls this then. Any other gets a strike its own failure
+   * (keeps nothing, renews nothing), so `askBatch` never calls this then: in production a lost
+   * lease never matches the fence again (a claim bumps the attempt), so that check is
+   * belt-and-braces, keeping the logs honest, under a stubbed renew too. Any other gets a strike its own failure
    * made (written by `run`; a progress rule strike is so made one and moved to now) and waits
    * STRIKE_SPACING_SECS. A one-off mangled answer so never keeps a string. Either way it is not
    * asked again by this top-level batch. True when a string was kept: paid progress.
@@ -831,7 +844,7 @@ export class TranslationRunner {
       this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
       const [first] = batch;
       if (first !== undefined) {
-        await this.holdBack(input.job, first, input.run.strikes, UNCHECKED_LOG);
+        await this.holdBack(input.job, input.lease, first, input.run.strikes, UNCHECKED_LOG);
       }
       return { ...records, stopped: true, paid: false, error };
     }
@@ -866,7 +879,7 @@ export class TranslationRunner {
           // be the bad one, is held back, never kept, so the next run asks the others instead of
           // paying the same calls again, and a string no check can answer for costs one try every
           // 20 hours.
-          await this.holdBack(input.job, stalled, input.run.strikes, UNCHECKED_LOG);
+          await this.holdBack(input.job, input.lease, stalled, input.run.strikes, UNCHECKED_LOG);
         }
         return { ...records, stopped: true, paid, error };
       }
