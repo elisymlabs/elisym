@@ -700,6 +700,23 @@ alter table imports add column apply_sync_id text;
 alter table translations add column kept_source boolean not null default false;
 `,
   },
+  {
+    id: '0018_translation_strikes',
+    sql: `
+-- A string whose answer came back unusable when asked alone, in a run that had a usable answer
+-- (5.8): one strike a UTC day at most; a strike on a second day keeps its source text. The row
+-- goes once a translation or a kept source text is stored, when the store stops using the string
+-- or the language (prune), and with the store (cascade).
+create table translation_strikes (
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  lang text not null,
+  content_hash text not null,
+  strikes integer not null,
+  last_strike_day integer not null,
+  primary key (owner, lang, content_hash)
+);
+`,
+  },
 ];
 
 const LOCK_ID = 7_301_995;

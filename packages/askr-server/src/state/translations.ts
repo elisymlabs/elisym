@@ -6,6 +6,12 @@ import { MAX_IMPORT_ATTEMPTS } from './imports';
 /** A translation job's lease (7, same rules as imports, 5.3). */
 export const TRANSLATION_LEASE_SECS = 120;
 
+/** A string's strikes (5.8): how many, and the UTC day of the last one. */
+export interface TranslationStrike {
+  strikes: number;
+  day: number;
+}
+
 export interface ClaimedTranslation {
   id: string;
   owner: string;
@@ -97,9 +103,68 @@ export class TranslationDirectory {
     return new Set(rows.map((row) => row.content_hash));
   }
 
+  /** Hashes a language has a machine translation of, not a kept source text: the probes (5.8). */
+  async machineTranslated(owner: string, lang: string): Promise<Set<string>> {
+    const rows = await this.db.query<{ content_hash: string }>(
+      'select content_hash from translations where owner = $1 and lang = $2 and not kept_source',
+      [owner, lang],
+    );
+    return new Set(rows.map((row) => row.content_hash));
+  }
+
+  /** A language's strikes by hash (5.8). */
+  async strikes(owner: string, lang: string): Promise<Map<string, TranslationStrike>> {
+    const rows = await this.db.query<{
+      content_hash: string;
+      strikes: number;
+      last_strike_day: number;
+    }>(
+      `select content_hash, strikes, last_strike_day from translation_strikes
+       where owner = $1 and lang = $2`,
+      [owner, lang],
+    );
+    return new Map(
+      rows.map((row) => [row.content_hash, { strikes: row.strikes, day: row.last_strike_day }]),
+    );
+  }
+
+  /**
+   * One strike for each of `hashes` on UTC day `day`, fenced by the job's lease: at most one a
+   * day, so a second strike the same day changes nothing (5.8). False once the lease was lost.
+   */
+  async strike(
+    job: ClaimedTranslation,
+    holder: string,
+    hashes: Iterable<string>,
+    day: number,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const held = await tx.query(
+        `select 1 from translation_jobs
+         where id = $1 and lease_holder = $2 and attempt = $3 and status = 'running' for update`,
+        [job.id, holder, job.attempt],
+      );
+      if (held.length === 0) {
+        return false;
+      }
+      for (const hash of hashes) {
+        await tx.query(
+          `insert into translation_strikes (owner, lang, content_hash, strikes, last_strike_day)
+           values ($1, $2, $3, 1, $4)
+           on conflict (owner, lang, content_hash) do update
+             set strikes = translation_strikes.strikes + 1, last_strike_day = $4
+             where translation_strikes.last_strike_day < $4`,
+          [job.owner, job.lang, hash, day],
+        );
+      }
+      return true;
+    });
+  }
+
   /**
    * Store machine translations of a job, fenced by its lease: false once the lease was lost.
    * `keptSource` names the hashes whose text is the source's own, kept for a changed number (7).
+   * The strikes of what is stored go (5.8).
    */
   async put(
     job: ClaimedTranslation,
@@ -126,6 +191,11 @@ export class TranslationDirectory {
           [job.owner, job.lang, hash, text, now, keptSource.has(hash)],
         );
       }
+      await tx.query(
+        `delete from translation_strikes
+         where owner = $1 and lang = $2 and content_hash = any($3::text[])`,
+        [job.owner, job.lang, [...texts.keys()]],
+      );
       return true;
     });
   }
@@ -207,19 +277,22 @@ export class TranslationDirectory {
   }
 
   /**
-   * Keep only what a store still uses (7): machine translations of strings no item or field
-   * references, and of languages the store dropped. The merchant's overrides always stay.
+   * Keep only what a store still uses (7): machine translations and strikes (5.8) of strings no
+   * item or field references, and of languages the store dropped. The merchant's overrides always
+   * stay.
    */
   async prune(
     owner: string,
     langs: readonly string[],
     referenced: readonly string[],
   ): Promise<void> {
-    await this.db.query(
-      `delete from translations where owner = $1
-         and (not (lang = any($2::text[])) or not (content_hash = any($3::text[])))`,
-      [owner, [...langs], [...referenced]],
-    );
+    for (const table of ['translations', 'translation_strikes']) {
+      await this.db.query(
+        `delete from ${table} where owner = $1
+           and (not (lang = any($2::text[])) or not (content_hash = any($3::text[])))`,
+        [owner, [...langs], [...referenced]],
+      );
+    }
   }
 
   /** Jobs whose last attempt's lease lapsed fail (7, as imports). */
