@@ -37,9 +37,33 @@ const COUNT_KEYS = ['taken', 'copyTaken', 'relays'] as const;
 const ID_KEYS = ['coveredBy', 'replacedBy'] as const;
 const ID_RE = /^[0-9a-f]{1,64}$/;
 const SETUP_VALUES = new Set(['done', 'no_payout_list']);
-const LISTING_VALUES = new Set(['out', 'unchanged', 'failed']);
+const LISTING_VALUES = new Set(['out', 'unchanged', 'failed', 'refused']);
 /** What a setup pass names an event it published by: `the payout list`, `products/<d>`, `kind <n>`. */
-const EVENT_NAME_RE = /^[A-Za-z0-9 ._/-]{1,80}$/;
+const EVENT_NAME_RE = /^[A-Za-z0-9 ._/:-]{1,150}$/;
+
+/** Why a setup pass refused one product, as the merchant sees it (A15: never the text). */
+export type ListingRefusalCode = 'foreign_newer' | 'case_fold' | 'clock' | 'invalid';
+
+/** The fixed code of a per-product refusal text (merchant-node `planListings`). */
+export function listingRefusalCode(problem: string): ListingRefusalCode {
+  if (/ is older than the version by [0-9a-f]{64}: /.test(problem)) {
+    return 'foreign_newer';
+  }
+  if (problem.includes('under case folding')) {
+    return 'case_fold';
+  }
+  if (problem.includes('fix the clock or wait')) {
+    return 'clock';
+  }
+  return 'invalid';
+}
+
+const REFUSAL_CODES: ReadonlySet<string> = new Set([
+  'foreign_newer',
+  'case_fold',
+  'clock',
+  'invalid',
+]);
 
 /**
  * The hand-answer refusals of `planHandAnswer` (merchant-node `hand.ts`), by
@@ -76,7 +100,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function listingsOf(value: unknown): { d: string; listing: string }[] | undefined {
+function listingsOf(
+  value: unknown,
+): { d: string; listing: string; refusal?: string; foreign?: boolean }[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
   }
@@ -86,7 +112,16 @@ function listingsOf(value: unknown): { d: string; listing: string }[] | undefine
     PRODUCT_D_RE.test(entry.d) &&
     typeof entry.listing === 'string' &&
     LISTING_VALUES.has(entry.listing)
-      ? [{ d: entry.d, listing: entry.listing }]
+      ? [
+          {
+            d: entry.d,
+            listing: entry.listing,
+            ...(typeof entry.refusal === 'string' && REFUSAL_CODES.has(entry.refusal)
+              ? { refusal: entry.refusal }
+              : {}),
+            ...(entry.foreign === true ? { foreign: true } : {}),
+          },
+        ]
       : [],
   );
 }

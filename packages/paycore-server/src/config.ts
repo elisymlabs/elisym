@@ -56,6 +56,14 @@ export interface PaycoreConfig {
    * until every instance runs code that knows `store_moves`).
    */
   storeMoves: boolean;
+  /**
+   * PAYCORE_CATALOG=1: every store sells its owner's catalog (D11 rollout
+   * gate, default off): profiles declare `['catalog', '1']`, setup judges a
+   * product against every writer's versions and the node records terms for
+   * every payable owner-catalog product. Off: each store's own listings only,
+   * as older clients read them.
+   */
+  catalog: boolean;
 }
 
 /** Whether the operator configured the RPC of `chain`'s rail: only then can a store be paid on it. */
@@ -270,6 +278,10 @@ export function configFromEnv(
   if (moves !== undefined && moves !== '1' && moves !== '0') {
     throw new Error('PAYCORE_STORE_MOVES must be 1 or 0');
   }
+  const catalog = env.PAYCORE_CATALOG;
+  if (catalog !== undefined && catalog !== '1' && catalog !== '0') {
+    throw new Error('PAYCORE_CATALOG must be 1 or 0');
+  }
   const rpcs = { mainnet: networkRpcs(env, 'mainnet'), devnet: networkRpcs(env, 'devnet') };
   const adminOrigin = adminOriginFrom(env.PAYCORE_ADMIN_ORIGIN);
   return {
@@ -284,5 +296,6 @@ export function configFromEnv(
     requiredRelay: requiredRelayFrom(env.PAYCORE_REQUIRED_RELAY),
     rpcs,
     storeMoves: moves === '1',
+    catalog: catalog === '1',
   };
 }

@@ -7,6 +7,7 @@ import {
   type MerchantOrder,
   type WebhookEntry,
   newWebhookEntry,
+  unmatchedOrders,
   webhookEventId,
 } from './ledger';
 import { printable } from './printable';
@@ -117,6 +118,14 @@ export function orderLines(state: LedgerState, storePubkey: string): string[] {
         : `refunded ${answer.amount ?? ''} in ${answer.tx ?? ''}`;
     const ref = answer.customerRef === undefined ? '' : ` ref=${shownRef(answer.customerRef)}`;
     lines.push(`answered by hand: ${key} ${what}${ref}`);
+  }
+  // D11: a payment to the owner that matched no terms (an old client, a retired price) is the buyer's money.
+  for (const order of unmatchedOrders(state)) {
+    for (const payment of order.unmatchedPayments ?? []) {
+      lines.push(
+        `refundable: ${order.key} product=${printable(order.product)} ${payment.caip19} ${payment.tx} (a payment to the owner that matched no terms: refund it, then refund or dismiss the order)`,
+      );
+    }
   }
   for (const entry of state.unresolvedPayments) {
     lines.push(

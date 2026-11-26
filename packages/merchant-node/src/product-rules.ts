@@ -6,8 +6,12 @@
 import Decimal from 'decimal.js-light';
 import * as z from 'zod';
 
-/** A product id is its directory name: a letter or digit, then letters, digits, dots, dashes, underscores. */
-export const PRODUCT_D_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/**
+ * A product id (`d`): the owner catalog's alphabet, 1-128 letters, digits,
+ * `.`, `_`, `:` or `-`, never `.` or `..` (commerce's `isCatalogD`). On disk a
+ * `d` outside the plain directory alphabet is encoded (see `product-dirs`).
+ */
+export const PRODUCT_D_RE = /^(?!\.{1,2}$)[A-Za-z0-9._:-]{1,128}$/;
 
 /** A USD price: up to 9 integer digits and 6 decimals, no sign, no leading zeros. */
 export const PRICE_RE = /^(0|[1-9]\d{0,8})(\.\d{1,6})?$/;

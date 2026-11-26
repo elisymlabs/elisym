@@ -28,6 +28,10 @@ export const REFUSALS: Record<RefusalReason, string> = {
     'This browser blocks storage for the checkout (private mode?). Payments need it to stay safe.',
   offer_refused: 'This product cannot be bought here.',
   sold_out: 'Sold out. This product is not available right now.',
+  not_payable: 'This product cannot be bought with PayCore checkout right now.',
+  store_unreachable: 'The store’s relays could not be reached. Reload the page to try again.',
+  store_misconfigured:
+    'This store’s catalog is set up in a way the checkout cannot verify. Contact the store.',
   failed: 'The checkout could not start. Reload the page to try again.',
   bad_customer_ref: 'The page passed an invalid customer reference.',
   ref_needs_verified_store: REF_NEEDS_VERIFIED_STORE,
@@ -144,6 +148,8 @@ export function problemText(problem: Problem, asset: Asset, rail: Rail, canPress
       return 'This device’s clock is more than 5 minutes off. Fix the clock and try again.';
     case 'rpc_error':
       return 'The network could not be reached. Try again in a moment.';
+    case 'store_unreachable':
+      return 'The store’s relays could not be reached. Try again in a moment.';
     case 'policy_blocked':
       return 'The store’s account does not accept this coin from your wallet. Nothing was paid; contact the store.';
     case 'wrong_chain':

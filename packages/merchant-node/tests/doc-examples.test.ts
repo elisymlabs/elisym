@@ -85,7 +85,7 @@ describe('the PRODUCT.md examples in the docs', () => {
     if (parsed === undefined || !parsed.ok) {
       throw new Error('no mainnet demo product found');
     }
-    const product = { d: 'demo', file: 'x', ...parsed.product };
+    const product = { d: 'demo', dir: 'demo', file: 'x', ...parsed.product };
     expect(uneditedProducts([product])).toEqual([product]);
   });
 

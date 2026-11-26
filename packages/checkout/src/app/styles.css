@@ -167,6 +167,13 @@ a {
   max-width: 100%;
 }
 
+/* Another writer key of the owner catalog wrote the listing: said quietly, under the store. */
+.listed-by {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 /* A verified domain wraps rather than being cut: the buyer sees all of it. */
 .store-line .chip {
   overflow-wrap: anywhere;

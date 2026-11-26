@@ -5,7 +5,14 @@
  * event. A committed event is recorded in the ledger and published by the
  * store's holder (`record_owner_event`), never here.
  */
-import { KIND_PAYTO, KIND_STORE_AUTH, parseCaip19, verifyPaytoProof } from '@elisym/commerce';
+import {
+  KIND_CATALOG_AUTH,
+  KIND_PAYTO,
+  KIND_STORE_AUTH,
+  assertNotRevoked,
+  parseCaip19,
+  verifyPaytoProof,
+} from '@elisym/commerce';
 import { payoutListDate, clockProblem } from '@merchant-node/setup-ledger';
 import { ownerEventTemplates } from '@merchant-node/store-events';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
@@ -35,6 +42,13 @@ export interface OwnerEventDeps {
 export interface RelaysNewest {
   /** `created_at` of the newest event of this kind by O the relays serve now, if any was read. */
   newestOnRelays?: number;
+  /**
+   * O's authorizations and their deletions as the relays serve them, read in
+   * full (`readOwnerAuthority`) before a 30490 is prepared or committed: a
+   * store O revoked is never authorized again (D10). The admin API reads them
+   * and refuses when the read fails; absent, no revocation is known.
+   */
+  authority?: readonly NostrEvent[];
 }
 
 export type OwnerEventError =
@@ -51,7 +65,8 @@ export type OwnerEventError =
   | 'mismatch'
   | 'stale'
   | 'suspended'
-  | 'switching';
+  | 'switching'
+  | 'revoked';
 
 export interface OwnerEventRefusal {
   ok: false;
@@ -96,6 +111,9 @@ export const SignedEventSchema = z.object({
   sig: z.string().length(128).regex(HEX_RE),
 });
 
+/** An owner-signed catalog-key authorization (30497): the writer grants a move carries. */
+export const SignedGrantSchema = SignedEventSchema.extend({ kind: z.literal(KIND_CATALOG_AUTH) });
+
 /** `created_at` of O's newest committed event of `kind` other than `exceptId`. */
 async function newestCommitted(
   tx: Queryable,
@@ -109,6 +127,30 @@ async function newestCommitted(
     [owner, kind, exceptId ?? ''],
   );
   return row?.created_at ?? undefined;
+}
+
+/**
+ * Why `owner` may not authorize `storePubkey` again (D10): it revoked that
+ * store (a `revoked` 30490 or a NIP-09 deletion of its address), or undefined.
+ */
+export function revokedStore(
+  authority: readonly NostrEvent[] | undefined,
+  owner: string,
+  storePubkey: string,
+): OwnerEventRefusal | undefined {
+  if (authority === undefined) {
+    return undefined;
+  }
+  try {
+    assertNotRevoked(authority, owner, storePubkey, KIND_STORE_AUTH);
+    return undefined;
+  } catch (error) {
+    return {
+      ok: false,
+      error: 'revoked',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 async function ledgerOf(tx: Queryable, owner: string) {
@@ -210,6 +252,10 @@ export async function prepareOwnerEvent(
         return { ok: false, error: 'bad_payouts' };
       }
     } else {
+      const revoked = revokedStore(relays.authority, owner, store.store_pubkey);
+      if (revoked !== undefined) {
+        return revoked;
+      }
       const date = Math.max(now, (lastCommitted ?? 0) + 1, (relays.newestOnRelays ?? 0) + 1);
       const problem = clockProblem('the store authorization', date, now);
       if (problem !== undefined) {
@@ -314,6 +360,12 @@ export async function commitOwnerEvent(
     }
     if (kind === KIND_PAYTO && (await isSwitching(tx, store.store_pubkey))) {
       return SWITCHING;
+    }
+    if (kind === KIND_STORE_AUTH) {
+      const revoked = revokedStore(relays.authority, owner, store.store_pubkey);
+      if (revoked !== undefined) {
+        return revoked;
+      }
     }
     const [known] = await tx.query<{ recorded: boolean }>(
       'select recorded from owner_events where id = $1 and owner = $2',

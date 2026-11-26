@@ -78,6 +78,7 @@ const CONFIG: PaycoreConfig = {
     devnet: { solana: SOLANA_RPC, evm: { base: BASE_RPC } },
   },
   storeMoves: false,
+  catalog: false,
 };
 
 const handles: ServerHandle[] = [];
@@ -425,6 +426,8 @@ describe('startServer', () => {
       inboxRelays: [RELAY],
       pendingMaxProducts: 20,
       storeMoves: false,
+      catalog: false,
+      storeRemovalModes: ['compromised'],
     });
     expect(JSON.stringify(body)).not.toContain(SOLANA_RPC);
     expect(JSON.stringify(body)).not.toContain(BASE_RPC);

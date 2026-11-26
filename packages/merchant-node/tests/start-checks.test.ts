@@ -59,6 +59,23 @@ function relayPool() {
       }
       return [...found.values()];
     },
+    subscribeEose(
+      relays: string[],
+      filter: Filter,
+      params: { onevent: (event: NostrEvent) => void; onclose?: (reasons: string[]) => void },
+    ): { close(): void } {
+      queueMicrotask(() => {
+        for (const relay of relays) {
+          for (const event of stored.get(relay) ?? []) {
+            if (matchFilter(filter, event)) {
+              params.onevent(event);
+            }
+          }
+        }
+        params.onclose?.(relays.map(() => 'closed automatically on eose'));
+      });
+      return { close: () => undefined };
+    },
   };
 }
 

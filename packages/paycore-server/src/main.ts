@@ -19,6 +19,7 @@ import { configFromEnv } from './config';
 import { KeyVault } from './db/keys';
 import { migrate } from './db/migrations';
 import { createPgDb } from './db/pg';
+import { readOwnerAuthority } from './relay/authority';
 import { newestOnRelays } from './relay/newest';
 import { startServer } from './server';
 
@@ -46,6 +47,7 @@ async function main(argv: readonly string[]): Promise<number> {
       stdout: (text) => console.log(text),
       stderr: log,
       readRelays: newestOnRelays,
+      readAuthority: (owner) => readOwnerAuthority(owner),
       env: process.env,
     });
   } finally {

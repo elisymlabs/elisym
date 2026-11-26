@@ -1,6 +1,18 @@
-import { KIND_GIFT_WRAP, MAX_FUTURE_SKEW_SECS } from '@elisym/commerce';
+import {
+  KIND_CATALOG_AUTH,
+  KIND_GIFT_WRAP,
+  KIND_PAYTO,
+  KIND_PRODUCT,
+  KIND_STORE_AUTH,
+  MAX_CATALOG_WRITERS,
+  MAX_FUTURE_SKEW_SECS,
+  authorityDeletionFilters,
+  authorityFilters,
+  passesEoseGate,
+  writerListingFilters,
+} from '@elisym/commerce';
 import type { Filter, NostrEvent } from 'nostr-tools';
-import type { EventTemplate, VerifiedEvent } from 'nostr-tools/pure';
+import { type EventTemplate, type VerifiedEvent, verifyEvent } from 'nostr-tools/pure';
 import { RESUBSCRIBE_BACKOFF_MS, WRAP_BACKDATE_SECS } from './constants';
 import { nextPageUntil } from './order-rules';
 
@@ -302,5 +314,256 @@ export class InboxListener {
         opened.close();
       }, PAGE_WAIT_MS);
     });
+  }
+}
+
+/** The kinds the catalog watcher keeps only the newest of, per author and `d` (addressable) or author (replaceable). */
+const NEWEST_ONLY_KINDS: readonly number[] = [KIND_PRODUCT, KIND_CATALOG_AUTH, KIND_STORE_AUTH];
+
+export interface CatalogListenerOptions {
+  pool: ListenerPool;
+  /** Every offer relay: a buyer may read a version on any of them first. */
+  relays: readonly string[];
+  owner: string;
+  /** A change came in (or a relay became read through): recompute on the queue. */
+  onChange: () => void;
+  log: (message: string) => void;
+  now: () => number;
+  /**
+   * The session's floor for an event read from stored history: its `firstSeen`
+   * is `min(now, max(created_at, floor))` (`watchedSince` from the last run).
+   */
+  storedFloor: number;
+  setTimer?: (task: () => void, ms: number) => () => void;
+}
+
+/** The address of a newest-only event, or `undefined` for one kept whole (deletions, the payout list kept by author). */
+function slotOf(event: NostrEvent): string | undefined {
+  if (event.kind === KIND_PAYTO) {
+    return `${event.kind}:${event.pubkey}`;
+  }
+  if (!NEWEST_ONLY_KINDS.includes(event.kind)) {
+    return undefined;
+  }
+  return `${event.kind}:${event.pubkey}:${event.tags.find((tag) => tag[0] === 'd')?.[1] ?? ''}`;
+}
+
+/**
+ * The catalog watcher's subscriptions (P3): one owner catalog
+ * (`ownerCatalogFilters`) and the owner's payout list, on every offer relay,
+ * kept alive. Events are checked for their signature when they arrive; of a
+ * listing or an authorization only the newest per author and `d` is kept.
+ * `firstSeen` is the earliest copy on any relay. The gate (`gateLive`) is the
+ * required relay, or every other offer relay together, read through to EOSE on
+ * every filter and still open.
+ */
+export class CatalogListener {
+  private readonly events = new Map<string, NostrEvent>();
+  private readonly slots = new Map<string, string>();
+  private readonly seen = new Map<string, number>();
+  private readonly startTimer: (task: () => void, ms: number) => () => void;
+  private readonly subscriptions = new Map<string, { close(): void }[]>();
+  private readonly readThrough = new Set<string>();
+  private readonly attempts = new Map<string, number>();
+  private readonly timers = new Set<() => void>();
+  private writersKey = '';
+  private writers: string[] = [];
+  private candidates: string[] = [];
+  private generation = 0;
+  private closed = false;
+
+  constructor(private readonly options: CatalogListenerOptions) {
+    this.startTimer =
+      options.setTimer ??
+      ((task, ms) => {
+        const handle = setTimeout(task, ms);
+        return () => clearTimeout(handle);
+      });
+  }
+
+  /** Every event held. */
+  all(): NostrEvent[] {
+    return [...this.events.values()];
+  }
+
+  firstSeen(id: string): number | undefined {
+    return this.seen.get(id);
+  }
+
+  /** Whether the gate's relay set is read through and open (commerce `passesEoseGate`). */
+  gateLive(): boolean {
+    return passesEoseGate(this.readThrough);
+  }
+
+  /**
+   * Listen with `writers` (the current `W`) and the deletions of every key the
+   * owner's authorizations name (`candidates`). Subscriptions are opened again
+   * only when either set changed: true then, and the gate is down until every
+   * relay is read through again.
+   */
+  watch(candidates: Iterable<string>, writers: Iterable<string>): boolean {
+    if (this.closed) {
+      return false;
+    }
+    const sortedCandidates = [...new Set(candidates)].sort();
+    const sorted = [...new Set(writers)].sort();
+    const key = `${sortedCandidates.join(',')}|${sorted.join(',')}`;
+    if (key === this.writersKey && this.subscriptions.size > 0) {
+      return false;
+    }
+    this.writersKey = key;
+    this.writers = sorted;
+    this.candidates = sortedCandidates;
+    this.generation += 1;
+    for (const relay of this.options.relays) {
+      this.open(relay, this.generation);
+    }
+    return true;
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const cancel of this.timers) {
+      cancel();
+    }
+    this.timers.clear();
+    for (const list of this.subscriptions.values()) {
+      for (const subscription of list) {
+        subscription.close();
+      }
+    }
+    this.subscriptions.clear();
+    this.readThrough.clear();
+  }
+
+  /** Arm a timer that the close cancels. */
+  schedule(task: () => void, ms: number): void {
+    if (this.closed) {
+      return;
+    }
+    let cancel: () => void = () => undefined;
+    const stop = this.startTimer(() => {
+      this.timers.delete(cancel);
+      if (!this.closed) {
+        task();
+      }
+    }, ms);
+    cancel = () => {
+      this.timers.delete(cancel);
+      stop();
+    };
+    this.timers.add(cancel);
+  }
+
+  private filters(): Filter[] {
+    const { owner } = this.options;
+    // Past the most writers a reader reads, no listings (nothing is payable; the authorizations show when it is over).
+    const listings =
+      this.writers.length > MAX_CATALOG_WRITERS ? [] : writerListingFilters(this.writers);
+    return [
+      ...authorityFilters(owner),
+      ...authorityDeletionFilters(owner, this.candidates),
+      ...listings,
+      { kinds: [KIND_PAYTO], authors: [owner] },
+    ];
+  }
+
+  private open(relay: string, generation: number): void {
+    for (const subscription of this.subscriptions.get(relay) ?? []) {
+      subscription.close();
+    }
+    this.subscriptions.set(relay, []);
+    this.readThrough.delete(relay);
+    const filters = this.filters();
+    const reached = new Set<number>();
+    let failed = false;
+    const list: { close(): void }[] = [];
+    filters.forEach((filter, index) => {
+      let stored = true;
+      let subscription: { close(): void } | undefined;
+      subscription = this.options.pool.subscribe([relay], filter, {
+        onevent: (event) => {
+          if (!this.closed && generation === this.generation) {
+            this.take(event, stored);
+          }
+        },
+        oneose: () => {
+          stored = false;
+          if (this.closed || generation !== this.generation || failed) {
+            return;
+          }
+          reached.add(index);
+          if (reached.size === filters.length) {
+            this.readThrough.add(relay);
+            this.attempts.set(relay, 0);
+            this.options.onChange();
+          }
+        },
+        onclose: (reasons) => {
+          if (this.closed || generation !== this.generation || failed) {
+            return;
+          }
+          failed = true;
+          this.readThrough.delete(relay);
+          for (const other of list) {
+            if (other !== subscription) {
+              other.close();
+            }
+          }
+          const attempt = this.attempts.get(relay) ?? 0;
+          this.attempts.set(relay, attempt + 1);
+          const pause =
+            RESUBSCRIBE_BACKOFF_MS[Math.min(attempt, RESUBSCRIBE_BACKOFF_MS.length - 1)] ?? 60_000;
+          this.options.log(
+            `catalog subscription on ${relay} closed (${reasons.join(', ')}); again in ${pause} ms`,
+          );
+          this.schedule(() => {
+            if (generation === this.generation) {
+              this.open(relay, generation);
+            }
+          }, pause);
+        },
+      });
+      list.push(subscription);
+    });
+    this.subscriptions.set(relay, list);
+  }
+
+  /** Hold one event (signature checked; the newest per slot), noting when it was first seen. */
+  private take(event: NostrEvent, stored: boolean): void {
+    const now = this.options.now();
+    const seenAt = stored
+      ? Math.min(now, Math.max(event.created_at, this.options.storedFloor))
+      : now;
+    const known = this.seen.get(event.id);
+    if (known !== undefined) {
+      if (seenAt < known) {
+        this.seen.set(event.id, seenAt);
+      }
+      return;
+    }
+    if (!verifyEvent(event)) {
+      return;
+    }
+    const slot = slotOf(event);
+    if (slot !== undefined) {
+      const heldId = this.slots.get(slot);
+      const held = heldId === undefined ? undefined : this.events.get(heldId);
+      if (
+        held !== undefined &&
+        (held.created_at > event.created_at ||
+          (held.created_at === event.created_at && held.id < event.id))
+      ) {
+        this.seen.set(event.id, seenAt);
+        return;
+      }
+      if (held !== undefined) {
+        this.events.delete(held.id);
+      }
+      this.slots.set(slot, event.id);
+    }
+    this.events.set(event.id, event);
+    this.seen.set(event.id, seenAt);
+    this.options.onChange();
   }
 }

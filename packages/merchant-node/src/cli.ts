@@ -11,6 +11,7 @@ import { splitNip05 } from '@elisym/commerce';
 import { createSolanaRpc } from '@solana/kit';
 import { SimplePool } from 'nostr-tools/pool';
 import { ADMIN_HOST, DEFAULT_ADMIN_PORT, isAdminPort, startAdminServer } from './admin-server';
+import { readOwnerCatalog } from './catalog-reads';
 import { type RelayView, checkDomain, checkInboxRelays } from './checks';
 import { type MerchantConfig, configTemplate, loadConfig } from './config';
 import { OFFER_RELAYS } from './constants';
@@ -41,21 +42,27 @@ import {
 import {
   type LedgerState,
   type WebhookOutbox,
+  catalogLedger,
+  hasOpenUnmatched,
+  loadLedger,
   openLedger,
   openLedgerForUpgrade,
   saveLedger,
 } from './ledger';
 import { printable } from './printable';
+import { literalDirsAtUpgrade } from './product-dirs';
 import {
   PRODUCT_FILE,
   type Product,
   loadProducts,
+  productDirNames,
   productTemplateText,
   uneditedProducts,
 } from './products';
 import { setupPublisher } from './publish';
+import { planPull, recordPull } from './pull';
 import { listeningPool } from './relay-pool';
-import { runSetupPass } from './setup-ledger';
+import { literalDirsOf, nodeWriters, runSetupPass, setupCaseFoldRefusals } from './setup-ledger';
 import {
   lostHistoryProblem,
   productPriceProblems,
@@ -110,6 +117,13 @@ const USAGE = `usage: elisym-merchant <command> [--home <dir>]
   webhook resend <buyer>:<orderId>
          send the order.paid webhook of any paid order again (receivers dedupe on its
          event id); retry and resend need the node stopped
+  pull <d>
+         write products/<d>/PRODUCT.md from the owner catalog's current version of
+         product <d> (written by another key of the owner, e.g. in Askr); setup then
+         takes your edits over it (needs the node stopped)
+  dismiss <buyer>:<orderId> [--yes]
+         stop listing an order's payment that matched no terms as refundable (after
+         refunding it some other way); a refund by hand closes it too
 
 The home is --home, else $ELISYM_MERCHANT_HOME, else ~/.elisym-merchant.
 It holds the store's secret keys: keep it private and back it up. init encrypts
@@ -222,7 +236,10 @@ function parseArgs(argv: readonly string[]): Args {
     ) {
       args.target = arg;
     } else if (
-      (args.command === 'complete' || args.command === 'refund') &&
+      (args.command === 'complete' ||
+        args.command === 'refund' ||
+        args.command === 'pull' ||
+        args.command === 'dismiss') &&
       args.target === undefined &&
       arg !== undefined &&
       !arg.startsWith('--')
@@ -379,12 +396,30 @@ async function reportDomain(
  */
 function loadStore(home: MerchantHome): { config: MerchantConfig; products: Map<string, Product> } {
   const config = loadConfig(home.config);
-  const products = loadProducts(home.products);
+  const products = loadProducts(home.products, undefined, recordedLiterals(home));
   const problem = productPriceProblems(config, products.values());
   if (problem !== undefined) {
     throw new Error(problem);
   }
   return { config, products };
+}
+
+/**
+ * The literal `x-` directories the home's ledger recorded (D7), or `undefined`
+ * when none is recorded yet (every `x-` name then reads literally, as before).
+ */
+function recordedLiterals(home: MerchantHome): ReadonlySet<string> | undefined {
+  try {
+    return literalDirsOf(loadLedger(home.ledger).state);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Record the home's literal `x-` directories once, at the first run of a catalog-aware node (D7). */
+function upgradeLiterals(home: MerchantHome, state: LedgerState): void {
+  const ledger = catalogLedger(state);
+  ledger.literalDirs ??= literalDirsAtUpgrade(productDirNames(home.products));
 }
 
 /** The reader of the elisym fee config over the config RPC (see `feeConfigRpcUrl`). */
@@ -431,6 +466,7 @@ async function setup(home: MerchantHome): Promise<void> {
   // Converted to this version and saved before any relay or chain is
   // contacted: from here an older node refuses this home.
   const state = openLedgerForUpgrade(home.ledger, (read) => refuseLostHistory(read, products));
+  upgradeLiterals(home, state);
   // Only a node that can judge split payments declares fee support: the config
   // RPC's cluster is checked and the treasuries are read and saved before
   // anything is published.
@@ -468,10 +504,14 @@ async function setup(home: MerchantHome): Promise<void> {
       payouts: config.payouts,
       payoutsString: JSON.stringify(config.payouts),
       storeSecretKey: keys.storeSecretKey,
-      sign: ({ startedAt, paytoCreatedAt }) =>
-        buildStoreWideEvents(config, keys, startedAt, paytoCreatedAt, declaration.declare),
+      sign: ({ startedAt, paytoCreatedAt, authority }) =>
+        buildStoreWideEvents(config, keys, startedAt, paytoCreatedAt, declaration.declare, {
+          authority,
+          catalog: config.catalog === true,
+        }),
       publish: publisher.publish,
       now: nowSecs,
+      catalogEnabled: config.catalog === true,
     });
     const { missedDefaults } = publisher;
     saveLedger(home.ledger, state);
@@ -481,13 +521,27 @@ async function setup(home: MerchantHome): Promise<void> {
       `fee     ${declaration.declare ? 'protocol-fee support declared' : 'protocol-fee support NOT declared (see the warning above)'}`,
     );
     console.log('memo    marked Tempo memos declared');
+    console.log(
+      `catalog ${config.catalog === true ? 'sells the owner catalog (declared)' : 'own listings only ("catalog": true in config.json sells the owner catalog)'}`,
+    );
     const hints = config.inboxRelays.slice(0, 2);
     for (const outcome of outcomes) {
       const selling = outcome.onSale ? 'on sale' : 'stopped';
-      const what = { out: 'published', unchanged: 'unchanged', failed: 'failed' }[outcome.listing];
+      const what = {
+        out: 'published',
+        unchanged: outcome.foreign === true ? 'kept (another writer edited it)' : 'unchanged',
+        failed: 'failed',
+        refused: 'refused',
+      }[outcome.listing];
       console.log(
         `product ${outcome.d} ${selling} ${what} ${productNaddr(loaded.storePubkey, outcome.d, hints)}`,
       );
+      if (outcome.problem !== undefined) {
+        console.log(`warning ${outcome.problem}`);
+      }
+      for (const warning of outcome.warnings ?? []) {
+        console.log(`warning ${warning}`);
+      }
     }
     await reportDomain(
       home,
@@ -585,7 +639,16 @@ async function run(home: MerchantHome): Promise<void> {
   // contacted: from here an older node refuses this home. Only setup declares
   // fee support; run converts and publishes nothing.
   const state = openLedgerForUpgrade(home.ledger, (read) => refuseLostHistory(read, products));
+  upgradeLiterals(home, state);
   const views = await refuseOffersNotHonoured(pool, config, loaded, state, products);
+  const refusedDs = setupCaseFoldRefusals(
+    state,
+    products.keys(),
+    Object.keys(state.catalog?.watched ?? {}),
+  );
+  for (const problem of refusedDs.values()) {
+    log(`warning: ${problem}`);
+  }
   // The config RPC's cluster is checked before any of its answers is used: a
   // mismatch stops the node, an endpoint down is asked again every sweep.
   const treasuries = treasuryReader(config);
@@ -624,6 +687,9 @@ async function run(home: MerchantHome): Promise<void> {
     eip3009: evmContexts,
     ...(outbox === undefined ? {} : { outbox }),
     ...(target === undefined ? {} : { webhook: { target, userAgent: USER_AGENT } }),
+    ownerPubkey: loaded.ownerPubkey,
+    catalogEnabled: config.catalog === true,
+    refusedDs: new Set(refusedDs.keys()),
     log,
     now: nowSecs,
     stop: () => process.exit(1),
@@ -721,6 +787,80 @@ async function webhookCommand(home: MerchantHome, args: Args): Promise<void> {
     return;
   }
   throw new Error('webhook takes test, retry <buyer>:<orderId> or resend <buyer>:<orderId>');
+}
+
+/**
+ * `pull <d>`: write products/<d>/PRODUCT.md from the owner catalog's current
+ * version (see `planPull`) and record it as the version the product is based
+ * on, so setup takes the merchant's next edit over it. Needs the node stopped.
+ */
+async function pull(home: MerchantHome, d: string | undefined): Promise<void> {
+  if (d === undefined) {
+    throw new Error('pull needs the product id: pull <d>');
+  }
+  const config = loadConfig(home.config);
+  const loaded = loadKeys(home);
+  takeLock(home);
+  const state = openLedger(home.ledger);
+  upgradeLiterals(home, state);
+  const pool = new SimplePool();
+  let read: Awaited<ReturnType<typeof readOwnerCatalog>>;
+  try {
+    read = await readOwnerCatalog(pool, OFFER_RELAYS, loaded.ownerPubkey, nowSecs(), [d]);
+  } finally {
+    pool.destroy();
+  }
+  if (!read.ok) {
+    throw new Error(read.problem);
+  }
+  const writers = nodeWriters(read.writers, loaded.storePubkey, config.catalog === true);
+  const plan = planPull(
+    read.events,
+    writers,
+    d,
+    nowSecs(),
+    productDirNames(home.products),
+    literalDirsOf(state),
+  );
+  if (!plan.ok) {
+    throw new Error(plan.problem);
+  }
+  const dir = join(home.products, plan.dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, PRODUCT_FILE), plan.text, { mode: 0o600 });
+  recordPull(state, plan);
+  saveLedger(home.ledger, state);
+  console.log(`product ${join(dir, PRODUCT_FILE)} written from version ${plan.basedOn}`);
+  console.log('next    edit it if you like, then run setup');
+}
+
+/** `dismiss <buyer>:<orderId>`: the order's unmatched payments (D11) are no longer listed as refundable. */
+async function dismiss(home: MerchantHome, args: Args): Promise<void> {
+  if (args.target === undefined) {
+    throw new Error('dismiss needs the order: <buyer>:<orderId> (see orders)');
+  }
+  takeLock(home);
+  const state = openLedger(home.ledger);
+  const order = state.orders[args.target];
+  if (order === undefined || !hasOpenUnmatched(order)) {
+    throw new Error(`${args.target} holds no unmatched payment`);
+  }
+  if (!args.yes && !(await confirm(`dismiss the unmatched payments of ${args.target}?`))) {
+    throw new Error('not dismissed');
+  }
+  order.unmatchedDismissed = true;
+  saveLedger(home.ledger, state);
+  console.log(`order   ${args.target}: unmatched payments dismissed`);
+}
+
+async function confirm(question: string): Promise<boolean> {
+  const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await prompt.question(`${question} [y/N] `);
+    return answer.trim().toLowerCase() === 'y';
+  } finally {
+    prompt.close();
+  }
 }
 
 async function check(home: MerchantHome): Promise<void> {
@@ -988,6 +1128,14 @@ async function main(): Promise<void> {
       return;
     case 'webhook':
       await webhookCommand(home, args);
+      process.exit(0);
+      return;
+    case 'pull':
+      await pull(home, args.target);
+      process.exit(0);
+      return;
+    case 'dismiss':
+      await dismiss(home, args);
       process.exit(0);
       return;
     default:

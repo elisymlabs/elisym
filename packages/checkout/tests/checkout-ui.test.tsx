@@ -16,7 +16,14 @@ import {
 } from '../scripts/fixtures/canned';
 import { type Actions, Checkout, FINISH_FILL_MS, FINISH_WAIT_MS } from '../src/app/Checkout';
 import type { Screen } from '../src/app/controller';
-import type { Banner, Paying, Problem, Receipt, View } from '../src/app/session';
+import {
+  type Banner,
+  type Paying,
+  type Problem,
+  type Receipt,
+  type View,
+  storeInfoOf,
+} from '../src/app/session';
 import { BASE_GLYPH, SOLD_OUT_GLYPH } from '../src/app/ui/glyphs';
 import { PROBLEM_PLACE } from '../src/app/ui/panel';
 import type { PurchasesSource } from '../src/app/ui/PurchasesStep';
@@ -27,6 +34,7 @@ import {
   EIP3009_TWO_PROMPTS,
   EIP3009_WAIT,
   FEE_HIDES_EIP3009,
+  REFUSALS,
   STEPPER_STAGES,
   receiptText as fullReceiptText,
 } from '../src/app/ui/text';
@@ -258,6 +266,7 @@ const WALLET_PROBLEMS: Problem[] = [
   { reason: 'fee_config_invalid' },
   { reason: 'wallet_payment_failed' },
   { reason: 'rpc_error' },
+  { reason: 'store_unreachable' },
   { reason: 'clock_skew' },
   { reason: 'wrong_chain' },
   { reason: 'rejected' },
@@ -1699,11 +1708,82 @@ describe('a sold-out product', () => {
     expect(ui.text()).not.toContain(SOLD_OUT);
   });
 
+  it('shows each owner-catalog refusal in its own words, with no verifier note', () => {
+    for (const [reason, words] of [
+      ['not_payable', 'This product cannot be bought with PayCore checkout right now.'],
+      ['store_unreachable', 'Reload the page to try again.'],
+      ['store_misconfigured', 'Contact the store.'],
+    ] as const) {
+      const ui = mount(undefined);
+      ui.draw({ screen: { kind: 'refused', reason } });
+      expect(ui.alerts().join(' ')).toContain(REFUSALS[reason]);
+      expect(ui.alerts().join(' ')).toContain(words);
+      expect(ui.text()).not.toContain(REFUSALS.offer_refused);
+      expect(ui.text()).not.toContain(SOLD_OUT);
+    }
+  });
+
+  it('a press that could not read the store relays says to try again, among the wallets', () => {
+    const offer = cannedOffer();
+    const ui = withWallets(offerView(offer));
+    ui.draw({ view: offerView(offer, { problem: { reason: 'store_unreachable' } }) });
+    const section = ui.container.querySelector('[data-step="wallets"]');
+    expect(section?.textContent).toContain(
+      'The store’s relays could not be reached. Try again in a moment.',
+    );
+    expect(ui.text()).not.toContain('Not available');
+  });
+
   it('a followed order of a product stopped since: the problem says so', () => {
     const ui = mount(waitingView(about, paying, { problem: { reason: 'sold_out' } }));
     expect(ui.text()).toContain(
       'This product is sold out now. Your earlier order is still being checked.',
     );
+  });
+});
+
+describe('the listing author', () => {
+  const OTHER_WRITER = 'b'.repeat(60) + 'cafe';
+
+  function listedBy(author: string): ReadyOffer {
+    const offer = cannedOffer();
+    return { ...offer, offer: { ...offer.offer, listing: { ...offer.offer.listing, author } } };
+  }
+
+  it('names another writer key of the owner, shortened, the full key in its title', () => {
+    const ui = mount(offerView(listedBy(OTHER_WRITER)));
+    const line = ui.container.querySelector('header .listed-by');
+    expect(line?.textContent).toBe('Listed by another key of this store’s owner: bbbbbb…cafe');
+    expect(line?.getAttribute('title')).toBe(OTHER_WRITER);
+  });
+
+  it('is read from the verified offer: only an author other than the store', () => {
+    const offer = cannedOffer();
+    expect(storeInfoOf(listedBy(OTHER_WRITER).offer)).toMatchObject({
+      level: offer.offer.level,
+      listedBy: OTHER_WRITER,
+    });
+    expect(storeInfoOf(offer.offer)).not.toHaveProperty('listedBy');
+    // An order's snapshot from before the owner catalog names no author.
+    const { listing: _listing, ...older } = offer.offer;
+    expect(storeInfoOf(older as typeof offer.offer)).not.toHaveProperty('listedBy');
+  });
+
+  it('says nothing new when the store wrote the listing itself', () => {
+    const offer = cannedOffer();
+    const ui = mount(offerView(listedBy(offer.offer.storePubkey)));
+    expect(ui.container.querySelector('.listed-by')).toBeNull();
+    expect(ui.text()).not.toContain('Listed by');
+  });
+
+  it('names it on the progress views too, and never for an order’s old snapshot', () => {
+    const about = aboutOf(cannedOffer());
+    const ui = mount(
+      waitingView({ ...about, store: { ...about.store, listedBy: OTHER_WRITER } }, paying),
+    );
+    expect(ui.container.querySelector('.listed-by')?.getAttribute('title')).toBe(OTHER_WRITER);
+    ui.draw({ view: waitingView({ ...about, store: { name: about.store.name } }, paying) });
+    expect(ui.container.querySelector('.listed-by')).toBeNull();
   });
 });
 

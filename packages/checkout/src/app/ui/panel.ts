@@ -19,6 +19,7 @@ export const PROBLEM_PLACE = {
   tempo_unsupported: 'wallets',
   wallet_busy: 'wallets',
   rpc_error: 'wallets',
+  store_unreachable: 'wallets',
   clock_skew: 'wallets',
   wrong_chain: 'wallets',
   rejected: 'wallets',

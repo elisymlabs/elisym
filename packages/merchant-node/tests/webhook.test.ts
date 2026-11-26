@@ -222,6 +222,8 @@ describe('the order.paid body', () => {
         buyerPubkey: BUYER,
         customerRef: 'user-123',
         product: { address: PRODUCT },
+        // No terms recorded an author: the store wrote the listing.
+        listing: { author: STORE },
         payment: {
           asset: USDC_DEVNET_CAIP19,
           amount: '1500000',
@@ -486,7 +488,16 @@ describe('the webhook URL', () => {
       configProblems({ ...config, webhook: { url: 'http://127.0.0.1/h', allowInsecure: true } }),
     ).toEqual([]);
     expect(
-      configProblems({ ...config, webhook: { url: 'https://shop.example.com/h', events: [] } }),
+      configProblems({ ...config, webhook: { url: 'https://shop.example.com/h', secret: 'x' } }),
+    ).not.toEqual([]);
+    expect(
+      configProblems({
+        ...config,
+        webhook: { url: 'https://shop.example.com/h', events: ['catalog.foreign_reprice'] },
+      }),
+    ).toEqual([]);
+    expect(
+      configProblems({ ...config, webhook: { url: 'https://shop.example.com/h', events: ['x'] } }),
     ).not.toEqual([]);
   });
 });

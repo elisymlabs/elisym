@@ -26,8 +26,10 @@ import {
   WEBHOOK_MAX_PAUSE_SECS,
   WEBHOOK_TIMEOUT_MS,
 } from './constants';
-import type { LedgerState, MerchantOrder, WebhookEntry } from './ledger';
+import type { CatalogWebhook, LedgerState, MerchantOrder, WebhookEntry } from './ledger';
 import { printable } from './printable';
+import { productDOf } from './products';
+import { termsAuthorAt } from './terms';
 
 export const WEBHOOK_SECRET_ENV = 'ELISYM_MERCHANT_WEBHOOK_SECRET';
 export const WEBHOOK_SECRET_FILE_ENV = 'ELISYM_MERCHANT_WEBHOOK_SECRET_FILE';
@@ -122,6 +124,8 @@ export function orderPaidBody(
   order: MerchantOrder,
   entry: Pick<WebhookEntry, 'eventId'>,
   store: { storePubkey: string },
+  /** The store's terms, to name the listing author whose price was paid. */
+  terms: LedgerState['terms'] = [],
 ): string {
   const paid = order.paid;
   if (paid === undefined) {
@@ -147,8 +151,19 @@ export function orderPaidBody(
     orderId: order.orderId,
     buyerPubkey: order.buyerPubkey,
     ...(order.customerRef === undefined ? {} : { customerRef: order.customerRef }),
-    // The product the order named: every order carries one.
+    // The product the order named: every order carries one. Its `d` may hold
+    // `:`: split the address on the first two only.
     product: { address: order.product },
+    // Who wrote the listing whose price was paid: the store, or another key of the owner catalog.
+    listing: {
+      author:
+        termsAuthorAt(
+          terms,
+          productDOf(order.product),
+          { caip19: paid.caip19, amount: paid.amount },
+          paid.blockTime,
+        ) ?? store.storePubkey,
+    },
     payment: {
       asset: paid.caip19,
       amount: paid.amount,
@@ -160,7 +175,38 @@ export function orderPaidBody(
       paidAt: paid.blockTime,
     },
     ...(order.email === undefined ? {} : { email: order.email }),
-  } satisfies OrderPaidWebhookEvent);
+  } satisfies OrderPaidWebhookEvent & { listing: { author: string } });
+}
+
+/** The body of a `catalog.foreign_reprice` event (D2): another writer of the owner catalog repriced a product. */
+export function foreignRepriceBody(input: {
+  eventId: string;
+  storePubkey: string;
+  address: string;
+  author: string;
+  fromUsd: string;
+  toUsd: string;
+  /** The change in basis points of the old price, absent when the old price was 0. */
+  changeBps?: string;
+  /** Why it is reported: a large change, or too many foreign reprices within an hour. */
+  reason: 'large_change' | 'many_reprices';
+  at: number;
+}): string {
+  return JSON.stringify({
+    event: 'catalog.foreign_reprice',
+    eventId: input.eventId,
+    store: input.storePubkey,
+    product: { address: input.address },
+    listing: { author: input.author },
+    price: {
+      from: input.fromUsd,
+      to: input.toUsd,
+      currency: 'USD',
+      ...(input.changeBps === undefined ? {} : { changeBps: input.changeBps }),
+    },
+    reason: input.reason,
+    at: input.at,
+  });
 }
 
 /** A `test` body: it checks the receiver's signature check, and credits nothing. */
@@ -355,16 +401,34 @@ export class WebhookSender {
   async tick(): Promise<void> {
     const { state, commit, log, now } = this.deps;
     const at = now();
-    const due: { order: MerchantOrder; entry: WebhookEntry }[] = [];
+    const due: DueWebhook[] = [];
+    const isDue = (entry: WebhookEntry | undefined): entry is WebhookEntry =>
+      entry?.state === 'pending' && entry.nextAt <= at && !this.inFlight.has(entry.eventId);
     for (const order of Object.values(state.orders)) {
       const entry = order.webhook;
-      if (entry?.state === 'pending' && entry.nextAt <= at && !this.inFlight.has(entry.eventId)) {
-        due.push({ order, entry });
+      if (isDue(entry)) {
+        due.push({
+          label: order.key,
+          entry,
+          name: 'order.paid',
+          body: () => orderPaidBody(order, entry, this.deps.store, state.terms),
+        });
+      }
+    }
+    for (const queued of state.catalog?.webhooks ?? []) {
+      if (isDue(queued.entry)) {
+        due.push({
+          label: queued.label,
+          entry: queued.entry,
+          name: queued.name,
+          body: () => queued.body,
+        });
       }
     }
     due.sort((left, right) => left.entry.nextAt - right.entry.nextAt);
     const sends: Promise<void>[] = [];
-    for (const { order, entry } of due) {
+    for (const item of due) {
+      const { entry } = item;
       if (this.inFlight.size >= MAX_WEBHOOKS_IN_FLIGHT) {
         break;
       }
@@ -373,22 +437,23 @@ export class WebhookSender {
         commit(() => {
           this.inFlight.delete(entry.eventId);
           entry.state = 'failed';
-          log(`webhook ${entry.eventId} for ${order.key}: failed, past its deadline`);
+          log(`webhook ${entry.eventId} for ${item.label}: failed, past its deadline`);
         });
         continue;
       }
-      sends.push(this.send(order, entry));
+      sends.push(this.send(item));
     }
     await Promise.all(sends);
   }
 
-  private async send(order: MerchantOrder, entry: WebhookEntry): Promise<void> {
-    const { target, store, commit, log, now, userAgent } = this.deps;
+  private async send(item: DueWebhook): Promise<void> {
+    const { entry } = item;
+    const { target, commit, log, now, userAgent } = this.deps;
     let result: SendResult;
     try {
       result = await sendWebhook(
         target,
-        { name: 'order.paid', eventId: entry.eventId, body: orderPaidBody(order, entry, store) },
+        { name: item.name, eventId: entry.eventId, body: item.body() },
         {
           now,
           userAgent,
@@ -403,9 +468,17 @@ export class WebhookSender {
     commit(() => {
       this.inFlight.delete(entry.eventId);
       applySendResult(entry, result, now(), random);
-      log(`webhook ${entry.eventId} for ${order.key}: ${outcomeText(entry, result)}`);
+      log(`webhook ${entry.eventId} for ${item.label}: ${outcomeText(entry, result)}`);
     });
   }
+}
+
+/** One webhook due: an order's `order.paid`, or a queued catalog event. */
+interface DueWebhook {
+  label: string;
+  entry: WebhookEntry;
+  name: CatalogWebhook['name'] | 'order.paid';
+  body: () => string;
 }
 
 /** One attempt's outcome, as logged and printed. */

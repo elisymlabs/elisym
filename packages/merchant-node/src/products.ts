@@ -11,13 +11,8 @@ import { LIMITS } from '@elisym/commerce';
 import YAML from 'yaml';
 import * as z from 'zod';
 import type { MerchantOrder } from './ledger';
-import {
-  MAX_PRODUCT_TITLE,
-  PRICE_PROBLEM,
-  PRODUCT_D_RE,
-  isHttpsUrl,
-  isPriceUsd,
-} from './product-rules';
+import { productDOfDir } from './product-dirs';
+import { MAX_PRODUCT_TITLE, PRICE_PROBLEM, isHttpsUrl, isPriceUsd } from './product-rules';
 
 export { PRICE_RE, PRODUCT_D_RE } from './product-rules';
 
@@ -44,8 +39,10 @@ export const DELIVERY_REMOVED =
 const BOM = String.fromCharCode(0xfeff);
 
 export interface Product {
-  /** The directory name: the listing's `d`. */
+  /** The listing's `d`: the directory name, or what an encoded one stands for (see `product-dirs`). */
   d: string;
+  /** The directory name under `products/`. */
+  dir: string;
   title: string;
   /** The markdown body: the listing's description. */
   description: string;
@@ -92,7 +89,7 @@ const frontmatterSchema = z
   .strict();
 
 type Parsed =
-  | { ok: true; product: Omit<Product, 'd' | 'file'> }
+  | { ok: true; product: Omit<Product, 'd' | 'dir' | 'file'> }
   | { ok: false; problems: string[] };
 
 /**
@@ -162,13 +159,28 @@ export function parseProductText(text: string): Parsed {
   };
 }
 
+/** The names of the directories under `dir` that may hold a product (not `.`-names), sorted. */
+export function productDirNames(dir: string, fs: ProductsFs = nodeFs): string[] {
+  if (!fs.existsSync(dir) || !fs.lstatSync(dir).isDirectory()) {
+    return [];
+  }
+  return [...fs.readdirSync(dir)]
+    .filter((name) => !name.startsWith('.') && fs.lstatSync(join(dir, name)).isDirectory())
+    .sort();
+}
+
 /**
- * Read every product under `dir`, keyed by its exact directory name. Entries
- * starting with `.` are never products and are skipped, as are files placed
- * directly in `dir`; every other problem refuses the lot, naming each file. A
- * missing `dir` holds no products.
+ * Read every product under `dir`, keyed by its `d` (the directory name, or the
+ * id an encoded name stands for; `literals` as `productDOfDir` takes them).
+ * Entries starting with `.` are never products and are skipped, as are files
+ * placed directly in `dir`; every other problem refuses the lot, naming each
+ * file. A missing `dir` holds no products.
  */
-export function loadProducts(dir: string, fs: ProductsFs = nodeFs): Map<string, Product> {
+export function loadProducts(
+  dir: string,
+  fs: ProductsFs = nodeFs,
+  literals?: ReadonlySet<string>,
+): Map<string, Product> {
   const products = new Map<string, Product>();
   if (!fs.existsSync(dir)) {
     return products;
@@ -191,9 +203,10 @@ export function loadProducts(dir: string, fs: ProductsFs = nodeFs): Map<string, 
       }
       continue;
     }
-    if (!PRODUCT_D_RE.test(name)) {
+    const d = productDOfDir(name, literals);
+    if (d === undefined) {
       problems.push(
-        `${where}: a product directory is named 1-64 letters, digits, dots, dashes or underscores, starting with a letter or digit`,
+        `${where}: a product directory is named 1-64 letters, digits, dots, dashes or underscores, starting with a letter or digit (or x- and the encoding \`pull\` writes)`,
       );
       continue;
     }
@@ -213,7 +226,12 @@ export function loadProducts(dir: string, fs: ProductsFs = nodeFs): Map<string, 
       problems.push(...parsed.problems.map((problem) => `${where}/${PRODUCT_FILE}: ${problem}`));
       continue;
     }
-    products.set(name, { d: name, ...parsed.product, file });
+    const twin = products.get(d);
+    if (twin !== undefined) {
+      problems.push(`${where}: the same product as products/${twin.dir}: remove one of them`);
+      continue;
+    }
+    products.set(d, { d, dir: name, ...parsed.product, file });
   }
   if (problems.length > 0) {
     throw new Error(`the products are not usable:\n- ${problems.join('\n- ')}`);
@@ -259,4 +277,30 @@ export function productTemplateText(): string {
   return ['---', `title: ${TEMPLATE_TITLE}`, 'priceUsd: "10"', '---', '', TEMPLATE_BODY, ''].join(
     '\n',
   );
+}
+
+/** The fields `pull` writes a PRODUCT.md from (an owner-catalog version's PayCore fields). */
+export type PulledFields = Pick<
+  Product,
+  'title' | 'description' | 'summary' | 'url' | 'priceUsd' | 'onSale'
+>;
+
+/**
+ * A PRODUCT.md holding `fields`, in the shape `parseProductText` reads back
+ * to the same fields: YAML frontmatter (the price quoted), then the body.
+ */
+export function productText(fields: PulledFields): string {
+  const frontmatter: Record<string, string | boolean> = {
+    title: fields.title,
+    priceUsd: fields.priceUsd,
+    onSale: fields.onSale,
+  };
+  if (fields.summary !== undefined) {
+    frontmatter.summary = fields.summary;
+  }
+  if (fields.url !== undefined) {
+    frontmatter.url = fields.url;
+  }
+  const yaml = YAML.stringify(frontmatter, { defaultStringType: 'QUOTE_DOUBLE', lineWidth: 0 });
+  return ['---', yaml.trimEnd(), '---', '', fields.description, ''].join('\n');
 }

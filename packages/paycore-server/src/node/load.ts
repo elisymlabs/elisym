@@ -323,6 +323,8 @@ export function railConfig(
 export function productOf(row: ProductRow, soldOut = false): Product {
   return {
     d: row.d,
+    // A row has no directory: its id stands in for one in messages.
+    dir: row.d,
     title: row.title,
     description: row.description,
     ...(row.summary === null ? {} : { summary: row.summary }),
@@ -382,6 +384,18 @@ export async function readProducts(
   );
   const soldOut = WINDING_DOWN_STATUSES.includes(status);
   return new Map(rows.map((product) => [product.d, productOf(product, soldOut)]));
+}
+
+/**
+ * The owner catalog's version each product row was saved from (D6 `basedOn`,
+ * the PUT's), by `d`: the host's record wins over the ledger's draft.
+ */
+export async function readBasedOn(db: Queryable, owner: string): Promise<Map<string, string>> {
+  const rows = await db.query<{ d: string; based_on: string }>(
+    'select d, based_on from products where owner = $1 and based_on is not null',
+    [owner],
+  );
+  return new Map(rows.map((row) => [row.d, row.based_on]));
 }
 
 /**

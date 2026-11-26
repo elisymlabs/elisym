@@ -12,6 +12,7 @@ import type { PaycoreConfig } from './config';
 import type { Db, Queryable } from './db/db';
 import type { KeyVault } from './db/keys';
 import { ImportRefused, type NewestOnRelays, importStore } from './import';
+import type { AuthorityRead } from './relay/authority';
 import { activateStore } from './state/activation';
 import type { StoreStatus } from './state/leases';
 import { parseLedger } from './state/ledger-store';
@@ -59,6 +60,8 @@ export interface CliDeps {
   now?: () => number;
   /** For `import`: the relays' newest 10133 / 30490 by an owner (`relay/newest.ts`). */
   readRelays?: NewestOnRelays;
+  /** For `import`: the owner's authorizations and their deletions, read in full (`relay/authority.ts`, D10). */
+  readAuthority?: (owner: string) => Promise<AuthorityRead>;
   /** For `import`: where the store key's passphrase is read. Default: the process environment. */
   env?: Readonly<Record<string, string | undefined>>;
 }
@@ -514,6 +517,7 @@ async function importCommand(
         vault: deps.vault,
         config: deps.config,
         readRelays: deps.readRelays,
+        ...(deps.readAuthority === undefined ? {} : { readAuthority: deps.readAuthority }),
         now,
         ...(deps.env === undefined ? {} : { env: deps.env }),
       },

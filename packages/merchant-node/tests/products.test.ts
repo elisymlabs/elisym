@@ -245,7 +245,7 @@ describe('the PRODUCT.md file', () => {
     if (!parsed.ok) {
       throw new Error(parsed.problems.join('; '));
     }
-    const product: Product = { d: 'my-product', file: 'x', ...parsed.product };
+    const product: Product = { d: 'my-product', dir: 'my-product', file: 'x', ...parsed.product };
     expect(product).toMatchObject({ title: TEMPLATE_TITLE, description: TEMPLATE_BODY });
     expect(uneditedProducts([product])).toEqual([product]);
     expect(uneditedProducts([{ ...product, title: 'Deposit 10 USD' }])).toEqual([]);

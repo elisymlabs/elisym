@@ -19,6 +19,7 @@ import { handOutcome, publishHandAnswer } from '@merchant-node/hand-publish';
 import { storeAuth } from '@merchant-node/store-node';
 import { getPublicKey } from 'nostr-tools/pure';
 import * as z from 'zod';
+import { listingRefusalCode } from '../admin/request-results';
 import {
   type AdminRequest,
   getRequest,
@@ -77,7 +78,12 @@ function passSummary(result: SetupPassResult): Record<string, unknown> {
     setup: 'done',
     payoutListOut: result.payoutListOut,
     authorizationOut: result.authorizationOut ?? null,
-    listings: result.outcomes.map((outcome) => ({ d: outcome.d, listing: outcome.listing })),
+    listings: result.outcomes.map((outcome) => ({
+      d: outcome.d,
+      listing: outcome.listing,
+      ...(outcome.problem === undefined ? {} : { refusal: listingRefusalCode(outcome.problem) }),
+      ...(outcome.foreign === true ? { foreign: true } : {}),
+    })),
     missedDefaults: result.missedDefaults,
   };
 }

@@ -31,6 +31,7 @@ const CONFIG: PaycoreConfig = {
   requiredRelay: RELAY,
   rpcs: RPCS,
   storeMoves: false,
+  catalog: false,
 };
 
 interface Run {

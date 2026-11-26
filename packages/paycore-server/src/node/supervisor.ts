@@ -10,8 +10,15 @@ import type { QueryPool } from '@merchant-node/checks';
 import { CATCH_UP_INTERVAL_MS, QUIET_SWEEP_SAVE_SECS } from '@merchant-node/constants';
 import { type LedgerState, upgradeLedger } from '@merchant-node/ledger';
 import { listeningPool } from '@merchant-node/relay-pool';
+import { setupCaseFoldRefusals } from '@merchant-node/setup-ledger';
 import { type StoreNode, startStoreNode } from '@merchant-node/store-node';
-import { ALERT_KINDS, clearAlert, raiseAlert } from '../alerts';
+import {
+  ALERT_KINDS,
+  clearAlert,
+  type ForeignRepriceNotice,
+  raiseAlert,
+  raiseForeignRepriceAlert,
+} from '../alerts';
 import type { ChainClients } from '../chain/clients';
 import type { Eip3009Boot } from '../chain/eip3009-boot';
 import type { NetworkTreasuries } from '../chain/treasuries';
@@ -20,7 +27,7 @@ import type { KeyVault } from '../db/keys';
 import type { StorePools } from '../relay/pools';
 import { type LeasedStore, type StoreStatus, releaseLeases } from '../state/leases';
 import { type LedgerHandle, PgLedgerStore } from '../state/ledger-store';
-import { formerOwners, isSwitching } from '../state/move-rows';
+import { type FormerOwner, formerOwners, isSwitching } from '../state/move-rows';
 import type { WebhookSlots } from '../webhook-fetch';
 import {
   type OperatorRpcs,
@@ -84,6 +91,8 @@ export interface SupervisorDeps {
   inboxRelayAllowlist: readonly string[];
   /** The webhook requests' User-Agent. */
   userAgent: string;
+  /** PAYCORE_CATALOG (D11): the nodes record terms for every payable owner-catalog product. Default off. */
+  catalogEnabled?: boolean;
   /**
    * The heal pass (a setup pass with the committed owner events), run as a
    * control task when the start checks find offers it can fix. The caller saves.
@@ -129,6 +138,16 @@ export function sweepPhaseDelayMs(owner: string, nowMs: number): number {
 
 /** A pool for one public read, destroyed after it. */
 export type PublicReadPool = QueryPool & { destroy: () => void };
+
+/**
+ * The owner key buyers anchor a store on (P3): the former owner of a move
+ * that has not switched (its profile still names that owner), else `owner`.
+ * The catalog watcher reads that owner's catalog.
+ */
+export function anchoredOwner(owner: string, formers: readonly FormerOwner[]): string {
+  const latest = formers.at(-1);
+  return latest !== undefined && latest.switchedAt === undefined ? latest.owner : owner;
+}
 
 interface RunningStore {
   node: StoreNode;
@@ -510,6 +529,23 @@ export class StoreSupervisor {
       const { config, handle, webhook } = bundle;
       const { state } = handle;
       const webhookStop = new AbortController();
+      // D7: `d`s equal under case folding are never sold here (warned once per start).
+      const refusedDs = setupCaseFoldRefusals(
+        state,
+        bundle.products.keys(),
+        Object.keys(state.catalog?.watched ?? {}),
+      );
+      for (const problem of refusedDs.values()) {
+        log(`warning: ${problem}`);
+      }
+      // D2: each foreign reprice the watcher reports raises the operator alert.
+      const onForeignReprice = (reprices: readonly ForeignRepriceNotice[]): void => {
+        for (const reprice of reprices) {
+          raiseForeignRepriceAlert(deps.db, owner, reprice, { now: this.now() }).catch(
+            (error: unknown) => log(`the foreign reprice alert failed: ${errorText(error)}`),
+          );
+        }
+      };
       const node = await startStoreNode({
         pool,
         config,
@@ -534,6 +570,17 @@ export class StoreSupervisor {
                 fetch: deps.webhookSlots.forStore(owner, { signal: webhookStop.signal }),
               },
             }),
+        // The catalog watcher (P3), only while the server sells the owner catalog (D11): it
+        // keeps sockets to the public offer relays, which a store's own pool otherwise never opens.
+        // It reads the owner buyers anchor on (the former owner until a move switched).
+        ...(deps.catalogEnabled === true
+          ? {
+              ownerPubkey: anchoredOwner(owner, bundle.formerOwners),
+              catalogEnabled: true,
+              refusedDs: new Set(refusedDs.keys()),
+              onForeignReprice,
+            }
+          : {}),
         log,
         now: this.now,
         stop: (problem) => this.nodeStopped(run, generation, problem),

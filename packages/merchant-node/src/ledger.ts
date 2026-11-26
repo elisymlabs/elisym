@@ -55,6 +55,14 @@ export interface MerchantOrder {
   paid?: VerifiedPayment;
   /** The `order.paid` webhook, written in the same save as `paid` (see `recordPayment`). */
   webhook?: WebhookEntry;
+  /**
+   * On-chain payments bound to this order's derived reference, to one of the
+   * owner's payout coins, that matched no terms the store offered (D11). The
+   * order is kept past the unpaid prune until refunded by hand or dismissed.
+   */
+  unmatchedPayments?: UnmatchedPayment[];
+  /** The owner dismissed this order's unmatched payments (it stays closed, and prunes as usual). */
+  unmatchedDismissed?: true;
   /** Inbox relays that took the completed status so far (persisted name): a retry goes to the others only. */
   deliveredTo?: string[];
   /** Set once the completed status counts as sent (see `deliveryDone`; persisted name). */
@@ -172,6 +180,65 @@ export interface PublishedListing {
 }
 
 /**
+ * The merchant's own input of one product as the node last wrote or adopted it
+ * (D6): the coin-free hash of its PayCore fields (`productInputHash`) and the
+ * owner catalog's effective version it was saved from or adopted (`basedOn`,
+ * which may be a tombstone or a `hidden` version).
+ */
+export interface ProductDraft {
+  inputHash: string;
+  basedOn?: string;
+}
+
+/** What the catalog watcher last made of one `d` (P3). */
+export interface WatchedListing {
+  /** The effective event's id (a version or a tombstone), or absent when no writer has a word on it. */
+  id?: string;
+  author?: string;
+  /** The effective event's `created_at`: a newer winner takes effect from its own sighting, a fallback from now. */
+  createdAt?: number;
+  /** Its USD price when it was payable: the base of the next foreign reprice's size (D2). */
+  priceUsd?: string;
+}
+
+/** The node's owner-catalog state (D6, D7, P3), absent in a home no catalog-aware node ran. */
+export interface CatalogLedger {
+  /** `x-...` directory names recorded as literal at the upgrade (D7); absent before it. */
+  literalDirs?: string[];
+  /** Per `d`: the merchant's own input, as last written or adopted. */
+  drafts: Record<string, ProductDraft>;
+  /** Per `d` the watcher recorded terms for: what it last saw win. */
+  watched: Record<string, WatchedListing>;
+  /**
+   * Seconds: the last moment the gate's relay set (the required relay, or every
+   * other offer relay together) had the catalog subscription live. A restart
+   * backdates new terms at most to here.
+   */
+  watchedSince?: number;
+  /** When each foreign reprice of the last hour was seen (D2's rate guard). */
+  foreignReprices: number[];
+  /** Opt-in catalog webhooks (D2) waiting to be sent, like an order's `order.paid` entry. */
+  webhooks?: CatalogWebhook[];
+}
+
+/** A queued `catalog.foreign_reprice` webhook: its outbox entry and the body, built when it was queued. */
+export interface CatalogWebhook {
+  name: 'catalog.foreign_reprice';
+  /** For the log: the product address. */
+  label: string;
+  entry: WebhookEntry;
+  body: string;
+}
+
+/** A payment to the owner that matches no terms (D11): kept on its order as a refundable item. */
+export interface UnmatchedPayment {
+  tx: string;
+  caip19: string;
+  /** When the node found it. */
+  at: number;
+}
+
+/**
  * The only ledger version this node writes. 4 arrived with protocol-fee
  * support: every older node refuses it ("Unknown ledger version"), so no node
  * that would refuse a fee-split payment can ever run on a home whose store
@@ -248,6 +315,8 @@ export interface LedgerState {
   treasuries: Partial<Record<Network, KnownTreasuries>>;
   /** Payments of rule-3 orders closed without an answer (see `pruneExpiredOrders`). */
   unresolvedPayments: UnresolvedPayment[];
+  /** The owner catalog (see `CatalogLedger`). */
+  catalog?: CatalogLedger;
   /**
    * `<caip2>:<tx>:<log index>` -> what a scanned USDC transfer to a payout on an
    * `eip3009` chain binds (the `AuthorizationUsed` at log index - 1), read once
@@ -322,6 +391,10 @@ export function undeliveredOrders(state: LedgerState): MerchantOrder[] {
 export function pruneExpiredOrders(state: LedgerState, now: number): UnresolvedPayment[] {
   const kept: UnresolvedPayment[] = [];
   for (const [key, order] of Object.entries(state.orders)) {
+    // An order a payment reached that matched no terms waits for its refund (D11).
+    if (hasOpenUnmatched(order)) {
+      continue;
+    }
     if (order.paid === undefined && now - order.createdAt > UNPAID_ORDER_LIFETIME_SECS) {
       for (const [tx, at] of Object.entries(order.feeUnresolved ?? {})) {
         kept.push({ key, tx, at });
@@ -332,6 +405,40 @@ export function pruneExpiredOrders(state: LedgerState, now: number): UnresolvedP
   }
   state.unresolvedPayments.push(...kept);
   return kept;
+}
+
+/** Whether `order` holds an unmatched payment (D11) the owner has not dismissed. */
+export function hasOpenUnmatched(order: MerchantOrder): boolean {
+  return (
+    order.paid === undefined &&
+    order.unmatchedDismissed !== true &&
+    (order.unmatchedPayments?.length ?? 0) > 0
+  );
+}
+
+/** Keep `tx` on `order` as an unmatched payment to the owner (D11); true when it is new. */
+export function noteUnmatchedPayment(
+  order: MerchantOrder,
+  tx: string,
+  caip19: string,
+  at: number,
+): boolean {
+  if (order.paid !== undefined || order.unmatchedPayments?.some((entry) => entry.tx === tx)) {
+    return false;
+  }
+  order.unmatchedPayments = [...(order.unmatchedPayments ?? []), { tx, caip19, at }];
+  return true;
+}
+
+/** The orders holding an unmatched payment, to surface as refundable (D11). */
+export function unmatchedOrders(state: LedgerState): MerchantOrder[] {
+  return Object.values(state.orders).filter((order) => hasOpenUnmatched(order));
+}
+
+/** The catalog ledger, made empty when a home has none yet. */
+export function catalogLedger(state: LedgerState): CatalogLedger {
+  state.catalog ??= { drafts: {}, watched: {}, foreignReprices: [] };
+  return state.catalog;
 }
 
 /**

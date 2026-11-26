@@ -138,6 +138,34 @@ describe('the screen for a page', () => {
       }),
     ).toEqual({ kind: 'refused', reason: 'offer_refused', message: 'not here' });
   });
+
+  it('gives the owner-catalog refusals screens of their own, with or without a reference', async () => {
+    const shop = makeShop();
+    const relays = new MemoryRelays(shop.events);
+    const params = {
+      naddr: shop.naddr,
+      strictOrigin: false,
+      theme: 'auto' as const,
+      collectEmail: false,
+      display: 'inline' as const,
+    };
+    for (const [refusal, reason] of [
+      ['product_not_payable', 'not_payable'],
+      ['relay_unavailable', 'store_unreachable'],
+      ['too_many_writers', 'store_misconfigured'],
+    ] as const) {
+      const deps = {
+        client: relays,
+        store,
+        loadOffer: async () => ({ ok: false, refusal, message: 'verifier words' }) as const,
+      };
+      expect(await screenForPage(params, PAGE, deps)).toEqual({ kind: 'refused', reason });
+      expect(await screenForPage({ ...params, customerRef: 'user_42' }, PAGE, deps)).toEqual({
+        kind: 'refused',
+        reason,
+      });
+    }
+  });
 });
 
 describe('a slow start', () => {

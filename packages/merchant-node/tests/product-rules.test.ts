@@ -44,8 +44,15 @@ describe('product rules (shared with the PayCore server and the hosted admin)', 
       Array(7).fill(false),
     );
     expect(PRODUCT_D_RE.test('socks_2.v-1')).toBe(true);
-    expect(PRODUCT_D_RE.test('.hidden')).toBe(false);
-    expect(PRODUCT_D_RE.test('a'.repeat(65))).toBe(false);
+    // A catalog id may start with a dot (its directory is encoded: a `.` name is never a product).
+    expect(PRODUCT_D_RE.test('.hidden')).toBe(true);
+    // The owner catalog's `d` alphabet: up to 128 characters, `:` too, never `.` or `..`.
+    expect(PRODUCT_D_RE.test('a'.repeat(128))).toBe(true);
+    expect(PRODUCT_D_RE.test('a'.repeat(129))).toBe(false);
+    expect(PRODUCT_D_RE.test('shopify:gid:1')).toBe(true);
+    expect(PRODUCT_D_RE.test('.')).toBe(false);
+    expect(PRODUCT_D_RE.test('..')).toBe(false);
+    expect(PRODUCT_D_RE.test('a/b')).toBe(false);
     expect(isStorable('ok')).toBe(true);
     expect(isStorable('a\u0000')).toBe(false);
     expect(isStorable('\ud800')).toBe(false);

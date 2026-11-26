@@ -14,6 +14,7 @@ import { ordersForRef } from './ref-scope';
 import { REFUSALS } from './ui/text';
 
 type ReadyOffer = Extract<LoadedOffer, { ok: true }>;
+type LoadRefusal = Extract<LoadedOffer, { ok: false }>['refusal'];
 
 /** Why an offer view refuses a new purchase: the store's refusal, or a stopped product. */
 export type RefusedReason = 'offer_refused' | 'sold_out';
@@ -68,6 +69,12 @@ export type RefusalReason =
   | 'offer_refused'
   /** The store stopped selling the product (its listing is not on sale). */
   | 'sold_out'
+  /** The owner catalog's newest version of the product is not one this checkout can sell. */
+  | 'not_payable'
+  /** The store's relays could not be read in full (a missed revocation or newer version): retryable. */
+  | 'store_unreachable'
+  /** The owner authorizes more catalog writers than the checkout reads: fails closed. */
+  | 'store_misconfigured'
   /** Something failed unexpectedly (storage, the network): nothing is offered. */
   | 'failed'
   /** The page passed a customer reference that is not a valid one. */
@@ -168,6 +175,10 @@ export async function screenForPage(
   if (!loaded.ok && loaded.refusal === 'product_not_on_sale') {
     return { kind: 'refused', reason: 'sold_out' };
   }
+  const owned = loaded.ok ? undefined : CATALOG_REFUSALS[loaded.refusal];
+  if (owned !== undefined) {
+    return { kind: 'refused', reason: owned };
+  }
   if (params.customerRef !== undefined) {
     // Strict origin refuses any store that is not level A on this page's domain.
     if (
@@ -182,6 +193,18 @@ export async function screenForPage(
   }
   return { kind: 'offer', offer: loaded };
 }
+
+/**
+ * The owner-catalog refusals with a screen of their own: their text says what
+ * the buyer can do (try again, or nothing), so no verifier message is shown.
+ */
+export const CATALOG_REFUSALS: Partial<
+  Record<LoadRefusal, 'not_payable' | 'store_unreachable' | 'store_misconfigured'>
+> = {
+  product_not_payable: 'not_payable',
+  relay_unavailable: 'store_unreachable',
+  too_many_writers: 'store_misconfigured',
+};
 
 /** What a page opens on: the offer to sell (maybe follow-only), or a refusal. */
 export type PageStart =
@@ -229,7 +252,7 @@ export async function openPage(
       message:
         refused.reason === 'sold_out'
           ? REFUSALS.sold_out
-          : (refused.message ?? 'This product cannot be bought here.'),
+          : (refused.message ?? REFUSALS[refused.reason]),
       orderId: followed.orderId,
     },
     refusal: refused,

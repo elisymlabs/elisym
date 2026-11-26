@@ -28,7 +28,20 @@ describe('configFromEnv', () => {
       requiredRelay: 'wss://relay.elisym.network',
       rpcs: { mainnet: { evm: {} }, devnet: { evm: {} } },
       storeMoves: false,
+      catalog: false,
     });
+  });
+
+  it('reads PAYCORE_CATALOG strictly (the D11 rollout gate): 1 or 0, unset or empty is off', () => {
+    expect(configFromEnv({ ...BASE_ENV, PAYCORE_CATALOG: '1' }).catalog).toBe(true);
+    expect(configFromEnv({ ...BASE_ENV, PAYCORE_CATALOG: '0' }).catalog).toBe(false);
+    expect(configFromEnv({ ...BASE_ENV, PAYCORE_CATALOG: '' }).catalog).toBe(false);
+    expect(configFromEnv(BASE_ENV).catalog).toBe(false);
+    for (const value of ['true', ' 1', '2']) {
+      expect(() => configFromEnv({ ...BASE_ENV, PAYCORE_CATALOG: value })).toThrow(
+        'PAYCORE_CATALOG must be 1 or 0',
+      );
+    }
   });
 
   it('reads PAYCORE_STORE_MOVES strictly: 1 or 0, unset or empty is off', () => {

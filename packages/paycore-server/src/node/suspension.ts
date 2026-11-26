@@ -14,7 +14,12 @@ import type { Db } from '../db/db';
 import type { StoreStatus } from '../state/leases';
 import { type LedgerHandle, LedgerConflict, RequestNotPending } from '../state/ledger-store';
 import { TERMS_STAND_SECS } from './load';
-import { type SetupPassDeps, SetupPassFailed, runStoreSetupPass } from './setup-pass';
+import {
+  type SetupOutcome,
+  type SetupPassDeps,
+  SetupPassFailed,
+  runStoreSetupPass,
+} from './setup-pass';
 import { controlBackoffMs } from './start-checks';
 import type { StoreSupervisor } from './supervisor';
 
@@ -34,6 +39,17 @@ export interface SuspensionDeps {
 export function outboxEmpty(state: Pick<LedgerState, 'orders'>, now: number): boolean {
   return !Object.values(state.orders).some(
     (order) => order.webhook?.state === 'pending' && order.webhook.deadline > now,
+  );
+}
+
+/**
+ * Whether `outcome` still leaves the store's own listing on sale: its sold-out
+ * listing reached no relay, or was refused (a product another writer's
+ * version stands for is that writer's, D5: never waited for).
+ */
+function soldOutPending(outcome: SetupOutcome): boolean {
+  return (
+    outcome.listing === 'failed' || (outcome.listing === 'refused' && outcome.foreign !== true)
   );
 }
 
@@ -198,11 +214,11 @@ export class Suspensions {
           ? undefined
           : 'no payout list committed: the standing terms cannot be retired';
       } else {
-        complete = result.outcomes.every((outcome) => outcome.listing !== 'failed');
+        complete = result.outcomes.every((outcome) => !soldOutPending(outcome));
       }
       if (!complete && result.kind === 'done') {
-        problem = `sold-out listings no relay took: ${result.outcomes
-          .filter((outcome) => outcome.listing === 'failed')
+        problem = `sold-out listings not out: ${result.outcomes
+          .filter((outcome) => soldOutPending(outcome))
           .map((outcome) => outcome.d)
           .join(', ')}`;
       }

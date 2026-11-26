@@ -19,6 +19,8 @@ export interface TermsPeriod {
   from: number;
   /** Seconds: when newer terms replaced them. */
   until?: number;
+  /** The writer of the listing these terms came from (the store, or another key of the owner catalog). */
+  author?: string;
 }
 
 function sameTerms(left: OfferTerms, right: OfferTerms): boolean {
@@ -42,6 +44,7 @@ export function publishTerms(
   terms: OfferTerms,
   from: number,
   until: number,
+  author?: string,
 ): TermsPeriod[] {
   const standing = periods.find(
     (period) =>
@@ -56,8 +59,35 @@ export function publishTerms(
     ...periods.map((period) =>
       period === standing ? { ...period, until: Math.max(until, period.from) } : period,
     ),
-    { terms, from },
+    author === undefined ? { terms, from } : { terms, from, author },
   ];
+}
+
+/**
+ * The writer of the listing whose terms a payment of `paid` at `blockTime`
+ * matched, or `undefined` when no period records one (terms from before the
+ * owner catalog are the store's own).
+ */
+export function termsAuthorAt(
+  periods: readonly TermsPeriod[],
+  d: string,
+  paid: { caip19: string; amount: string },
+  blockTime: number,
+): string | undefined {
+  const earliest = blockTime - TERMS_WINDOW_SECS;
+  const matching = periods.filter(
+    (period) =>
+      period.terms.d === d &&
+      period.terms.caip19 === paid.caip19 &&
+      period.from <= blockTime &&
+      (period.until === undefined || period.until > earliest),
+  );
+  const exact = matching.filter((period) => period.terms.amount === paid.amount);
+  const pool = exact.length > 0 ? exact : matching;
+  return pool.reduce<TermsPeriod | undefined>(
+    (best, period) => (best === undefined || period.from > best.from ? period : best),
+    undefined,
+  )?.author;
 }
 
 /**

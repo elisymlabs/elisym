@@ -8,7 +8,10 @@ import { MAX_RECEIPTS_PER_ORDER } from './constants';
 import { type LedgerState, type MerchantOrder, recordReport } from './ledger';
 import { type StoreRules, isDirectOrder, orderKey, receiptProblem } from './order-rules';
 
-export type StoreIdentity = StoreRules;
+/** The store as intake judges orders: its product addresses grow as the catalog watcher meets new `d`s. */
+export interface StoreIdentity extends StoreRules {
+  productAddresses: Set<string>;
+}
 
 export type IntakeResult =
   | { kind: 'ignored'; reason: IgnoreReason }
@@ -37,9 +40,11 @@ export type IgnoreReason =
   | 'not_handled';
 
 /**
- * The store as intake judges orders: every product it has a directory for,
- * stopped ones included (an order backfilled after a stop still needs its
- * record; what a stopped product accepts is bounded by its retired terms).
+ * The store as intake judges orders: every owner-catalog `d` it knows - its
+ * directories, every `d` it recorded terms for, every `d` the catalog watcher
+ * met - stopped ones included (an order backfilled after a stop still needs
+ * its record; what a stopped product accepts is bounded by its retired terms).
+ * An order always names `30402:<store>:<d>`, whoever wrote the listing.
  */
 export function storeIdentity(
   storePubkey: string,

@@ -32,8 +32,20 @@ export async function readOfferProblems(
 ): Promise<{ problems: string[]; served: boolean; views: RelayView[] }> {
   const relaySets = [OFFER_RELAYS, [...new Set([...OFFER_RELAYS, ...config.inboxRelays])]];
   const views = await readRelayViews(pool, relaySets, pubkeys, [...products.keys()]);
+  // A `d` whose current owner-catalog version is another writer's is honoured
+  // by that version's terms (the catalog watcher's), never the store's older listing.
+  const watched = state.catalog?.watched ?? {};
+  const foreign = (listing: { tags: string[][] }): boolean => {
+    const d = listing.tags.find((tag) => tag[0] === 'd')?.[1];
+    const author = d === undefined ? undefined : watched[d]?.author;
+    return author !== undefined && author !== pubkeys.storePubkey;
+  };
+  const ownViews = views.map((view) => ({
+    ...view,
+    listings: view.listings.filter((listing) => !foreign(listing)),
+  }));
   const { problems, served } = offerProblems(
-    views,
+    ownViews,
     config.inboxRelays,
     config.network,
     standingTerms(state.terms),

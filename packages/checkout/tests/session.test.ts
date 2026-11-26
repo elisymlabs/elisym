@@ -25,7 +25,7 @@ import {
   solanaVerdict,
   type View,
 } from '../src/app/session';
-import { receiptText } from '../src/app/ui/text';
+import { REFUSALS, receiptText } from '../src/app/ui/text';
 import { IndexedDbOrderBackend, openOrderDatabase } from '../src/core/order-store-idb';
 import type { CheckoutState } from '../src/embed/protocol';
 import { NO_FEE_TERMS } from './fee-fixtures';
@@ -1551,6 +1551,77 @@ describe('a purchase', () => {
     });
     await run.session.pay('Fake');
     expect(run.last()).toMatchObject({ kind: 'refused', reason: 'offer_refused', message: 'gone' });
+  });
+
+  it('an owner-catalog refusal at press time refuses in its own words', async () => {
+    for (const [refusal, reason] of [
+      ['product_not_payable', 'not_payable'],
+      ['too_many_writers', 'store_misconfigured'],
+    ] as const) {
+      const run = await setup();
+      await run.session.start();
+      run.advance(600);
+      run.deps.reloadOffer = async () => ({ ok: false, refusal, message: 'verifier words' });
+      await run.session.pay('Fake');
+      expect(run.last()).toMatchObject({
+        kind: 'refused',
+        reason: 'offer_refused',
+        message: REFUSALS[reason],
+      });
+      expect(run.statuses.at(-1)).toBe('refused');
+      expect(run.wallet.requests).toBe(0);
+    }
+  });
+
+  it('relays not read in full at press time: nothing is refused or paid, a press retries', async () => {
+    const run = await setup();
+    await run.session.start();
+    run.advance(600);
+    const reload = run.deps.reloadOffer;
+    run.deps.reloadOffer = async () => ({
+      ok: false,
+      refusal: 'relay_unavailable',
+      message: 'not every relay answered',
+    });
+    await run.session.pay('Fake');
+    expect(run.last()).toMatchObject({ kind: 'offer', problem: { reason: 'store_unreachable' } });
+    expect(run.statuses).not.toContain('refused');
+    expect(run.wallet.requests).toBe(0);
+    expect(await run.deps.store.forProduct(run.offer.productAddress)).toEqual([]);
+    // The trust level stays: the store did not refuse this page.
+    const view = run.last();
+    expect(view?.kind === 'offer' ? view.offer.offer.level : undefined).toBeDefined();
+    // The relays answer again: the same press pays.
+    run.deps.reloadOffer = reload;
+    await run.session.pay('Fake');
+    expect(run.wallet.requests).toBe(1);
+  });
+
+  it('relays not read in full on a retry: the live order stays followed, never refused', async () => {
+    const run = await setup();
+    run.wallet.behaviour = 'throw';
+    await run.session.start();
+    await run.session.pay('Fake');
+    run.chain.expire();
+    run.chain.nextBlockhash();
+    await run.timers.tick();
+    run.advance(600);
+    run.deps.reloadOffer = async () => ({
+      ok: false,
+      refusal: 'relay_unavailable',
+      message: 'not every relay answered',
+    });
+    run.wallet.behaviour = 'sign';
+    await run.session.retry('Fake');
+    expect(run.last()).toMatchObject({
+      kind: 'waiting_payment',
+      problem: { reason: 'store_unreachable' },
+    });
+    expect(run.wallet.requests).toBe(1);
+    expect(run.statuses).not.toContain('refused');
+    const view = run.last();
+    const store = view?.kind === 'waiting_payment' ? view.about.store : undefined;
+    expect(store).toHaveProperty('level');
   });
 
   it('shows the trust level again once a later reload accepts the page', async () => {

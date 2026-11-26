@@ -54,6 +54,8 @@ describe('/v1/meta', () => {
       inboxRelays: ['wss://relay.elisym.network'],
       pendingMaxProducts: 20,
       storeMoves: true,
+      catalog: false,
+      storeRemovalModes: ['compromised'],
     });
     expect(JSON.stringify(view)).not.toMatch(/sol\.example|secret|tempo\.example|eth\.example/);
   });
