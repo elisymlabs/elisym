@@ -6,6 +6,15 @@ import { MAX_IMPORT_ATTEMPTS } from './imports';
 /** A translation job's lease (7, same rules as imports, 5.3). */
 export const TRANSLATION_LEASE_SECS = 120;
 
+/**
+ * A string's strike (5.8): when it was struck, in unix seconds, and whether a failed answer of its
+ * own struck it (`failedAlone`), not the progress rule or a run with nothing to check it against.
+ */
+export interface Strike {
+  at: number;
+  failedAlone: boolean;
+}
+
 export interface ClaimedTranslation {
   id: string;
   owner: string;
@@ -106,27 +115,40 @@ export class TranslationDirectory {
     return new Set(rows.map((row) => row.content_hash));
   }
 
-  /** A language's strikes (5.8): when each struck hash was struck, in unix seconds. */
-  async strikes(owner: string, lang: string): Promise<Map<string, number>> {
-    const rows = await this.db.query<{ content_hash: string; last_strike_at: number }>(
-      `select content_hash, last_strike_at from translation_strikes
+  /** A language's strikes (5.8), by struck hash. */
+  async strikes(owner: string, lang: string): Promise<Map<string, Strike>> {
+    const rows = await this.db.query<{
+      content_hash: string;
+      last_strike_at: number;
+      failed_alone: boolean;
+    }>(
+      `select content_hash, last_strike_at, failed_alone from translation_strikes
        where owner = $1 and lang = $2`,
       [owner, lang],
     );
-    return new Map(rows.map((row) => [row.content_hash, row.last_strike_at]));
+    return new Map(
+      rows.map((row) => [
+        row.content_hash,
+        { at: row.last_strike_at, failedAlone: row.failed_alone },
+      ]),
+    );
   }
 
   /**
-   * A strike at `now` for each of `hashes`, fenced by the job's lease (5.8). A hash already
-   * struck keeps its earlier strike: a second strike changes nothing (a string struck less than
-   * 20 hours ago is not asked; one asked later is kept on evidence, or its strike moved on by
-   * `refreshStrike`). False once the lease was lost.
+   * A strike at `now` for each of `hashes`, fenced by the job's lease (5.8). `failedAlone`: a
+   * failed answer of each string's own struck it. A hash already struck keeps its earlier strike
+   * (a string struck less than 20 hours ago is not asked; one asked later is kept on evidence, or
+   * its strike moved on by `refreshStrike`), but for one thing: a `failedAlone` strike on a
+   * string whose strike was not (the progress rule's, which shows no failure of it) makes it
+   * failed alone at `now`, so it waits 20 hours from its own failure. A strike that is not
+   * `failedAlone` never clears the flag. False once the lease was lost.
    */
   async strike(
     job: ClaimedTranslation,
     holder: string,
     hashes: Iterable<string>,
     now: number,
+    failedAlone = false,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const held = await tx.query(
@@ -139,10 +161,12 @@ export class TranslationDirectory {
       }
       for (const hash of hashes) {
         await tx.query(
-          `insert into translation_strikes (owner, lang, content_hash, last_strike_at)
-           values ($1, $2, $3, $4)
-           on conflict (owner, lang, content_hash) do nothing`,
-          [job.owner, job.lang, hash, now],
+          `insert into translation_strikes (owner, lang, content_hash, last_strike_at, failed_alone)
+           values ($1, $2, $3, $4, $5)
+           on conflict (owner, lang, content_hash) do update
+             set failed_alone = true, last_strike_at = excluded.last_strike_at
+             where excluded.failed_alone and not translation_strikes.failed_alone`,
+          [job.owner, job.lang, hash, now, failedAlone],
         );
       }
       return true;
@@ -153,7 +177,8 @@ export class TranslationDirectory {
    * Move the strike of `hash` to `now`, fenced by the job's lease (5.8): a string struck at least
    * 20 hours ago whose answer a run still could not check is held back another 20 hours, never
    * kept. A strike gone meanwhile (its string translated, the merchant's own text, a prune) stays
-   * gone. True only when a strike was moved: false once the lease was lost or the strike is gone.
+   * gone. Whether a failed answer of its own struck it stays as it was (`strike`). True only when
+   * a strike was moved: false once the lease was lost or the strike is gone.
    */
   async refreshStrike(
     job: ClaimedTranslation,

@@ -703,16 +703,20 @@ alter table translations add column kept_source boolean not null default false;
   {
     id: '0018_translation_strikes',
     sql: `
--- A string whose answer came back unusable when asked alone, followed by a usable answer (5.8):
--- the row is its strike, at unix seconds last_strike_at. A string struck less than 20 hours ago
--- is not asked; one that comes back unusable again later keeps its source text. The row goes
--- once a translation, a kept source text or the merchant's own text is stored, when the store
--- stops using the string or the language (prune), and with the store (cascade).
+-- A string held back for 20 hours (5.8): the row is its strike, at unix seconds last_strike_at.
+-- failed_alone: a failed answer of its own struck it (unusable, dropped or cut alone with a usable
+-- answer after it, or an answer that changed a number); false for a strike of the progress rule
+-- or of a string with nothing to check it against, which shows no failure of that string. A
+-- string struck less than 20 hours ago is not asked; one whose own answer fails again later keeps
+-- its source text only after a failed_alone strike. The row goes once a translation, a kept
+-- source text or the merchant's own text is stored, when the store stops using the string or the
+-- language (prune), and with the store (cascade).
 create table translation_strikes (
   owner text not null references stores (owner) on delete cascade on update cascade,
   lang text not null,
   content_hash text not null,
   last_strike_at bigint not null,
+  failed_alone boolean not null default false,
   primary key (owner, lang, content_hash)
 );
 `,
