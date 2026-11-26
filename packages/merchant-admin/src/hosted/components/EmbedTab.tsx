@@ -1,5 +1,6 @@
 import { type ReactNode, useState } from 'react';
 import { embedSnippet, productNaddr } from '../lib/embed';
+import { catalogRows } from '../lib/owner-catalog';
 import type { StoreSession } from '../lib/store-session';
 import type { StoreView } from '../lib/types';
 import { useProducts } from '../lib/use-products';
@@ -19,13 +20,23 @@ export const NOTHING_ON_SALE =
 
 /** The v3 `<elisym-buy>` snippet per product on sale, and the level A guidance (A9). */
 export function EmbedTab({ session, view }: Props) {
-  const { products, problem } = useProducts(session.api);
+  const { products, catalog, problem } = useProducts(session.api);
   const [chosen, setChosen] = useState<string | undefined>(undefined);
   const config = view.config;
   if (config === null) {
     return <Notice tone="warn">Your store has no settings yet. Reload the page.</Notice>;
   }
-  const onSale = (products ?? []).filter((product) => product.onSale);
+  // Another key's product sells through this store only while it sells the owner catalog (D11).
+  const onSale = catalogRows(products ?? [], catalog)
+    .filter((row) => row.onSale && (!row.foreign || catalog?.enabled === true))
+    .map((row) => ({
+      d: row.d,
+      title:
+        (row.foreign ? row.effective?.title : row.draft?.title) ??
+        row.draft?.title ??
+        row.effective?.title ??
+        row.d,
+    }));
   const selected = onSale.find((product) => product.d === chosen) ?? onSale[0];
 
   let snippet: ReactNode;

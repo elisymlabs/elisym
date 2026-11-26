@@ -14,6 +14,7 @@ import type { OrdersView, StoreView } from '../lib/types';
 import { BUTTON_SECONDARY, INPUT } from '../styles';
 import { HostedOrderRow } from './HostedOrderRow';
 import { Notice } from './Notice';
+import { RefundableSection } from './RefundableSection';
 
 interface Props {
   session: StoreSession;
@@ -108,6 +109,15 @@ export function OrdersTab({ session, view, onChanged }: Props) {
     <div className="flex flex-col gap-16">
       {warning === undefined ? null : <Notice tone="warn">{warning}</Notice>}
       {unanswered === 0 ? null : <Notice tone="warn">{NEEDS_ANSWER(unanswered)}</Notice>}
+      <RefundableSection
+        session={session}
+        view={view}
+        items={orders.refundable ?? []}
+        onAnswered={() => {
+          load();
+          onChanged();
+        }}
+      />
       <div className="flex flex-wrap items-end gap-12">
         <label className="text-14 flex flex-col gap-4">
           Show

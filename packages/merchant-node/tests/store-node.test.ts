@@ -880,6 +880,10 @@ describe('the catalog watcher in a running store (P3)', () => {
       ownerPubkey: owner.pubkey,
       catalogEnabled: true,
     });
+    // The paged reads of each relay's stored history find nothing more than the subscriptions served.
+    for (const relay of OFFER_RELAYS) {
+      pool.readsThrough.add(relay);
+    }
     const answer = () => {
       for (const subscription of pool.live) {
         if (subscription.closed || !OFFER_RELAYS.includes(subscription.relays[0] ?? '')) {

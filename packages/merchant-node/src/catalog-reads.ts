@@ -46,11 +46,20 @@ export interface EoseRead {
   eose: Set<string>;
 }
 
+/**
+ * Events asked of one relay per page of a stored-history read. Every offer
+ * relay's own page cap is at least this, so a page with fewer is the end of
+ * its window; and it is above what one writer dates in one second (askr's sync
+ * dates at most 100 events per second), so one writer's second always fits
+ * one page.
+ */
+export const CATALOG_PAGE_LIMIT = 250;
+
 function readOne(
   pool: EoseReadPool,
   relay: string,
   filter: Filter,
-  events: NostrEvent[],
+  onEvent: (event: NostrEvent) => void,
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
@@ -69,9 +78,7 @@ function readOne(
     try {
       subscription = pool.subscribeEose([relay], filter, {
         maxWait: LIBRARY_WAIT_MS,
-        onevent: (event) => {
-          events.push(event);
-        },
+        onevent: onEvent,
         onclose: (reasons) => {
           finish(reasons.length > 0 && reasons.every((reason) => reason === EOSE_CLOSE_REASON));
         },
@@ -90,10 +97,91 @@ function readOne(
   });
 }
 
+/** One page of `filter` (at most `CATALOG_PAGE_LIMIT` events): whether it reached EOSE, how many came and the oldest date. */
+async function readPage(
+  pool: EoseReadPool,
+  relay: string,
+  filter: Filter,
+  onEvent: (event: NostrEvent) => void,
+): Promise<{ reached: boolean; received: number; oldest: number }> {
+  let received = 0;
+  let oldest = Number.POSITIVE_INFINITY;
+  const reached = await readOne(pool, relay, { ...filter, limit: CATALOG_PAGE_LIMIT }, (event) => {
+    received += 1;
+    oldest = Math.min(oldest, event.created_at);
+    onEvent(event);
+  });
+  return { reached, received, oldest };
+}
+
+/**
+ * Every event of `filter` dated exactly `second`, one author at a time (a full
+ * page all dated one second cannot be paged by `until`). One author with a
+ * full page in one second cannot be read in full: false.
+ */
+async function readSecond(
+  pool: EoseReadPool,
+  relay: string,
+  filter: Filter,
+  second: number,
+  onEvent: (event: NostrEvent) => void,
+): Promise<boolean> {
+  const byAuthor =
+    filter.authors === undefined || filter.authors.length <= 1
+      ? [filter]
+      : filter.authors.map((author) => ({ ...filter, authors: [author] }));
+  for (const single of byAuthor) {
+    const page = await readPage(pool, relay, { ...single, since: second, until: second }, onEvent);
+    if (!page.reached || page.received >= CATALOG_PAGE_LIMIT) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The whole stored history of `filter` on `relay`, paged backwards by `until`
+ * (inclusive: events of the boundary second are read again, never skipped), so
+ * a relay's page cap never cuts a big catalog. A full page that does not move
+ * below its `until` (one second holds a page) is read for that second author by
+ * author, then the read steps below it. True only when read to the end.
+ */
+export async function readPaged(
+  pool: EoseReadPool,
+  relay: string,
+  filter: Filter,
+  onEvent: (event: NostrEvent) => void,
+): Promise<boolean> {
+  const since = filter.since ?? 0;
+  let until = filter.until;
+  for (;;) {
+    const window: Filter = until === undefined ? filter : { ...filter, until };
+    const page = await readPage(pool, relay, window, onEvent);
+    if (!page.reached) {
+      return false;
+    }
+    if (page.received < CATALOG_PAGE_LIMIT) {
+      return true;
+    }
+    if (until === undefined || page.oldest < until) {
+      until = page.oldest;
+      continue;
+    }
+    if (!(await readSecond(pool, relay, filter, until, onEvent))) {
+      return false;
+    }
+    if (until - 1 < since) {
+      return true;
+    }
+    until -= 1;
+  }
+}
+
 /**
  * Read `filters` from each of `relays`, at most `MAX_SUBSCRIPTIONS_PER_RELAY`
- * subscriptions per relay at a time. A relay is in `eose` only when every
- * filter reached EOSE there.
+ * subscriptions per relay at a time, each paged through its whole stored
+ * history (`readPaged`). A relay is in `eose` only when every filter reached
+ * EOSE there.
  */
 export async function readWithEose(
   pool: EoseReadPool,
@@ -110,7 +198,10 @@ export async function readWithEose(
         while (next < filters.length) {
           const filter = filters[next];
           next += 1;
-          if (filter !== undefined && !(await readOne(pool, relay, filter, events))) {
+          const onEvent = (event: NostrEvent) => {
+            events.push(event);
+          };
+          if (filter !== undefined && !(await readPaged(pool, relay, filter, onEvent))) {
             complete = false;
           }
         }

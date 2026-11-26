@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import type { QueryPool } from '@merchant-node/checks';
 import { CATCH_UP_INTERVAL_MS, QUIET_SWEEP_SAVE_SECS } from '@merchant-node/constants';
 import { type LedgerState, upgradeLedger } from '@merchant-node/ledger';
+import type { ListenerPool } from '@merchant-node/listener';
 import { listeningPool } from '@merchant-node/relay-pool';
 import { setupCaseFoldRefusals } from '@merchant-node/setup-ledger';
 import { type StoreNode, startStoreNode } from '@merchant-node/store-node';
@@ -105,6 +106,14 @@ export interface SupervisorDeps {
    */
   publicReads?: () => PublicReadPool;
   /**
+   * A new unauthenticated pool for one running store's catalog watcher (P3,
+   * only while `catalogEnabled`): it keeps subscriptions open on the public
+   * offer relays, which the store's own pool never talks to (P8: that one
+   * holds the store's NIP-42 sockets to its inbox relays only). Destroyed when
+   * the store's node stops. Default: a fresh nostr-tools pool.
+   */
+  catalogPools?: () => CatalogWatchPool;
+  /**
    * How long the node of `owner` waits before its first sweep (ms). Default:
    * until the wall clock reaches the store's own phase of the sweep interval
    * (`sweepPhaseDelayMs`), so the stores' sweeps spread over the interval
@@ -139,6 +148,9 @@ export function sweepPhaseDelayMs(owner: string, nowMs: number): number {
 /** A pool for one public read, destroyed after it. */
 export type PublicReadPool = QueryPool & { destroy: () => void };
 
+/** The catalog watcher's public pool of one running store, destroyed when it stops. */
+export type CatalogWatchPool = ListenerPool & { destroy: () => void };
+
 /**
  * The owner key buyers anchor a store on (P3): the former owner of a move
  * that has not switched (its profile still names that owner), else `owner`.
@@ -154,6 +166,8 @@ interface RunningStore {
   storePubkey: string;
   /** The store's own pool: the periodic checks read the relays with it while the node runs. */
   pool: QueryPool;
+  /** The catalog watcher's public pool (only while the server sells the owner catalog). */
+  catalogPool?: CatalogWatchPool;
   /** What the offers are judged against: the node's config, products and live ledger. */
   judged: Pick<StoreBundle, 'config' | 'products'> & { state: LedgerState };
   /** What the store runs without (rails, the webhook sender), as found at its start. */
@@ -492,6 +506,7 @@ export class StoreSupervisor {
     const { deps } = this;
     let storePubkey: string | undefined;
     let unregister: (() => void) | undefined;
+    let catalogPool: CatalogWatchPool | undefined;
     let offers: OfferVerdict | undefined;
     const notices: StoreNotice[] = [];
     try {
@@ -546,6 +561,7 @@ export class StoreSupervisor {
           );
         }
       };
+      catalogPool = deps.catalogEnabled === true ? this.catalogPool() : undefined;
       const node = await startStoreNode({
         pool,
         config,
@@ -571,11 +587,13 @@ export class StoreSupervisor {
               },
             }),
         // The catalog watcher (P3), only while the server sells the owner catalog (D11): it
-        // keeps sockets to the public offer relays, which a store's own pool otherwise never opens.
-        // It reads the owner buyers anchor on (the former owner until a move switched).
-        ...(deps.catalogEnabled === true
+        // subscribes on the public offer relays with its own unauthenticated pool, never the
+        // store's (inbox relays only, P8). It reads the owner buyers anchor on (the former
+        // owner until a move switched).
+        ...(catalogPool !== undefined
           ? {
               ownerPubkey: anchoredOwner(owner, bundle.formerOwners),
+              catalogPool,
               catalogEnabled: true,
               refusedDs: new Set(refusedDs.keys()),
               onForeignReprice,
@@ -599,6 +617,7 @@ export class StoreSupervisor {
         node,
         storePubkey: bundle.storePubkey,
         pool,
+        ...(catalogPool === undefined ? {} : { catalogPool }),
         judged: { config, products: bundle.products, state },
         notices: startNotices(bundle, []),
         checkedAt: this.now(),
@@ -612,6 +631,7 @@ export class StoreSupervisor {
       };
     } catch (error) {
       unregister?.();
+      catalogPool?.destroy();
       if (storePubkey !== undefined) {
         deps.pools.close(storePubkey);
       }
@@ -643,6 +663,7 @@ export class StoreSupervisor {
     running.webhookStop.abort();
     await stopping;
     this.deps.pools.close(running.storePubkey);
+    running.catalogPool?.destroy();
     running.unregister();
     const lost = running.node.selfCopies.pending;
     if (lost > 0) {
@@ -932,6 +953,10 @@ export class StoreSupervisor {
 
   private publicReads(): PublicReadPool {
     return (this.deps.publicReads ?? listeningPool)();
+  }
+
+  private catalogPool(): CatalogWatchPool {
+    return (this.deps.catalogPools ?? listeningPool)();
   }
 
   private async holdsLease(run: StoreRun): Promise<boolean> {

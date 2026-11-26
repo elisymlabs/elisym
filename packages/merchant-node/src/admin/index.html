@@ -80,6 +80,27 @@
         </div>
         <p id="no-orders" class="note">No orders found.</p>
 
+        <h2>Payments to refund</h2>
+        <div id="refundable" class="note">
+          <p>
+            A buyer whose app read a price your catalog no longer offers can still pay your owner
+            wallet. Your node fills no order for such a payment and keeps it as the buyer's money to
+            refund: these payments live in your node's ledger, which this page does not read. List
+            them on the machine that runs your node:
+          </p>
+          <pre><code>npx @elisym/merchant-node orders</code></pre>
+          <p>
+            Each shows as
+            <code
+              >refundable: &lt;buyer&gt;:&lt;orderId&gt; product=... &lt;coin&gt;
+              &lt;transaction&gt;</code
+            >. Refund it from your wallet, then, with the node stopped, record the refund (the order
+            closes and the buyer is told) or dismiss it once refunded some other way:
+          </p>
+          <pre><code>npx @elisym/merchant-node refund &lt;buyer&gt;:&lt;orderId&gt; --tx &lt;refund tx&gt; --amount &lt;subunits&gt; [--asset &lt;coin&gt;]
+npx @elisym/merchant-node dismiss &lt;buyer&gt;:&lt;orderId&gt;</code></pre>
+        </div>
+
         <h2>About this page</h2>
         <ul class="note">
           <li>

@@ -13,6 +13,7 @@ import {
   requestFor,
   signatureOf,
 } from '../../merchant-node/tests/fixtures';
+import { problemCode } from '../src/admin/request-results';
 import { getRequest } from '../src/admin/requests';
 import type { Db } from '../src/db/db';
 import type { KeyVault } from '../src/db/keys';
@@ -513,6 +514,79 @@ describe('admin requests on the holder (step 13)', () => {
     expect(await node.requests.drain(owner)).toEqual([next]);
     expect((await requestRow(db, owner, next)).state).toBe('failed');
     expect((await openAlerts(db, owner)).map((alert) => alert.kind)).toContain('setup_failed');
+  });
+
+  it('lists an unmatched payment as refundable and dismisses it, nothing sent to the buyer (D11)', async () => {
+    const world = new RelayWorld();
+    const seed = await publishedStore(world);
+    const buyer = key();
+    const orderKey = `${buyer.pubkey}:${ORDER_ID}`;
+    const state = seed.state ?? sellingLedger();
+    const tx = 'T'.repeat(88);
+    state.orders[orderKey] = {
+      key: orderKey,
+      buyerPubkey: buyer.pubkey,
+      orderId: ORDER_ID,
+      rumorId: 'r'.repeat(64),
+      createdAt: NOW - 600,
+      reference: 'ref',
+      product: `30402:${seed.store.pubkey}:${PRODUCT.d}`,
+      reportedTxs: [],
+      unmatchedPayments: [{ tx, caip19: USDC_DEVNET_CAIP19, at: NOW - 300 }],
+    };
+    const db = await freshDb();
+    const keys = vault();
+    await seedStore(db, keys, { ...seed, state });
+    const owner = seed.owner.pubkey;
+    const directory = new StoreDirectory({
+      db,
+      vault: keys,
+      inboxRelays: [RELAY],
+      rpcs: { mainnet: { evm: {} }, devnet: { solana: SOLANA_RPC, evm: {} } },
+      now: () => NOW,
+    });
+    expect((await directory.orders(owner))?.refundable).toEqual([
+      {
+        key: orderKey,
+        buyerPubkey: buyer.pubkey,
+        orderId: ORDER_ID,
+        product: `30402:${seed.store.pubkey}:${PRODUCT.d}`,
+        reference: 'ref',
+        createdAt: NOW - 600,
+        payments: [{ tx, caip19: USDC_DEVNET_CAIP19, at: NOW - 300 }],
+      },
+    ]);
+    const node = holderOn(db, keys, world);
+    await serveAll(node);
+    const dismiss = await directory.requestHandAnswer(owner, orderKey, { kind: 'dismiss' });
+    if (!dismiss.ok) {
+      throw new Error(dismiss.error);
+    }
+    await node.requests.drain(owner);
+    expect(await requestRow(db, owner, dismiss.requestId)).toMatchObject({
+      state: 'applied',
+      result: { done: true },
+    });
+    expect((await directory.orders(owner))?.refundable).toEqual([]);
+    expect(wrapsTo(world, buyer.pubkey)).toHaveLength(0);
+    // A crash after the save left no outcome: the next drain writes it, still sending nothing.
+    await db.query('update admin_requests set result = null where id = $1', [dismiss.requestId]);
+    await node.requests.drain(owner);
+    expect((await requestRow(db, owner, dismiss.requestId)).result).toEqual({ done: true });
+    expect(wrapsTo(world, buyer.pubkey)).toHaveLength(0);
+    // A second dismissal finds none: failed, with its code.
+    const again = await directory.requestHandAnswer(owner, orderKey, { kind: 'dismiss' });
+    if (!again.ok) {
+      throw new Error(again.error);
+    }
+    await node.requests.drain(owner);
+    expect(await requestRow(db, owner, again.requestId)).toMatchObject({
+      state: 'failed',
+      result: { problem: `${orderKey} holds no unmatched payment` },
+    });
+    expect(problemCode('hand_answer', `${orderKey} holds no unmatched payment`)).toBe(
+      'no_unmatched',
+    );
   });
 
   it('applies a hand answer while an earlier setup request keeps failing', async () => {

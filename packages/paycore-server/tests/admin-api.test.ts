@@ -376,7 +376,12 @@ describe('admin API: products over the owner catalog (P4, D6)', () => {
     expect((await put('socks', PRODUCT)).body).toMatchObject({ product: { d: 'socks' } });
     const one = await call(owner.secret, { method: 'GET', path: '/v1/admin/products/socks' });
     expect(field(one.body?.product, 'basedOn')).toBeUndefined();
-    expect(one.body?.catalog).toEqual({ enabled: false, source: 'watcher', effective: null });
+    expect(one.body?.catalog).toEqual({
+      enabled: false,
+      source: 'watcher',
+      effective: null,
+      pending: [],
+    });
   });
 
   it("shows the relays' owner catalog: another writer's product without a row reads, with no draft", async () => {
@@ -403,6 +408,10 @@ describe('admin API: products over the owner catalog (P4, D6)', () => {
               payable: true,
             },
           ],
+          pending: [
+            { d: 'k-only', author: writer, createdAt: NOW + 7200 },
+            { d: 'other', author: writer, createdAt: NOW + 7200 },
+          ],
         };
       },
     });
@@ -410,7 +419,12 @@ describe('admin API: products over the owner catalog (P4, D6)', () => {
     expect(one.status).toBe(200);
     expect(one.body).toMatchObject({
       product: null,
-      catalog: { source: 'relays', effective: { d: 'k-only', author: writer, own: false } },
+      catalog: {
+        source: 'relays',
+        effective: { d: 'k-only', author: writer, own: false },
+        // Only this product's pending versions.
+        pending: [{ d: 'k-only', author: writer, createdAt: NOW + 7200 }],
+      },
     });
     expect(reads).toEqual([owner.pubkey]);
     expect(
@@ -552,6 +566,7 @@ describe('admin API: webhook secret, orders, hand answers', () => {
       orders: [],
       answeredByHand: {},
       unresolvedPayments: [],
+      refundable: [],
     });
   });
 

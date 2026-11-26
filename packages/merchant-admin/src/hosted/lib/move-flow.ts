@@ -1,7 +1,8 @@
 /**
  * Moving a hosted store to a new owner key O' (both keys sign): prepare ->
- * local check of every template -> O' signs the payout list and the
- * authorization, O signs the revocation of its own authorization -> the move,
+ * local check of every template -> O' signs the payout list, the
+ * authorization and a catalog-key grant (30497) for each key that writes the
+ * owner catalog, O signs the revocation of its own authorization -> the move,
  * authorized by both keys. Each step answers in fixed sentences; no text the
  * server sent is ever shown.
  */
@@ -30,6 +31,107 @@ export const STORE_KEY =
   "That is your store's own key, which PayCore holds. Use a new key that only you have.";
 export const BAD_REVOCATION =
   'The server sent a revocation this page did not expect, so nothing was signed.';
+export const BAD_GRANT =
+  'The server sent a catalog key authorization this page did not expect, so nothing was signed.';
+
+/** The kind of a catalog-key authorization (commerce `KIND_CATALOG_AUTH`). */
+export const KIND_CATALOG_GRANT = 30497;
+/** The most writer keys a reader reads (commerce `MAX_CATALOG_WRITERS`): a move carries at most this many grants. */
+export const MAX_MOVE_GRANTS = 32;
+
+const HEX_KEY_RE = /^[0-9a-f]{64}$/;
+const OPERATOR_TAG_RE = /^[a-z0-9.-]{1,253}$/;
+
+/**
+ * The catalog-key authorizations (30497) O' signs so every key that writes
+ * the owner catalog keeps writing it after the move: each exactly `d` and `p`
+ * naming one key (never O or O'), `mode self-host` or `mode hosted
+ * <operator>`, and at most a whole-second expiry still ahead; each key once,
+ * at most `MAX_MOVE_GRANTS`. Undefined when any is not.
+ */
+export function checkedGrants(
+  grants: unknown,
+  keys: { owner: string; to: string },
+  localNow: number,
+): EventTemplate[] | undefined {
+  if (grants === undefined) {
+    return [];
+  }
+  if (!Array.isArray(grants) || grants.length > MAX_MOVE_GRANTS) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const checked: EventTemplate[] = [];
+  for (const grant of grants) {
+    const template = checkedGrant(grant, localNow);
+    if (template === undefined) {
+      return undefined;
+    }
+    const key = template.tags[0]?.[1] ?? '';
+    if (seen.has(key) || key === keys.owner || key === keys.to) {
+      return undefined;
+    }
+    seen.add(key);
+    checked.push(template);
+  }
+  return checked;
+}
+
+function checkedGrant(grant: unknown, localNow: number): EventTemplate | undefined {
+  if (typeof grant !== 'object' || grant === null || Array.isArray(grant)) {
+    return undefined;
+  }
+  const kind: unknown = Reflect.get(grant, 'kind');
+  const content: unknown = Reflect.get(grant, 'content');
+  const createdAt: unknown = Reflect.get(grant, 'created_at');
+  const tags: unknown = Reflect.get(grant, 'tags');
+  if (
+    kind !== KIND_CATALOG_GRANT ||
+    content !== '' ||
+    typeof createdAt !== 'number' ||
+    !Number.isSafeInteger(createdAt) ||
+    createdAt < 0 ||
+    createdAt > localNow + MAX_AHEAD_SECS ||
+    !Array.isArray(tags) ||
+    !tags.every(
+      (tag) => Array.isArray(tag) && tag.every((item: unknown) => typeof item === 'string'),
+    )
+  ) {
+    return undefined;
+  }
+  const typed: string[][] = tags;
+  const [d, p, mode, expiration, ...rest] = typed;
+  const key = d?.[1] ?? '';
+  const modeOk =
+    mode !== undefined &&
+    ((mode.length === 2 && mode[0] === 'mode' && mode[1] === 'self-host') ||
+      (mode.length === 3 &&
+        mode[0] === 'mode' &&
+        mode[1] === 'hosted' &&
+        OPERATOR_TAG_RE.test(mode[2] ?? '')));
+  const expiry = expiration === undefined ? undefined : Number(expiration[1]);
+  const expirationOk =
+    expiration === undefined ||
+    (expiration.length === 2 &&
+      expiration[0] === 'expiration' &&
+      /^[1-9]\d{0,11}$/.test(expiration[1] ?? '') &&
+      expiry !== undefined &&
+      expiry > localNow);
+  if (
+    rest.length > 0 ||
+    d?.length !== 2 ||
+    d[0] !== 'd' ||
+    !HEX_KEY_RE.test(key) ||
+    p?.length !== 2 ||
+    p[0] !== 'p' ||
+    p[1] !== key ||
+    !modeOk ||
+    !expirationOk
+  ) {
+    return undefined;
+  }
+  return { kind: KIND_CATALOG_GRANT, content: '', created_at: createdAt, tags: typed };
+}
 
 /** The payouts the store sells on now: the active payout list, or the saved ones before the first. */
 export function currentPayouts(view: StoreView): Payout[] {
@@ -105,6 +207,9 @@ export interface MoveCheckInput {
   prepared: MoveTemplates;
   /** The payouts proven for O', as sent to prepare. */
   payouts: readonly Payout[];
+  /** O and O', hex: a grant never names either. */
+  owner: string;
+  to: string;
   storePubkey: string;
   operator: string;
   localNow: number;
@@ -116,6 +221,8 @@ export type CheckedMove =
       payto: EventTemplate;
       auth: EventTemplate;
       revocation: EventTemplate | undefined;
+      /** O''s catalog-key grants, in the server's order (the move answers `mismatch` otherwise). */
+      grants: EventTemplate[];
     }
   | { ok: false; message: string };
 
@@ -148,10 +255,15 @@ export function checkMoveTemplates(input: MoveCheckInput): CheckedMove {
   if (revocation !== undefined && badRevocation(revocation, storePubkey, localNow)) {
     return { ok: false, message: BAD_REVOCATION };
   }
+  const grants = checkedGrants(prepared.grants, { owner: input.owner, to: input.to }, localNow);
+  if (grants === undefined) {
+    return { ok: false, message: BAD_GRANT };
+  }
   return {
     ok: true,
     payto: payto.template,
     auth: auth.template,
+    grants,
     revocation:
       revocation === undefined
         ? undefined
@@ -213,6 +325,8 @@ async function prepareSigned(input: MoveRunInput): Promise<Prepared> {
   const checked = checkMoveTemplates({
     prepared,
     payouts,
+    owner: view.owner,
+    to,
     storePubkey: view.storePubkey,
     operator: input.operator,
     localNow: input.localNow(),
@@ -223,11 +337,22 @@ async function prepareSigned(input: MoveRunInput): Promise<Prepared> {
   try {
     const payto = await newOwner.signEvent(checked.payto);
     const auth = await newOwner.signEvent(checked.auth);
+    const grants: NostrEvent[] = [];
+    for (const grant of checked.grants) {
+      grants.push(await newOwner.signEvent(grant));
+    }
     const revocation =
       checked.revocation === undefined ? undefined : await input.signOld(checked.revocation);
     return {
       ok: true,
-      signed: { to, payto, auth, ...(revocation === undefined ? {} : { revocation }) },
+      signed: {
+        to,
+        payto,
+        auth,
+        ...(revocation === undefined ? {} : { revocation }),
+        // Sent whenever prepare named grants: the move compares them with its draft, in order.
+        ...(prepared.grants === undefined ? {} : { grants }),
+      },
     };
   } catch {
     return { ok: false, message: GENERIC_ERROR };

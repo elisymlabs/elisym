@@ -31,14 +31,16 @@
  *    `MIRROR_SEND_CAP` sends per store per sweep; a refusal is logged and
  *    tried again next period, never within this one.
  *
- * The owner catalog (P3): the owner's catalog-key authorizations (30497,
- * every `d`) and their deletions (chunked `#a` naming each key they name,
- * never an unfiltered kind 5 read), and each such writer's listings and
- * deletions of the `d`s the store knows (its products, its ledger's listings
- * and every `d` its catalog watcher recorded; chunked `#d` / `#a`) are
- * mirrored like the store's own: a K version buyers resolve through S must be
- * on the required relay too. The send cap grows by `MIRROR_SEND_CAP` per such
- * writer.
+ * The owner catalog (P3): the owner's authorizations - catalog keys (30497)
+ * and its other stores (30490, every `d` but S, whose own is swept above) -
+ * and their deletions (chunked `#a` naming each key they name, never an
+ * unfiltered kind 5 read), and each writer's listings and deletions of the
+ * `d`s the store knows (its products, its ledger's listings and every `d` its
+ * catalog watcher recorded; chunked `#d` / `#a`) are mirrored like the
+ * store's own: a K version, or one by another store S2 of the owner (a
+ * self-hosted node, which no sweep here covers), that buyers resolve through
+ * S must be on the required relay too, and so must the revocation that takes
+ * a writer out. The send cap grows by `MIRROR_SEND_CAP` per such writer.
  *
  * A store that moved to a new owner key: until its latest move switched,
  * buyers still anchor on the former owner, so the former owner's payout
@@ -232,9 +234,10 @@ interface CatalogSide {
 }
 
 /**
- * The owner catalog's other writers as the default relays serve them: the
- * keys the catalog owners' active 30497s authorize, the store key aside (its
- * own listings are swept as the store's). More than a reader reads: none.
+ * The owner catalog's other writers as the default relays serve them: every
+ * key the catalog owners' active 30497s and 30490s authorize (`W`), the store
+ * key aside (its own listings are swept as the store's). More than a reader
+ * reads: none.
  */
 export function catalogWritersOf(
   events: readonly NostrEvent[],
@@ -246,7 +249,7 @@ export function catalogWritersOf(
   for (const owner of owners) {
     const counted = catalogWriters(events, owner, now);
     if (counted.ok) {
-      for (const key of counted.catalogKeys) {
+      for (const key of counted.writers) {
         writers.add(key);
       }
     }
@@ -279,25 +282,35 @@ function writerDs(events: readonly NostrEvent[], writer: string): string[] {
   return [...ds].sort();
 }
 
-/** The addresses of the owner catalog a reader resolves through the store: the 30497s, the writers' listings. */
+/**
+ * The addresses of the owner catalog a reader resolves through the store: the
+ * 30497s, the other stores' 30490s (S's own is a store address), the writers'
+ * listings.
+ */
 export function catalogAddresses(
   owners: readonly string[],
   events: readonly NostrEvent[],
   writers: readonly string[],
+  storePubkey: string,
 ): MirrorAddress[] {
-  return [
-    ...owners.flatMap((owner) =>
-      authorityCandidates(
-        events.filter((event) => event.kind === KIND_CATALOG_AUTH),
-        owner,
-      ).map((key) => ({
-        kind: KIND_CATALOG_AUTH,
+  const authorizations = (owner: string, kind: number): MirrorAddress[] =>
+    authorityCandidates(
+      events.filter((event) => event.kind === kind),
+      owner,
+    )
+      .filter((key) => kind !== KIND_STORE_AUTH || key !== storePubkey)
+      .map((key) => ({
+        kind,
         author: owner,
         d: key,
-        deletion: storeAuthAddress(owner, key, KIND_CATALOG_AUTH),
+        deletion: storeAuthAddress(owner, key, kind),
         deletionCovers: true,
-      })),
-    ),
+      }));
+  return [
+    ...owners.flatMap((owner) => [
+      ...authorizations(owner, KIND_CATALOG_AUTH),
+      ...authorizations(owner, KIND_STORE_AUTH),
+    ]),
     ...writers.flatMap((writer) =>
       writerDs(events, writer).map((d) => ({
         kind: KIND_PRODUCT,
@@ -733,7 +746,7 @@ export class MirrorSweeper {
         const readRequiredOne = (filter: Filter) =>
           readRequired(relay, filter, auth, timeoutMs, signal);
         const grantFilters = owners.map(
-          (author): Filter => ({ kinds: [KIND_CATALOG_AUTH], authors: [author] }),
+          (author): Filter => ({ kinds: [KIND_CATALOG_AUTH, KIND_STORE_AUTH], authors: [author] }),
         );
         catalog.source.events.push(...(await readAll(readSource, grantFilters)));
         catalog.required.events.push(...(await readAll(readRequiredOne, grantFilters)));
@@ -767,6 +780,7 @@ export class MirrorSweeper {
             owners,
             [...catalog.source.events, ...catalog.required.events],
             writers,
+            storePubkey,
           ),
         ],
         deps.now(),

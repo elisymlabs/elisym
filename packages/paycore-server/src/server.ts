@@ -475,6 +475,7 @@ class PaycoreServer implements ServerHandle {
       catalogEnabled: config.catalog,
       heal: healPass(setup),
       publicReads: this.makePool,
+      catalogPools: this.makePool,
       ...(deps.firstSweepDelayMs === undefined
         ? {}
         : { firstSweepDelayMs: deps.firstSweepDelayMs }),

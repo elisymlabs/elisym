@@ -179,6 +179,19 @@ describe('the admin page source', () => {
     expect(Object.keys(ADMIN_FILES).sort()).toEqual(['/', '/admin.css', '/app.js']);
   });
 
+  it('says where the payments to refund are listed and how each is refunded or dismissed (D11)', () => {
+    const html = readFileSync(new URL('index.html', ADMIN_SOURCE), 'utf8');
+    const section = /<div id="refundable"[\s\S]*?<\/div>/.exec(html)?.[0] ?? '';
+    for (const command of [
+      'npx @elisym/merchant-node orders',
+      'npx @elisym/merchant-node refund &lt;buyer&gt;:&lt;orderId&gt; --tx',
+      'npx @elisym/merchant-node dismiss &lt;buyer&gt;:&lt;orderId&gt;',
+      'refundable: ',
+    ]) {
+      expect(section).toContain(command);
+    }
+  });
+
   it('masks the key field with CSS, never with type=password', () => {
     const html = readFileSync(new URL('index.html', ADMIN_SOURCE), 'utf8');
     const css = readFileSync(new URL('admin.css', ADMIN_SOURCE), 'utf8');

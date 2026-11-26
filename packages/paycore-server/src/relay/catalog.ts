@@ -9,7 +9,10 @@
  * shown read-only: the setup pass copies them from the effective version.
  */
 import {
+  KIND_DELETION,
   KIND_PAYTO,
+  KIND_PRODUCT,
+  MAX_FUTURE_SKEW_SECS,
   type ListingAttr,
   listingPayability,
   newestSigned,
@@ -20,6 +23,7 @@ import { readOwnerCatalog } from '@merchant-node/catalog-reads';
 import { OFFER_RELAYS } from '@merchant-node/constants';
 import { listeningPool } from '@merchant-node/relay-pool';
 import { nodeWriters } from '@merchant-node/setup-ledger';
+import type { NostrEvent } from 'nostr-tools';
 import type { AuthorityReadPool } from './authority';
 
 /** One `d` of the owner catalog: its effective version (or what removes it). */
@@ -55,9 +59,61 @@ export interface CatalogEntry {
   };
 }
 
+/**
+ * A version (or own-listing deletion) of `d` by another writer dated beyond
+ * the skew window: once its date comes into the window it replaces whatever
+ * the store publishes now ("a pending version by <key> dated <t> will replace
+ * this").
+ */
+export interface PendingVersion {
+  d: string;
+  author: string;
+  createdAt: number;
+}
+
 export type StoreCatalogRead =
-  | { ok: true; entries: CatalogEntry[] }
+  | { ok: true; entries: CatalogEntry[]; pending: PendingVersion[] }
   | { ok: false; problem: string };
+
+/** The `d`s a 30402 or an own-listing deletion by `author` speaks of. */
+function dsOf(event: NostrEvent): string[] {
+  if (event.kind === KIND_PRODUCT) {
+    const d = event.tags.find((tag) => tag[0] === 'd')?.[1];
+    return d === undefined ? [] : [d];
+  }
+  if (event.kind !== KIND_DELETION) {
+    return [];
+  }
+  const prefix = `${KIND_PRODUCT}:${event.pubkey}:`;
+  return event.tags.flatMap((tag) =>
+    tag[0] === 'a' && typeof tag[1] === 'string' && tag[1].startsWith(prefix)
+      ? [tag[1].slice(prefix.length)]
+      : [],
+  );
+}
+
+/** Other writers' versions dated beyond the skew window, each (d, author, date) once, sorted. */
+export function pendingForeignVersions(
+  events: readonly NostrEvent[],
+  writers: ReadonlySet<string>,
+  storePubkey: string,
+  now: number,
+): PendingVersion[] {
+  const horizon = now + MAX_FUTURE_SKEW_SECS;
+  const seen = new Map<string, PendingVersion>();
+  for (const event of events) {
+    if (!writers.has(event.pubkey) || event.pubkey === storePubkey || event.created_at <= horizon) {
+      continue;
+    }
+    for (const d of dsOf(event)) {
+      const key = `${d}\n${event.pubkey}\n${event.created_at}`;
+      seen.set(key, { d, author: event.pubkey, createdAt: event.created_at });
+    }
+  }
+  return [...seen.values()].sort(
+    (left, right) => left.d.localeCompare(right.d, 'en') || left.createdAt - right.createdAt,
+  );
+}
 
 export interface StoreCatalogOptions {
   relays?: readonly string[];
@@ -120,7 +176,11 @@ export async function readStoreCatalog(
         };
       },
     );
-    return { ok: true, entries: entries.sort((left, right) => (left.d < right.d ? -1 : 1)) };
+    return {
+      ok: true,
+      entries: entries.sort((left, right) => (left.d < right.d ? -1 : 1)),
+      pending: pendingForeignVersions(read.events, writers, storePubkey, now),
+    };
   } finally {
     pool.destroy();
   }

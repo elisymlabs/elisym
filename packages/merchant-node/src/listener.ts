@@ -13,6 +13,7 @@ import {
 } from '@elisym/commerce';
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { type EventTemplate, type VerifiedEvent, verifyEvent } from 'nostr-tools/pure';
+import { readPaged } from './catalog-reads';
 import { RESUBSCRIBE_BACKOFF_MS, WRAP_BACKDATE_SECS } from './constants';
 import { nextPageUntil } from './order-rules';
 
@@ -353,9 +354,12 @@ function slotOf(event: NostrEvent): string | undefined {
  * (`ownerCatalogFilters`) and the owner's payout list, on every offer relay,
  * kept alive. Events are checked for their signature when they arrive; of a
  * listing or an authorization only the newest per author and `d` is kept.
- * `firstSeen` is the earliest copy on any relay. The gate (`gateLive`) is the
- * required relay, or every other offer relay together, read through to EOSE on
- * every filter and still open.
+ * `firstSeen` is the earliest copy on any relay. Once every subscription of a
+ * relay reached EOSE, the relay's whole stored history of each filter is read
+ * again page by page (`readPaged`): a subscription's stored part is one page,
+ * which a relay's page cap cuts on a big catalog. The gate (`gateLive`) is the
+ * required relay, or every other offer relay together, read through to the end
+ * of every filter's paged history with its subscriptions still open.
  */
 export class CatalogListener {
   private readonly events = new Map<string, NostrEvent>();
@@ -477,6 +481,7 @@ export class CatalogListener {
     const filters = this.filters();
     const reached = new Set<number>();
     let failed = false;
+    const current = () => !this.closed && generation === this.generation && !failed;
     const list: { close(): void }[] = [];
     filters.forEach((filter, index) => {
       let stored = true;
@@ -494,9 +499,7 @@ export class CatalogListener {
           }
           reached.add(index);
           if (reached.size === filters.length) {
-            this.readThrough.add(relay);
-            this.attempts.set(relay, 0);
-            this.options.onChange();
+            void this.backfill(relay, filters, current);
           }
         },
         onclose: (reasons) => {
@@ -527,6 +530,40 @@ export class CatalogListener {
       list.push(subscription);
     });
     this.subscriptions.set(relay, list);
+  }
+
+  /**
+   * Read `relay`'s stored history of every filter page by page while its
+   * subscriptions stay open (`current`); the relay is read through only once
+   * every filter reached the end. A read cut short is tried again later.
+   */
+  private async backfill(
+    relay: string,
+    filters: readonly Filter[],
+    current: () => boolean,
+  ): Promise<void> {
+    for (const filter of filters) {
+      const read = await readPaged(this.options.pool, relay, filter, (event) => {
+        if (current()) {
+          this.take(event, true);
+        }
+      });
+      if (!current()) {
+        return;
+      }
+      if (!read) {
+        this.options.log(`could not read the stored catalog of ${relay}; trying again`);
+        this.schedule(() => {
+          if (current()) {
+            void this.backfill(relay, filters, current);
+          }
+        }, BACKFILL_RETRY_MS);
+        return;
+      }
+    }
+    this.readThrough.add(relay);
+    this.attempts.set(relay, 0);
+    this.options.onChange();
   }
 
   /** Hold one event (signature checked; the newest per slot), noting when it was first seen. */

@@ -10,7 +10,7 @@ import {
   priceProblems,
   webhookUrlProblem,
 } from '@merchant-node/config';
-import { type LedgerState, emptyLedger } from '@merchant-node/ledger';
+import { type LedgerState, emptyLedger, unmatchedOrders } from '@merchant-node/ledger';
 import {
   PRODUCT_D_RE,
   ProductInputSchema,
@@ -176,10 +176,15 @@ export function onSaleCatalogDs(
   return ds;
 }
 
-/** A hand answer as the admin asks it (step 14 applies it). */
+/**
+ * A hand answer as the admin asks it (step 14 applies it). `dismiss` stops
+ * listing an order's unmatched payments as refundable (D11: refunded some
+ * other way); it sends nothing to the buyer.
+ */
 export type HandInput =
   | { kind: 'complete' }
-  | { kind: 'refunded'; tx: string; amount: string; asset?: string };
+  | { kind: 'refunded'; tx: string; amount: string; asset?: string }
+  | { kind: 'dismiss' };
 
 export interface Refusal {
   ok: false;
@@ -213,10 +218,50 @@ export interface OrderView {
   deliveredAt: number | undefined;
 }
 
+/** The hand request the holder applies for an admin's hand answer. */
+function handRequestOf(
+  input: HandInput,
+):
+  | { kind: 'delivered' }
+  | { kind: 'dismiss' }
+  | { kind: 'refunded'; tx: string; amount: string; asset?: string } {
+  if (input.kind === 'complete') {
+    return { kind: 'delivered' };
+  }
+  if (input.kind === 'dismiss') {
+    return { kind: 'dismiss' };
+  }
+  return {
+    kind: 'refunded',
+    tx: input.tx,
+    amount: input.amount,
+    ...(input.asset === undefined ? {} : { asset: input.asset }),
+  };
+}
+
+/**
+ * An order a payment to the owner reached that matched no terms (D11: a
+ * client that read a retired price): refundable by hand (`refunded`), or
+ * dismissed once refunded some other way. The amount is the transaction's
+ * (the admin links it).
+ */
+export interface RefundableView {
+  key: string;
+  buyerPubkey: string;
+  orderId: string;
+  product: string;
+  /** The order's derived payment reference the payment carried. */
+  reference: string;
+  createdAt: number;
+  payments: { tx: string; caip19: string; at: number }[];
+}
+
 export interface OrdersView {
   orders: OrderView[];
   answeredByHand: Record<string, { kind: string; tx?: string; amount?: string; caip19?: string }>;
   unresolvedPayments: { key: string; tx: string; at: number }[];
+  /** D11: payments to the owner with no matching terms, not yet refunded or dismissed. */
+  refundable: RefundableView[];
 }
 
 export interface StoreDirectoryOptions {
@@ -281,6 +326,7 @@ export const HandInputSchema = z.discriminatedUnion('kind', [
         .optional(),
     })
     .strict(),
+  z.object({ kind: z.literal('dismiss') }).strict(),
 ]);
 
 /**
@@ -1021,7 +1067,29 @@ export class StoreDirectory {
         ...(answer.caip19 === undefined ? {} : { caip19: answer.caip19 }),
       };
     }
-    return { orders, answeredByHand, unresolvedPayments: state.unresolvedPayments };
+    const refundable = unmatchedOrders(state)
+      .map(
+        (order): RefundableView => ({
+          key: order.key,
+          buyerPubkey: order.buyerPubkey,
+          orderId: order.orderId,
+          product: order.product,
+          reference: order.reference,
+          createdAt: order.createdAt,
+          payments: (order.unmatchedPayments ?? []).map((payment) => ({
+            tx: payment.tx,
+            caip19: payment.caip19,
+            at: payment.at,
+          })),
+        }),
+      )
+      .sort((left, right) => right.createdAt - left.createdAt);
+    return {
+      orders,
+      answeredByHand,
+      unresolvedPayments: state.unresolvedPayments,
+      refundable,
+    };
   }
 
   /** Queue a hand answer for order `key` (step 14 applies it on the holder). */
@@ -1042,15 +1110,7 @@ export class StoreDirectory {
       if (store.status === 'suspended') {
         return SUSPENDED_REFUSAL;
       }
-      const request =
-        input.kind === 'complete'
-          ? { kind: 'delivered' as const }
-          : {
-              kind: 'refunded' as const,
-              tx: input.tx,
-              amount: input.amount,
-              ...(input.asset === undefined ? {} : { asset: input.asset }),
-            };
+      const request = handRequestOf(input);
       return {
         ok: true,
         requestId: await insertRequest(tx, owner, 'hand_answer', { key, request }, now),

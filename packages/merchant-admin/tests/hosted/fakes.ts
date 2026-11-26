@@ -13,6 +13,8 @@ export const META: Meta = {
   inboxRelays: ['wss://relay.example'],
   pendingMaxProducts: 20,
   storeMoves: false,
+  catalog: false,
+  storeRemovalModes: [],
 };
 
 export const OWNER_KEY = generateSecretKey();
@@ -49,6 +51,7 @@ export function storeApi(overrides: Partial<StoreApi> = {}): StoreApi {
     createStore: unexpected('createStore'),
     putConfig: unexpected('putConfig'),
     products: async () => ({ products: [] }),
+    product: unexpected('product'),
     putProduct: unexpected('putProduct'),
     deleteProduct: unexpected('deleteProduct'),
     prepareOwnerEvent: unexpected('prepareOwnerEvent'),

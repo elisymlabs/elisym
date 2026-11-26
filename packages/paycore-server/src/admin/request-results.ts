@@ -19,6 +19,7 @@ export const RESULT_CODES = [
   'bad_refund_tx',
   'bad_refund_amount',
   'bad_refund_asset',
+  'no_unmatched',
   'failed',
 ] as const;
 export type ResultCode = (typeof RESULT_CODES)[number];
@@ -83,6 +84,7 @@ const HAND_PROBLEMS: readonly [RegExp, ResultCode][] = [
     'order_paid',
   ],
   [/ is refused$|is not an asset this node knows$/, 'bad_refund_asset'],
+  [/ holds no unmatched payment$/, 'no_unmatched'],
 ];
 
 /** The fixed code of a recorded `problem` text. */

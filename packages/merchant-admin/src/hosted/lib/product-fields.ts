@@ -20,7 +20,7 @@ export interface ProductDraft {
 }
 
 export const FIELD_PROBLEMS: Readonly<Record<ProductField, string>> = {
-  d: 'Enter a product id: a letter or digit, then up to 63 letters, digits, dots, dashes or underscores.',
+  d: 'Enter a product id: up to 128 letters, digits, dots, dashes, underscores or colons (not "." or "..").',
   title: 'Enter a title of at most 200 characters.',
   priceUsd: 'Enter a USD price above 0 with at most 6 decimals, such as 49 or 0.50.',
   summary: 'Keep the summary to at most 1024 characters.',

@@ -10,21 +10,25 @@ import {
   storeAuthAddress,
   tagValue,
 } from '@elisym/commerce';
+import { checkedGrants } from '@hosted-admin/move-flow';
+import { OFFER_RELAYS } from '@merchant-node/constants';
 import { emptyLedger } from '@merchant-node/ledger';
 import type { Product } from '@merchant-node/products';
 import { buildListingEvent } from '@merchant-node/store-events';
 import { publishTerms } from '@merchant-node/terms';
-import type { NostrEvent } from 'nostr-tools';
+import { type Filter, type NostrEvent, matchFilter } from 'nostr-tools';
 import { finalizeEvent } from 'nostr-tools/pure';
 import { describe, expect, it } from 'vitest';
+import { chain } from '../../merchant-node/tests/fixtures';
 import { listingRefusalCode } from '../src/admin/request-results';
 import { ALERT_KINDS, foreignRepriceFromLog, raiseForeignRepriceAlert } from '../src/alerts';
 import type { Db } from '../src/db/db';
 import { SetupPassFailed, runStoreSetupPass } from '../src/node/setup-pass';
-import { anchoredOwner } from '../src/node/supervisor';
+import { type CatalogWatchPool, anchoredOwner } from '../src/node/supervisor';
 import { commitOwnerEvent, prepareOwnerEvent } from '../src/owner-events';
+import { pendingForeignVersions } from '../src/relay/catalog';
 import { newHolderId } from '../src/state/leases';
-import { PgLedgerStore, serializeLedger } from '../src/state/ledger-store';
+import { PgLedgerStore, parseLedger, serializeLedger } from '../src/state/ledger-store';
 import { moveGrants, moveStore } from '../src/state/moves';
 import { onSaleCatalogDs, watchedCatalog } from '../src/state/stores';
 import { profilesOn, simulateMove, switchedAt } from './helpers/node-move';
@@ -36,11 +40,13 @@ import {
   SOLANA_PAYOUTS,
   USDC_DEVNET_CAIP19,
   PAYOUT,
+  RELAY,
   key,
   lease,
   publishedStore,
   seedStore,
   testSetupDeps,
+  testSupervisor,
   vault,
 } from './helpers/node-store';
 import { RelayWorld } from './helpers/node-world';
@@ -349,6 +355,10 @@ describe('a move carries the writer grants (P3)', () => {
     const facts = { ownerAuthority: [grant(ownerKey, writer.pubkey, STORE_NOW - 600)] };
     const templates = await preparedMove(deps, store, to, facts);
     expect(templates.grants).toHaveLength(1);
+    // The hosted admin's local check takes the grants this server builds, as they are.
+    expect(
+      checkedGrants(templates.grants, { owner: store.owner.pubkey, to: to.pubkey }, STORE_NOW),
+    ).toEqual(templates.grants);
     const signed = signMove(templates, store.owner, to);
     // The grants left out: the signed move is not the prepared one.
     expect(
@@ -532,5 +542,168 @@ describe('the D2 foreign reprice alert', () => {
       ]),
     ).toEqual([{ kind: ALERT_KINDS.foreignReprice, count: 2 }]);
     expect(lines).toHaveLength(2);
+  });
+});
+
+/**
+ * A public pool on `world` for the catalog watcher: subscriptions and
+ * EOSE-tracked reads answer from what the world stores (newest first, honoring
+ * `until` and `limit`), every relay asked recorded.
+ */
+function publicCatalogPool(world: RelayWorld): CatalogWatchPool & {
+  relays: string[];
+  destroyed: boolean;
+} {
+  const serve = (filter: Filter, onevent: (event: NostrEvent) => void) => {
+    const matched = world.events
+      .filter((event) => matchFilter(filter, event))
+      .sort((left, right) => right.created_at - left.created_at)
+      .slice(0, filter.limit ?? Number.POSITIVE_INFINITY);
+    for (const event of matched) {
+      onevent(event);
+    }
+  };
+  const pool = {
+    relays: [] as string[],
+    destroyed: false,
+    subscribe(
+      relays: string[],
+      filter: Filter,
+      params: { onevent: (event: NostrEvent) => void; oneose?: () => void },
+    ) {
+      pool.relays.push(...relays);
+      queueMicrotask(() => {
+        if (!pool.destroyed) {
+          serve(filter, params.onevent);
+          params.oneose?.();
+        }
+      });
+      return { close: () => undefined };
+    },
+    subscribeEose(
+      relays: string[],
+      filter: Filter,
+      params: { onevent: (event: NostrEvent) => void; onclose?: (reasons: string[]) => void },
+    ) {
+      pool.relays.push(...relays);
+      queueMicrotask(() => {
+        if (!pool.destroyed) {
+          serve(filter, params.onevent);
+          params.onclose?.(['closed automatically on eose']);
+        }
+      });
+      return { close: () => undefined };
+    },
+    destroy() {
+      pool.destroyed = true;
+    },
+  };
+  return pool;
+}
+
+describe('the catalog watcher of a hosted store (P3, P8)', () => {
+  it('watches the offer relays with its own public pool, the store pool on its inbox relays only', async () => {
+    const world = new RelayWorld();
+    const db = await freshDb();
+    const keys = vault();
+    const seed = await publishedStore(world);
+    await seedStore(db, keys, seed);
+    const writer = key();
+    world.add(grant(seed.owner, writer.pubkey));
+    world.add(
+      foreignVersion(writer, {
+        ...PRODUCT,
+        d: 'k-mug',
+        dir: 'k-mug',
+        file: 'products/k-mug',
+        priceUsd: '7',
+      }),
+    );
+    const catalogPools: ReturnType<typeof publicCatalogPool>[] = [];
+    const holder = newHolderId();
+    const { supervisor } = testSupervisor(db, keys, holder, world, chain({}).rpc, {
+      catalogEnabled: true,
+      catalogPools: () => {
+        const pool = publicCatalogPool(world);
+        catalogPools.push(pool);
+        return pool;
+      },
+    });
+    supervisor.reconcile(await lease(db, holder));
+    await supervisor.idle();
+    expect(supervisor.nodeOf(seed.owner.pubkey)).toBeDefined();
+    const watchedOf = async () => {
+      const rows = await db.query<{ state: string }>('select state from ledgers where owner = $1', [
+        seed.owner.pubkey,
+      ]);
+      return parseLedger(rows[0]?.state ?? '', seed.owner.pubkey).catalog?.watched['k-mug'];
+    };
+    for (let turn = 0; turn < 100 && (await watchedOf()) === undefined; turn += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    // The other writer's product is watched (and saved): its terms follow its version.
+    expect(await watchedOf()).toMatchObject({ author: writer.pubkey });
+    expect(catalogPools).toHaveLength(1);
+    expect(new Set(catalogPools[0]?.relays)).toEqual(new Set(OFFER_RELAYS));
+    // The store's own pool holds subscriptions on its inbox relays only.
+    expect(world.liveRelays()).toEqual([RELAY]);
+
+    await supervisor.shutdown();
+    expect(catalogPools[0]?.destroyed).toBe(true);
+  });
+
+  it('opens no catalog pool while the server does not sell the owner catalog (D11)', async () => {
+    const world = new RelayWorld();
+    const db = await freshDb();
+    const keys = vault();
+    const seed = await publishedStore(world);
+    await seedStore(db, keys, seed);
+    let opened = 0;
+    const holder = newHolderId();
+    const { supervisor } = testSupervisor(db, keys, holder, world, chain({}).rpc, {
+      catalogPools: () => {
+        opened += 1;
+        return publicCatalogPool(world);
+      },
+    });
+    supervisor.reconcile(await lease(db, holder));
+    await supervisor.idle();
+    expect(supervisor.nodeOf(seed.owner.pubkey)).toBeDefined();
+    expect(opened).toBe(0);
+    await supervisor.shutdown();
+  });
+});
+
+describe('pending foreign versions (the admin warning)', () => {
+  it("names another writer's version or own-listing deletion dated beyond the skew window, never the store's own", () => {
+    const store = key();
+    const writer = key();
+    const stranger = key();
+    const far = NOW + 3 * 3600;
+    const pendingVersion = foreignVersion(writer, { ...PRODUCT, priceUsd: '9' }, far);
+    const near = foreignVersion(writer, { ...PRODUCT, d: OTHER_D }, NOW + 10);
+    const ownFar = foreignVersion(store, { ...PRODUCT, d: 'own' }, far);
+    const strangerFar = foreignVersion(stranger, { ...PRODUCT, d: 'x' }, far);
+    const tombstone = finalizeEvent(
+      {
+        kind: KIND_DELETION,
+        created_at: far + 1,
+        tags: [['a', `${KIND_PRODUCT}:${writer.pubkey}:gone`]],
+        content: '',
+      },
+      writer.secretKey,
+    );
+    const writers = new Set([store.pubkey, writer.pubkey]);
+    expect(
+      pendingForeignVersions(
+        [pendingVersion, near, ownFar, strangerFar, tombstone],
+        writers,
+        store.pubkey,
+        NOW,
+      ),
+    ).toEqual([
+      { d: D, author: writer.pubkey, createdAt: far },
+      { d: 'gone', author: writer.pubkey, createdAt: far + 1 },
+    ]);
   });
 });

@@ -19,7 +19,7 @@ import {
 import { type Filter, type NostrEvent, matchFilter } from 'nostr-tools';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { describe, expect, it } from 'vitest';
-import { readOwnerCatalog } from '../src/catalog-reads';
+import { CATALOG_PAGE_LIMIT, readOwnerCatalog, readPaged } from '../src/catalog-reads';
 import { FOREIGN_TERMS_ALLOWANCE_SECS, applyOwnerCatalog, repriceBps } from '../src/catalog-terms';
 import { TERMS_CLOCK_MARGIN_SECS } from '../src/constants';
 import {
@@ -988,6 +988,162 @@ describe('the catalog listener', () => {
     listener.watch([], []);
     await settle();
     expect(listener.gateLive()).toBe(false);
+    listener.close();
+  });
+});
+
+/**
+ * A relay with a page cap, as public relays have: every read returns at most
+ * `cap` (or the filter's smaller `limit`) of the matching events, newest
+ * first, honoring `since` / `until`. A live subscription's stored part is cut
+ * the same way.
+ */
+function cappedPool(stored: readonly NostrEvent[], cap: number) {
+  const reads: Filter[] = [];
+  const serve = (filter: Filter, onevent: (event: NostrEvent) => void) => {
+    reads.push(filter);
+    const matched = stored
+      .filter((event) => matchFilter(filter, event))
+      .sort((left, right) => right.created_at - left.created_at || (left.id < right.id ? -1 : 1))
+      .slice(0, Math.min(cap, filter.limit ?? cap));
+    for (const event of matched) {
+      onevent(event);
+    }
+  };
+  return {
+    reads,
+    subscribe(
+      _relays: string[],
+      filter: Filter,
+      params: { onevent: (event: NostrEvent) => void; oneose?: () => void },
+    ) {
+      queueMicrotask(() => {
+        serve(filter, params.onevent);
+        params.oneose?.();
+      });
+      return { close: () => undefined };
+    },
+    subscribeEose(
+      _relays: string[],
+      filter: Filter,
+      params: { onevent: (event: NostrEvent) => void; onclose?: (reasons: string[]) => void },
+    ) {
+      queueMicrotask(() => {
+        serve(filter, params.onevent);
+        params.onclose?.(['closed automatically on eose']);
+      });
+      return { close: () => undefined };
+    },
+  };
+}
+
+/** `count` versions by `by`, at most `perSecond` in each second counting down from `newest`. */
+function versionsBurst(
+  by: Signer,
+  prefix: string,
+  count: number,
+  perSecond: number,
+  newest: number,
+) {
+  return Array.from({ length: count }, (_unused, index) =>
+    version(by, `${prefix}-${index}`, '1', newest - Math.floor(index / perSecond)),
+  );
+}
+
+function listedDs(events: readonly NostrEvent[]): Set<string> {
+  return new Set(
+    events
+      .filter((event) => event.kind === KIND_PRODUCT)
+      .map((event) => event.tags.find((tag) => tag[0] === 'd')?.[1] ?? ''),
+  );
+}
+
+describe('paged reads of a big catalog (a relay page cap never cuts it)', () => {
+  // 600 versions by the catalog key at 100 a second (askr's sync rate), and 150 by the
+  // store in the newest second: that second alone holds a full page.
+  const catalogVersions = versionsBurst(CATALOG_KEY, 'k', 600, 100, T - 10);
+  const storeVersions = versionsBurst(STORE, 's', 150, 150, T - 10);
+  const big = [
+    authorization(KIND_STORE_AUTH, STORE.pubkey),
+    authorization(KIND_CATALOG_AUTH, CATALOG_KEY.pubkey),
+    payto(),
+    ...catalogVersions,
+    ...storeVersions,
+  ];
+
+  it('reads every writer version through every page and a full second author by author', async () => {
+    const pool = cappedPool(big, CATALOG_PAGE_LIMIT);
+    const read = await readOwnerCatalog(pool, [REQUIRED_RELAY], OWNER.pubkey, T);
+    expect(read.ok).toBe(true);
+    expect(read.ok && listedDs(read.events).size).toBe(750);
+    // The second holding a page was read one author at a time.
+    expect(
+      pool.reads.some(
+        (filter) =>
+          filter.since === T - 10 && filter.until === T - 10 && filter.authors?.length === 1,
+      ),
+    ).toBe(true);
+    // One unpaged read of the same filter gets one page only: the cap is real.
+    const once: NostrEvent[] = [];
+    pool.subscribeEose(
+      [REQUIRED_RELAY],
+      { kinds: [KIND_PRODUCT] },
+      { onevent: (event) => once.push(event) },
+    );
+    await settle();
+    expect(once).toHaveLength(CATALOG_PAGE_LIMIT);
+  });
+
+  it('refuses a read where one author holds a full page in one second (it cannot be read in full)', async () => {
+    const flood = versionsBurst(CATALOG_KEY, 'f', CATALOG_PAGE_LIMIT, CATALOG_PAGE_LIMIT, T - 10);
+    const pool = cappedPool(flood, CATALOG_PAGE_LIMIT);
+    expect(
+      await readPaged(
+        pool,
+        REQUIRED_RELAY,
+        { kinds: [KIND_PRODUCT], authors: [CATALOG_KEY.pubkey] },
+        () => undefined,
+      ),
+    ).toBe(false);
+    // One event fewer in that second fits a page: read in full.
+    const fits = cappedPool(flood.slice(1), CATALOG_PAGE_LIMIT);
+    const seen: NostrEvent[] = [];
+    expect(
+      await readPaged(
+        fits,
+        REQUIRED_RELAY,
+        { kinds: [KIND_PRODUCT], authors: [CATALOG_KEY.pubkey] },
+        (event) => seen.push(event),
+      ),
+    ).toBe(true);
+    expect(new Set(seen.map((event) => event.id)).size).toBe(CATALOG_PAGE_LIMIT - 1);
+  });
+
+  it('the watcher holds every version and is live only after the paged reads', async () => {
+    const pool = cappedPool(big, CATALOG_PAGE_LIMIT);
+    let changes = 0;
+    const listener = new CatalogListener({
+      pool,
+      relays: [REQUIRED_RELAY],
+      owner: OWNER.pubkey,
+      onChange: () => {
+        changes += 1;
+      },
+      log: () => undefined,
+      now: () => T,
+      storedFloor: T - 100,
+    });
+    listener.watch([STORE.pubkey, CATALOG_KEY.pubkey], [STORE.pubkey, CATALOG_KEY.pubkey]);
+    for (let turn = 0; turn < 40 && !listener.gateLive(); turn += 1) {
+      await settle();
+    }
+    expect(listener.gateLive()).toBe(true);
+    expect(listedDs(listener.all()).size).toBe(750);
+    expect(changes).toBeGreaterThan(0);
+    // The oldest version (only a paged read reaches it) is held, seen at max(created_at, floor).
+    const oldest = catalogVersions.at(-1);
+    expect(oldest?.created_at).toBe(T - 15);
+    expect(oldest && listener.firstSeen(oldest.id)).toBe(T - 15);
     listener.close();
   });
 });

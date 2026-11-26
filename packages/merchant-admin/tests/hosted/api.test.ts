@@ -184,7 +184,12 @@ describe('the API client', () => {
 
   it('reads /v1/meta unsigned, and strictly', async () => {
     const { seen, fetcher } = recorder([() => json(META)]);
-    expect(await api(fetcher).meta()).toEqual({ ...META, storeMoves: false });
+    expect(await api(fetcher).meta()).toEqual({
+      ...META,
+      storeMoves: false,
+      catalog: false,
+      storeRemovalModes: [],
+    });
     expect(seen[0]?.url).toBe(`${BASE}/v1/meta`);
     expect(seen[0]?.event).toBeUndefined();
     expect(new Headers(seen[0]?.init.headers).get('authorization')).toBeNull();
@@ -198,6 +203,9 @@ describe('the API client', () => {
       { ...META, pendingMaxProducts: 1.5 },
       { ...META, storeMoves: 'yes' },
       { ...META, storeMoves: 1 },
+      { ...META, catalog: 'yes' },
+      { ...META, storeRemovalModes: 'compromised' },
+      { ...META, storeRemovalModes: [1] },
       [META],
     ]) {
       expect(parseMeta(broken)).toBeUndefined();
@@ -324,6 +332,13 @@ describe('moving the store', () => {
     expect(parseMeta({ ...META, storeMoves: true })?.storeMoves).toBe(true);
     expect(parseMeta({ ...META, storeMoves: false })?.storeMoves).toBe(false);
     expect(parseMeta(META)?.storeMoves).toBe(false);
+  });
+
+  it('reads the owner catalog switch and the store removal modes from /v1/meta (D11, D5)', () => {
+    expect(parseMeta({ ...META, catalog: true, storeRemovalModes: ['compromised'] })).toMatchObject(
+      { catalog: true, storeRemovalModes: ['compromised'] },
+    );
+    expect(parseMeta(META)).toMatchObject({ catalog: false, storeRemovalModes: [] });
   });
 
   it('prepares as O alone, with `to` and the proven payouts', async () => {

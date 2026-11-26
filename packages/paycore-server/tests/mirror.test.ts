@@ -212,6 +212,44 @@ describe('MirrorSweeper: the owner catalog (P3)', () => {
     }
   });
 
+  it("copies the owner's other stores (30490): their authorizations, revocations and listings of the store's d", async () => {
+    const db = await freshDb();
+    const { relays, vault, sweeper } = setup(db);
+    const shop = await addStore(db, vault, { products: ['socks'] });
+    await watched(db, shop, ['hat']);
+    // A self-hosted store S2 of the same owner: no sweep here covers its events.
+    const other = ownerKeys();
+    const revoked = ownerKeys();
+    const otherAuth = storeAuthorization(shop.owner, other, T);
+    const revokedAuth = storeAuthorization(shop.owner, revoked, T);
+    const revocation = deletion(
+      shop.owner,
+      [storeAuthAddress(shop.owner.pubkey, revoked.pubkey, KIND_STORE_AUTH)],
+      T + 1,
+    );
+    const hat = listing(other, 'hat', T + 3);
+    const revokedHat = listing(revoked, 'hat', T + 9);
+    relays.put(DAMUS, otherAuth, revokedAuth, revocation, hat, revokedHat);
+
+    expect(await sweeper().runOnce()).toEqual([
+      expect.objectContaining({ outcome: 'swept', refused: 0 }),
+    ]);
+    const sent = new Set(sentIds(relays));
+    for (const copied of [otherAuth, revocation, hat]) {
+      expect(sent.has(copied.id)).toBe(true);
+    }
+    // A revoked store is no writer, and its revoked authorization is covered by the deletion.
+    expect(sent.has(revokedHat.id)).toBe(false);
+    expect(sent.has(revokedAuth.id)).toBe(false);
+    // The store's own 30490 is a store address: copied once, never twice.
+    const ownAuthSends = relays.sends.filter(
+      (send) =>
+        send.event.kind === KIND_STORE_AUTH &&
+        send.event.tags.some((tag) => tag[0] === 'd' && tag[1] === shop.store.pubkey),
+    );
+    expect(ownAuthSends.length).toBeLessThanOrEqual(1);
+  });
+
   it('sends a listing of the store key once when the owner also made it a catalog key', async () => {
     const db = await freshDb();
     const { relays, vault, sweeper } = setup(db);
@@ -346,14 +384,14 @@ describe('MirrorSweeper', () => {
     const payoutList = sign(owner, { kind: KIND_PAYTO, created_at: T, tags: [] });
     const profile = sign(store, { kind: KIND_STORE_PROFILE, created_at: T, tags: [] });
     const inbox = sign(store, { kind: KIND_INBOX_RELAYS, created_at: T, tags: [] });
-    // Another store's 30490 by the same owner is not this store's to copy.
+    // Another store's 30490 by the same owner names a writer of the owner catalog: copied too.
     const otherStore = storeAuthorization(owner, ownerKeys(), T);
     relays.put(NOS, authorization, payoutList, otherStore);
     relays.put(DAMUS, profile, inbox);
 
     await sweeper().runOnce();
     expect(new Set(sentIds(relays))).toEqual(
-      new Set([authorization.id, payoutList.id, profile.id, inbox.id]),
+      new Set([authorization.id, payoutList.id, profile.id, inbox.id, otherStore.id]),
     );
   });
 
@@ -544,10 +582,14 @@ describe('MirrorSweeper', () => {
     )) {
       expect(read.filter['#a']?.length).toBeGreaterThan(0);
     }
+    // A 30490 is read by `#d` = S, or as one of the owner's authorizations (30497 and 30490, the owner's alone).
     expect(
       relays.reads.every(
         (read) =>
-          read.filter.kinds?.includes(KIND_STORE_AUTH) !== true || read.filter['#d'] !== undefined,
+          read.filter.kinds?.includes(KIND_STORE_AUTH) !== true ||
+          read.filter['#d'] !== undefined ||
+          (read.filter.kinds?.includes(KIND_CATALOG_AUTH) === true &&
+            read.filter.authors?.length === 1),
       ),
     ).toBe(true);
   });

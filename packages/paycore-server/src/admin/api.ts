@@ -350,13 +350,19 @@ export function createAdminApi(
     const anchor = await anchorOwner(deps.db, store.storePubkey, store.owner);
     const read = await deps.ownerCatalog?.(anchor, store.storePubkey);
     if (read?.ok === true) {
-      return { enabled: deps.catalogEnabled === true, source: 'relays', entries: read.entries };
+      return {
+        enabled: deps.catalogEnabled === true,
+        source: 'relays',
+        entries: read.entries,
+        pending: read.pending,
+      };
     }
     const state = await directory.ledgerState(store.owner);
     return {
       enabled: deps.catalogEnabled === true,
       source: 'watcher',
       entries: state === undefined ? [] : watchedCatalog(state, store.storePubkey),
+      pending: [],
     };
   };
 
@@ -573,6 +579,7 @@ export function createAdminApi(
               enabled: catalog.enabled,
               source: catalog.source,
               effective: effective ?? null,
+              pending: catalog.pending.filter((version) => version.d === d),
             },
           },
           200,

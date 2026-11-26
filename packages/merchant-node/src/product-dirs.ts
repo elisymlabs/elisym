@@ -20,7 +20,7 @@ export const MAX_PRODUCT_DIR_NAME = 207;
 const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 const BASE32_BITS = 5;
 const BYTE_BITS = 8;
-/** Valid unpadded base32 lengths modulo 8 (1, 3 and 6 never come out of whole bytes). */
+/** Valid base32 lengths without padding, modulo 8 (1, 3 and 6 never come out of whole bytes). */
 const BASE32_TAIL_LENGTHS: readonly number[] = [0, 2, 4, 5, 7];
 
 /** Whether `d` keeps its own name as a directory. */
