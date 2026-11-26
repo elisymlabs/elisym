@@ -2379,12 +2379,18 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
     expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
   });
 
-  it('a lease lost while the number check runs: its numbers came back intact, yet nothing is kept and the strike stays as it was (F3)', async () => {
+  it('a lease lost while the number check runs: whether its numbers came back intact or the check was refused, nothing is kept and the strike stays as it was (F3)', async () => {
     // The call changes the number again; the lease is lost while the canary, the probe 2 eggs,
-    // runs, and it comes back translated with its number intact. Either another holder takes it,
-    // or the renewals during the canary find it gone while the row still names this holder, so a
-    // put would not be fenced out by the store: only the runner's own check stops it.
-    for (const stolen of [true, false]) {
+    // runs, and it comes back translated with its number intact, or refused. Either another holder
+    // takes it, or the renewals during the canary find it gone while the row still names this
+    // holder, so a put or a strike renewal would not be fenced out by the store: only the runner's
+    // own check stops it.
+    const cases = [
+      { name: 'stolen', stolen: true, refused: false },
+      { name: 'found lost', stolen: false, refused: false },
+      { name: 'found lost, the check refused', stolen: false, refused: true },
+    ];
+    for (const { name, stolen, refused } of cases) {
       const data = await setup([itemFor('w', '5 oz tea', ''), itemFor('e', '2 eggs', '')]);
       await probeOf(data, '2 eggs');
       await strikeAgo(data, '5 oz tea', DAY_SECS);
@@ -2398,7 +2404,7 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
           await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
         }
         await new Promise((resolve) => setTimeout(resolve, 60));
-        return {};
+        return refused ? { stopReason: 'refusal' } : {};
       });
       const logs: string[] = [];
       await data.runner(provider).enqueueFor(data.owner);
@@ -2407,7 +2413,6 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
         onHeld !== undefined && calls > 1 ? false : original(job, holder, now, onHeld);
       await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
       data.translations.renew = original;
-      const name = stolen ? 'stolen' : 'found lost';
       expect(provider.asked, name).toEqual([['⟦1:5⟧ oz tea'], ['⟦1:2⟧ eggs']]);
       expect(await listedPairs(data), name).toEqual([['DE 2 eggs', false]]);
       expect(await strikeRows(data), name).toEqual([[contentHash('5 oz tea'), -DAY_SECS]]);
@@ -2425,6 +2430,29 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
         lease_holder: stolen ? 'thief' : HOLDER,
       });
     }
+  });
+
+  it('a lease lost while a call that changed a number runs, for a string with no strike: nothing is struck and no strike is logged (F3)', async () => {
+    // The renewals during the call find the lease gone while the row still names this holder.
+    const data = await setup([itemFor('w', '5 oz tea', '')]);
+    let calls = 0;
+    const provider = translator(async (asked) => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return mangled(asked);
+    });
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    const original = data.translations.renew.bind(data.translations);
+    data.translations.renew = async (job, holder, now, onHeld) =>
+      onHeld !== undefined && calls > 0 ? false : original(job, holder, now, onHeld);
+    await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+    data.translations.renew = original;
+    expect(provider.asked).toEqual([['\u27e61:5\u27e7 oz tea']]);
+    expect(await listedPairs(data)).toEqual([]);
+    expect(await strikeRows(data)).toEqual([]);
+    expect(logs.filter((line) => line.includes(CHANGED_STRUCK_LOG))).toEqual([]);
+    expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
   });
 });
 
@@ -5787,6 +5815,30 @@ describe('strikes that show no failure, a lone string with no canary, and a fail
       ['DE Soup', false],
       ['DE Tea', false],
     ]);
+  });
+
+  it('a lease stolen while the canary after a failed answer runs: the canary answers, yet the string struck by its own failure a day ago is not kept, and its strike stays as it was (F3)', async () => {
+    const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Tea', '')]);
+    await probeOf(data, 'Tea');
+    await strikeAgo(data, 'Soup', DAY_SECS);
+    const provider = translator(async (asked) => {
+      if (Object.values(asked).includes('Soup')) {
+        return { stopReason: 'refusal' };
+      }
+      await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return {};
+    });
+    const logs: string[] = [];
+    await data.runner(provider).enqueueFor(data.owner);
+    await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+    expect(provider.asked).toEqual([['Soup'], ['Tea']]);
+    expect(await listedPairs(data)).toEqual([['DE Tea', false]]);
+    expect(await strikeRows(data)).toEqual([[contentHash('Soup'), -DAY_SECS]]);
+    expect(await strikeFlags(data)).toEqual([[contentHash('Soup'), true]]);
+    expect(logs.filter((line) => line.includes('kept in its source language'))).toEqual([]);
+    expect(logs.filter((line) => line.includes(STRUCK_LOG))).toEqual([]);
+    expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
   });
 
   it('the upgraded strike is kept on a second failed answer 20 hours after the first, not before (F2)', async () => {

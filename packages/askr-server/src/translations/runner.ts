@@ -437,8 +437,9 @@ export class TranslationRunner {
    * network error or an abort fails the run, keeping nothing of that call, and the strings are
    * asked again by a later run. `stopped`: the cap, the budget or the lease ended the run before
    * every string was asked; what came back so far is still returned, with the error of a half
-   * that failed after others answered. An answer that changed a number is judged by
-   * `numberChanged`.
+   * that failed after others answered. A call (or its number check) that comes back after the
+   * lease was lost judges nothing: no keep, strike, renewal or hold-back, only `stopped` with what
+   * was recorded before it. An answer that changed a number is judged by `numberChanged`.
    */
   private async askBatch(input: BatchInput): Promise<BatchOutcome> {
     const { holder, model } = this.deps;
@@ -554,6 +555,11 @@ export class TranslationRunner {
       await this.deps.jobs.settle(attempt, charged.toString());
       spending.spent = spending.spent.plus(charged);
     }
+    if (input.lease.lost()) {
+      // A call that came back after the lease was lost judges nothing: another holder runs the
+      // job now, so nothing of it is kept, struck, renewed or held back (no `stalled`).
+      return { ...records, stopped: true, paid: false };
+    }
     const answered = result;
     // Only a string translated is evidence: an answer that changed a number is no translation.
     const resolvedHere =
@@ -583,6 +589,11 @@ export class TranslationRunner {
         records.texts.set(hash, text);
       }
       const check = await this.checkNumbers(input, batch, changed, records);
+      if (input.lease.lost()) {
+        // A lease lost during the check judges nothing (a lease found lost may still be named by
+        // the row, so a fenced `refreshStrike` would still renew).
+        return { ...records, stopped: true, paid: false };
+      }
       // A check that threw judged nothing (F7); one the cap or the budget refused found no evidence.
       const kept = await this.numberChanged(input, changed, records, check.error === undefined);
       if (resolved || changed.length > 0) {
@@ -699,8 +710,9 @@ export class TranslationRunner {
    * its `failedAlone` flag kept), so a model that mangles every number, however long, keeps
    * nothing, and a check the cap or the budget refused renews it too, so it waits 20 hours rather
    * than being paid for on every run. Not when `judged` is false (the check canary threw, F7): that
-   * judged nothing, so the strike is left as it was. A lease lost during the check renews nothing
-   * either, since `refreshStrike` is fenced by the lease. Any other gets a strike its own failure
+   * judged nothing, so the strike is left as it was. A lease lost during the check judges nothing
+   * (keeps nothing, renews nothing): the runner checks lease.lost(), since a lease found lost may
+   * still be named by the row, so `askBatch` never calls this then. Any other gets a strike its own failure
    * made (written by `run`; a progress rule strike is so made one and moved to now) and waits
    * STRIKE_SPACING_SECS. A one-off mangled answer so never keeps a string. Either way it is not
    * asked again by this top-level batch. True when a string was kept: paid progress.
@@ -720,8 +732,6 @@ export class TranslationRunner {
           `translation ${input.attempt.jobId}: a string whose answer changed a number is asked again in 20 hours`,
         );
         records.struck.add(source.id);
-      } else if (input.lease.lost()) {
-        // A lease lost during the check: another holder runs this job now, so nothing is judged.
       } else if (input.run.numbersSeen) {
         this.log(
           `translation ${input.attempt.jobId}: a string whose answer changed a number, at least 20 hours after an answer of its own failed, is kept in its source language`,
