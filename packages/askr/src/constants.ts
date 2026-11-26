@@ -5,7 +5,8 @@
  */
 export const KIND_POLICY = 30495;
 export const KIND_CONFIG = 30496;
-export const KIND_CATALOG_AUTH = 30497;
+/** The catalog key authorization (30497), defined with the owner catalog in `@elisym/commerce`. */
+export { KIND_CATALOG_AUTH } from '@elisym/commerce';
 /** The owner's authorization of a delegate key that may sign the store's config (30496) only. */
 export const KIND_CONFIG_DELEGATION = 30498;
 /** Active config delegates a reader takes configs from, newest grants first. */

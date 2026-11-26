@@ -5,6 +5,7 @@ import { KIND_PAYTO, KIND_PRODUCT, KIND_STORE_AUTH } from '../src/constants';
 import { buildPaytoEvent, parsePayto } from '../src/events/payto';
 import {
   buildProductEvent,
+  isCatalogD,
   decodeProductNaddr,
   encodeProductNaddr,
   isPurchasable,
@@ -347,6 +348,7 @@ describe('store profile', () => {
       ownerPubkey: owner,
       feeSupport: false,
       memoMarker: false,
+      catalog: false,
     });
     expect(event.tags).toEqual([['owner', owner]]);
   });
@@ -389,6 +391,7 @@ describe('store profile', () => {
       ownerPubkey: owner,
       feeSupport: false,
       memoMarker: true,
+      catalog: false,
     });
     const undeclared = buildStoreProfileEvent({ ownerPubkey: owner, memoMarker: false });
     expect(undeclared.tags).toEqual([['owner', owner]]);
@@ -407,6 +410,23 @@ describe('store profile', () => {
     const read = (tags: string[][]) => parseStoreProfile({ content: '{}', tags });
     expect(read([['fee', '1']])).toMatchObject({ feeSupport: true, memoMarker: false });
     expect(read([['memo-marker', '1']])).toMatchObject({ feeSupport: false, memoMarker: true });
+  });
+
+  it('declares the owner-catalog capability with the catalog tag, and reads only version 1', () => {
+    const owner = 'a'.repeat(64);
+    const declared = buildStoreProfileEvent({ ownerPubkey: owner, catalog: true });
+    expect(declared.tags).toEqual([
+      ['owner', owner],
+      ['catalog', '1'],
+    ]);
+    expect(parseStoreProfile(declared)?.catalog).toBe(true);
+    expect(buildStoreProfileEvent({ ownerPubkey: owner, catalog: false }).tags).toEqual([
+      ['owner', owner],
+    ]);
+    const read = (tags: string[][]) => parseStoreProfile({ content: '{}', tags })?.catalog;
+    expect(read([])).toBe(false);
+    expect(read([['catalog', '2']])).toBe(false);
+    expect(read([['catalog']])).toBe(false);
   });
 
   it('reads the memo marker only from a memo-marker tag of version 1', () => {
@@ -432,7 +452,7 @@ describe('store profile', () => {
         }),
         tags: [],
       }),
-    ).toEqual({ feeSupport: false, memoMarker: false });
+    ).toEqual({ feeSupport: false, memoMarker: false, catalog: false });
     expect(
       parseStoreProfile({
         content: JSON.stringify({
@@ -446,6 +466,7 @@ describe('store profile', () => {
       picture: 'https://shop.example/logo.png',
       feeSupport: false,
       memoMarker: false,
+      catalog: false,
     });
   });
 
@@ -462,7 +483,7 @@ describe('store profile', () => {
         content: JSON.stringify({ name: 'S', picture: null, about: 42, website: 'x'.repeat(2000) }),
         tags: [],
       }),
-    ).toEqual({ name: 'S', feeSupport: false, memoMarker: false });
+    ).toEqual({ name: 'S', feeSupport: false, memoMarker: false, catalog: false });
   });
 
   it('is undefined for content that is not a profile, and ignores a malformed owner', () => {
@@ -471,6 +492,7 @@ describe('store profile', () => {
     expect(parseStoreProfile({ content: '{}', tags: [['owner', 'XYZ']] })).toEqual({
       feeSupport: false,
       memoMarker: false,
+      catalog: false,
     });
   });
 });
@@ -600,6 +622,137 @@ describe('product listing', () => {
       relays: ['wss://r.example'],
     });
     expect(decodeProductNaddr('npub1xyz')).toBeUndefined();
+  });
+
+  it('emits the same tags as before for a store listing (the superset adds nothing unasked)', () => {
+    expect(buildProductEvent({ ...input, createdAt: 1 }).tags).toEqual([
+      ['d', 'course-101'],
+      ['title', 'Agents 101'],
+      ['summary', 'Video course'],
+      ['price', '49', 'USD'],
+      ['image', 'https://shop.example/c.png'],
+      ['t', 'course'],
+      ['visibility', 'on-sale'],
+      ['delivery', 'access'],
+      ['network', 'elisym'],
+      ['endpoint', 'x402', 'https://pay.example/402/x'],
+      ['accept', USDC_DEVNET_CAIP19],
+    ]);
+  });
+
+  it('builds and reads a catalog-key listing: no accept, options, variants, attrs, r', () => {
+    const template = buildProductEvent({
+      d: 'shop:mug-1',
+      title: 'Mug',
+      price: { amount: '10', currency: 'USD' },
+      url: 'https://shop.example/mug',
+      sku: 'MUG-1',
+      sourceId: 'gid://1',
+      attrs: [{ name: 'color', value: 'blue' }],
+      options: [{ name: 'Size', values: ['S', 'L'] }],
+      variants: [
+        { id: 'v-s', price: '10', available: true, values: ['S'] },
+        { id: 'v-l', price: '12', available: false, values: ['L'] },
+      ],
+      createdAt: 1,
+    });
+    // The order Askr's catalog builder writes.
+    expect(template.tags).toEqual([
+      ['d', 'shop:mug-1'],
+      ['title', 'Mug'],
+      ['price', '10', 'USD'],
+      ['price-from', '1'],
+      ['r', 'https://shop.example/mug'],
+      ['attr', 'sku', 'MUG-1'],
+      ['attr', 'source-id', 'gid://1'],
+      ['attr', 'color', 'blue'],
+      ['option', 'Size', 'S', 'L'],
+      ['variant', 'v-s', '10', '1', 'S'],
+      ['variant', 'v-l', '12', '0', 'L'],
+      ['visibility', 'on-sale'],
+    ]);
+    expect(template.content).toBe('');
+    const product = parseProduct({ ...template, pubkey: 'b'.repeat(64) });
+    expect(product).toMatchObject({
+      d: 'shop:mug-1',
+      accept: [],
+      priceFrom: true,
+      links: ['https://shop.example/mug'],
+      sku: 'MUG-1',
+      sourceId: 'gid://1',
+      attrs: [{ name: 'color', value: 'blue' }],
+      options: [{ name: 'Size', values: ['S', 'L'] }],
+      variantTags: true,
+    });
+    expect(product?.variants.map((variant) => variant.id)).toEqual(['v-s', 'v-l']);
+    expect(product?.expiresAt).toBeUndefined();
+  });
+
+  it('keeps the variant invariant: lowest available price, values from the options', () => {
+    const base = {
+      d: 'mug',
+      title: 'Mug',
+      options: [{ name: 'Size', values: ['S', 'L'] }],
+      createdAt: 1,
+    };
+    expect(() =>
+      buildProductEvent({
+        ...base,
+        price: { amount: '12', currency: 'USD' },
+        variants: [
+          { id: 's', price: '10', available: true, values: ['S'] },
+          { id: 'l', price: '12', available: true, values: ['L'] },
+        ],
+      }),
+    ).toThrow(/lowest/);
+    expect(() =>
+      buildProductEvent({
+        ...base,
+        price: { amount: '10', currency: 'USD' },
+        variants: [{ id: 's', price: '10', available: true, values: ['XL'] }],
+      }),
+    ).toThrow(/option values/);
+    expect(() =>
+      buildProductEvent({
+        ...base,
+        price: { amount: '10', currency: 'USD' },
+        variants: [{ id: 's', price: '10', available: false, values: ['S'] }],
+      }),
+    ).toThrow(/sold-out/);
+    expect(() =>
+      buildProductEvent({
+        d: 'x',
+        title: 'X',
+        price: { amount: '1', currency: 'USD' },
+        attrs: [{ name: 'sku', value: 'nope' }],
+      }),
+    ).toThrow();
+  });
+
+  it('reads the variant and expiration markers a payability check needs', () => {
+    const base = { kind: KIND_PRODUCT, pubkey: 'a'.repeat(64), created_at: 1, content: '' };
+    const tags = [
+      ['d', 'x'],
+      ['title', 'T'],
+      ['price', '1', 'USD'],
+    ];
+    expect(parseProduct({ ...base, tags })?.variantTags).toBe(false);
+    // An unreadable variant is dropped from `variants`, but still marks the listing.
+    const broken = parseProduct({ ...base, tags: [...tags, ['variant', 'v', 'bad', '1']] });
+    expect(broken?.variants).toEqual([]);
+    expect(broken?.variantTags).toBe(true);
+    expect(parseProduct({ ...base, tags: [...tags, ['price-from', '0']] })?.variantTags).toBe(true);
+    expect(parseProduct({ ...base, tags: [...tags, ['expiration', '500']] })?.expiresAt).toBe(500);
+    expect(parseProduct({ ...base, tags: [...tags, ['expiration', 'soon']] })?.expiresAt).toBe(0);
+  });
+
+  it('knows the owner-catalog d alphabet: never . or ..', () => {
+    expect(isCatalogD('a:b.c_d-1')).toBe(true);
+    expect(isCatalogD('.')).toBe(false);
+    expect(isCatalogD('..')).toBe(false);
+    expect(isCatalogD('...')).toBe(true);
+    expect(isCatalogD('a/b')).toBe(false);
+    expect(isCatalogD('x'.repeat(129))).toBe(false);
   });
 
   it('prices USD 1:1 in USD coins and refuses anything that needs a quote', () => {

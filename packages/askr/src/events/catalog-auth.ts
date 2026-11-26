@@ -1,12 +1,10 @@
 import {
-  HEX_PUBKEY_RE,
   KIND_STORE_AUTH,
+  activeAuthorizedKeys,
   buildStoreAuthEvent,
   buildStoreRevocationEvent,
-  isEventShaped,
   nowSecs,
   resolveStoreAuth,
-  tagValue,
 } from '@elisym/commerce';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
 import { KIND_CATALOG_AUTH } from '../constants';
@@ -78,33 +76,6 @@ export function readPayableKeys(
   now: number = nowSecs(),
 ): Set<string> {
   return activeAuthorizedKeys(events, owner, now, KIND_STORE_AUTH);
-}
-
-function activeAuthorizedKeys(
-  events: readonly NostrEvent[],
-  owner: string,
-  now: number,
-  kind: number,
-): Set<string> {
-  const candidates = new Set<string>();
-  for (const event of events) {
-    // A malformed relay entry is skipped, never read: one bad entry must not
-    // make the whole store's authority throw.
-    if (!isEventShaped(event)) {
-      continue;
-    }
-    if (event.pubkey === owner && event.kind === kind) {
-      const key = tagValue(event.tags, 'd');
-      if (key !== undefined && HEX_PUBKEY_RE.test(key)) {
-        candidates.add(key);
-      }
-    }
-  }
-  return new Set(
-    [...candidates].filter(
-      (key) => resolveStoreAuth(events, owner, key, now, kind).status === 'active',
-    ),
-  );
 }
 
 export interface StoreKeys {

@@ -10,7 +10,12 @@ import { getBase58Decoder } from '@solana/kit';
 import { type EventTemplate, type Filter, type NostrEvent, matchFilter } from 'nostr-tools';
 // Signed with `pure`: its verdict cache is the one `isGenuineEvent` must not trust.
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
-import type { PublishResult, QueryOptions, RelayClient } from '../../src/buyer/relay-client';
+import type {
+  PublishResult,
+  QueryOptions,
+  QueryResult,
+  RelayClient,
+} from '../../src/buyer/relay-client';
 
 export const USDC_DEVNET_CAIP19 =
   'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1/token:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
@@ -164,6 +169,24 @@ export class MemoryRelays implements RelayClient {
     this.queried.push([...relays]);
     this.skipped.push(options.skipUnreachable === true);
     return this.events.filter((event) => filters.some((filter) => matchFilter(filter, event)));
+  }
+
+  /** Relays that reach EOSE; every queried relay unless a test narrows it. */
+  eoseRelays: readonly string[] | undefined = undefined;
+
+  async queryEose(
+    relays: readonly string[],
+    filters: readonly Filter[],
+    options: QueryOptions = {},
+  ): Promise<QueryResult> {
+    const events = await this.query(relays, filters, options);
+    const reached = this.eoseRelays;
+    return {
+      events,
+      eose: new Set(
+        reached === undefined ? relays : relays.filter((relay) => reached.includes(relay)),
+      ),
+    };
   }
 
   listeners: { relays: string[]; filter: Filter; onEvent: (event: NostrEvent) => void }[] = [];

@@ -12,6 +12,14 @@ export const KIND_PAYTO = 10133;
 export const KIND_STORE_AUTH = 30490;
 /** Product listing (NIP-99, Gamma Markets), signed by the store key. */
 export const KIND_PRODUCT = 30402;
+/**
+ * "Catalog key K writes the owner's catalog", signed by the owner key (Askr's
+ * catalog keys). The tag set of {@link KIND_STORE_AUTH} under its own kind, so a
+ * catalog key is never taken for a store key. Addressable, `d` = the key.
+ *
+ * PROVISIONAL, like {@link KIND_STORE_AUTH}.
+ */
+export const KIND_CATALOG_AUTH = 30497;
 /** Inbox relays for gift-wrapped messages (NIP-17). */
 export const KIND_INBOX_RELAYS = 10050;
 /** Order message inside a gift wrap: `type` 1 order, 2 payment request, 3 status (Gamma Markets). */
@@ -50,6 +58,31 @@ export const PURCHASABLE_VISIBILITIES = ['on-sale', 'pre-order'] as const;
 
 /** A payout address younger than this is flagged: the owner key may have been taken over. */
 export const PAYOUT_COOLDOWN_SECS = 72 * 60 * 60;
+
+/**
+ * The relay every offer event is published to first: a buyer that reached its
+ * end of stored events (EOSE) has seen whatever the owner and its writers
+ * published there.
+ */
+export const REQUIRED_RELAY = 'wss://relay.elisym.network';
+
+/**
+ * Where offer events (listings, the owner's authorizations and payout list,
+ * their deletions) are published and read. Without {@link REQUIRED_RELAY}, an
+ * owner-catalog read counts only when every other one of these reached EOSE.
+ */
+export const OFFER_RELAYS: readonly string[] = [
+  REQUIRED_RELAY,
+  'wss://relay.damus.io',
+  'wss://nos.lol',
+];
+
+/**
+ * The most keys that may write one owner's catalog (active 30497 and 30490
+ * keys together). Past it a reader fails closed (`too_many_writers`) rather
+ * than read a truncated set.
+ */
+export const MAX_CATALOG_WRITERS = 32;
 
 /** How far in the future an event's `created_at` may sit before it is ignored. */
 export const MAX_FUTURE_SKEW_SECS = 15 * 60;

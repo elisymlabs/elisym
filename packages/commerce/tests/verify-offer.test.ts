@@ -1,5 +1,6 @@
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { describe, expect, it } from 'vitest';
+import { KIND_CATALOG_AUTH, OFFER_RELAYS } from '../src/constants';
 import type { DomainKeys } from '../src/domain';
 import { buildPaytoEvent } from '../src/events/payto';
 import { buildProductEvent, encodeProductNaddr } from '../src/events/product';
@@ -14,6 +15,7 @@ import {
   type OfferBundle,
   type OfferVerification,
   type VerifiedOffer,
+  type VerifyOfferDeps,
   evaluateOffer,
   isOfferPayout,
   verifyOffer,
@@ -996,6 +998,21 @@ function matches(event: NostrEvent, filter: Filter): boolean {
   return true;
 }
 
+/** A fake relay set holding `relayEvents`; every relay reaches EOSE unless `eose` says otherwise. */
+function fetchFrom(
+  relayEvents: readonly NostrEvent[],
+  queried: Filter[][] = [],
+  eose: (round: number) => readonly string[] = () => OFFER_RELAYS,
+): VerifyOfferDeps['fetchEvents'] {
+  return async (filters) => {
+    queried.push(filters);
+    return {
+      events: relayEvents.filter((event) => filters.some((filter) => matches(event, filter))),
+      eose: new Set(eose(queried.length)),
+    };
+  };
+}
+
 describe('verifyOffer', () => {
   it('collects the events from relays and the domain, and verifies', async () => {
     const world = makeWorld({ nip05: `_@${DOMAIN}` });
@@ -1004,10 +1021,7 @@ describe('verifyOffer', () => {
     const result = await verifyOffer(
       encodeProductNaddr({ storePubkey: world.store.pubkey, d: D }),
       {
-        fetchEvents: async (filters) => {
-          queried.push(filters);
-          return relayEvents.filter((event) => filters.some((filter) => matches(event, filter)));
-        },
+        fetchEvents: fetchFrom(relayEvents, queried),
         resolveDomain: async (nip05) => (nip05 === `_@${DOMAIN}` ? world.domainKeys : undefined),
       },
       { now: NOW },
@@ -1027,8 +1041,7 @@ describe('verifyOffer', () => {
     const result = await verifyOffer(
       encodeProductNaddr({ storePubkey: world.store.pubkey, d: D }),
       {
-        fetchEvents: async (filters) =>
-          relayEvents.filter((event) => filters.some((filter) => matches(event, filter))),
+        fetchEvents: fetchFrom(relayEvents),
       },
       { now: NOW },
     );
@@ -1041,8 +1054,7 @@ describe('verifyOffer', () => {
     const result = await verifyOffer(
       encodeProductNaddr({ storePubkey: world.store.pubkey, d: D }),
       {
-        fetchEvents: async (filters) =>
-          relayEvents.filter((event) => filters.some((filter) => matches(event, filter))),
+        fetchEvents: fetchFrom(relayEvents),
         resolveDomain: async () => undefined,
       },
       { now: NOW },
@@ -1059,8 +1071,7 @@ describe('verifyOffer', () => {
     const result = await verifyOffer(
       encodeProductNaddr({ storePubkey: world.store.pubkey, d: D }),
       {
-        fetchEvents: async (filters) =>
-          relayEvents.filter((event) => filters.some((filter) => matches(event, filter))),
+        fetchEvents: fetchFrom(relayEvents),
         resolveDomain: async (nip05) => {
           asked.push(nip05);
           return undefined;
@@ -1078,8 +1089,7 @@ describe('verifyOffer', () => {
     const result = await verifyOffer(
       encodeProductNaddr({ storePubkey: world.store.pubkey, d: D }),
       {
-        fetchEvents: async (filters) =>
-          relayEvents.filter((event) => filters.some((filter) => matches(event, filter))),
+        fetchEvents: fetchFrom(relayEvents),
         resolveDomain: async () => {
           throw new Error('lookup failed');
         },
@@ -1108,9 +1118,13 @@ describe('verifyOffer', () => {
         // A relay in the attacker's hands: the older profile first, the newer one later.
         fetchEvents: async () => {
           query += 1;
-          return query === 1
-            ? [world.product, world.profile]
-            : [world.payto, world.auth, claimsDomain];
+          return {
+            events:
+              query === 1
+                ? [world.product, world.profile]
+                : [world.payto, world.auth, claimsDomain],
+            eose: new Set(OFFER_RELAYS),
+          };
         },
         resolveDomain: async (nip05) => {
           asked.push(nip05);
@@ -1132,7 +1146,9 @@ describe('verifyOffer', () => {
   });
 
   it('refuses something that is not a product naddr', async () => {
-    const result = await verifyOffer('npub1nope', { fetchEvents: async () => [] });
+    const result = await verifyOffer('npub1nope', {
+      fetchEvents: async () => ({ events: [], eose: new Set(OFFER_RELAYS) }),
+    });
     expect(expectRefusal(result)).toBe('bad_pointer');
   });
 });
@@ -1156,5 +1172,337 @@ describe('evaluateOffer - store capabilities', () => {
     expect(offer.memoMarker).toBe(true);
     expect(offer.profile.memoMarker).toBe(true);
     expect(offer.feeSupport).toBe(false);
+  });
+});
+
+describe('verifyOffer - a store that sells the owner catalog', () => {
+  interface CatalogWorld extends World {
+    catalogKey: NostrKey;
+    capableProfile: NostrEvent;
+    catalogAuth: NostrEvent;
+  }
+
+  function catalogWorld(): CatalogWorld {
+    const world = makeWorld();
+    const catalogKey = nostrKey();
+    return {
+      ...world,
+      catalogKey,
+      capableProfile: sign(
+        buildStoreProfileEvent({
+          name: 'Shop',
+          ownerPubkey: world.owner.pubkey,
+          catalog: true,
+          createdAt: T0,
+        }),
+        world.store,
+      ),
+      catalogAuth: sign(
+        buildStoreAuthEvent({
+          storePubkey: catalogKey.pubkey,
+          mode: 'hosted',
+          kind: KIND_CATALOG_AUTH,
+          createdAt: T0,
+        }),
+        world.owner,
+      ),
+    };
+  }
+
+  function catalogVersion(
+    world: CatalogWorld,
+    createdAt: number,
+    extra: Partial<Parameters<typeof buildProductEvent>[0]> = {},
+  ): NostrEvent {
+    return sign(
+      buildProductEvent({
+        d: D,
+        title: 'Agents 101, by the catalog key',
+        price: { amount: '39', currency: 'USD' },
+        createdAt,
+        ...extra,
+      }),
+      world.catalogKey,
+    );
+  }
+
+  function catalogEvents(world: CatalogWorld, ...more: NostrEvent[]): NostrEvent[] {
+    return [
+      world.product,
+      world.capableProfile,
+      world.payto,
+      world.auth,
+      world.catalogAuth,
+      ...more,
+    ];
+  }
+
+  const naddrOf = (world: World) => encodeProductNaddr({ storePubkey: world.store.pubkey, d: D });
+
+  it('sells a K version through S: the offer names S, the listing names K, in four rounds', async () => {
+    const world = catalogWorld();
+    const kVersion = catalogVersion(world, T0 + 10);
+    const queried: Filter[][] = [];
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(catalogEvents(world, kVersion), queried) },
+      { now: NOW },
+    );
+    const offer = expectOffer(result);
+    expect(offer.storePubkey).toBe(world.store.pubkey);
+    expect(offer.product.storePubkey).toBe(world.store.pubkey);
+    expect(offer.product.price.amount).toBe('39');
+    expect(offer.listing).toEqual({
+      author: world.catalogKey.pubkey,
+      id: kVersion.id,
+      createdAt: T0 + 10,
+    });
+    // K's listing has no `accept`: every coin of the owner's 10133 on its one network.
+    expect(offer.payouts.map((target) => target.address)).toEqual([world.wallet.address]);
+    expect(queried).toHaveLength(4);
+    // Round 2 reads every authorization, no `#d`; round 3 the deletions by `#a` only.
+    expect(queried[1]?.some((filter) => filter['#d'] !== undefined)).toBe(false);
+    expect(queried[1]?.some((filter) => filter.kinds?.includes(KIND_CATALOG_AUTH))).toBe(true);
+    expect(
+      queried[2]?.every((filter) => filter.kinds?.[0] === 5 && filter['#a'] !== undefined),
+    ).toBe(true);
+    expect(queried[2]?.flatMap((filter) => filter['#a'] ?? [])).toEqual(
+      expect.arrayContaining([
+        `${KIND_CATALOG_AUTH}:${world.owner.pubkey}:${world.catalogKey.pubkey}`,
+        storeAuthAddress(world.owner.pubkey, world.store.pubkey),
+      ]),
+    );
+    expect([...new Set(queried[3]?.flatMap((filter) => filter.authors ?? []))]).toEqual([
+      world.catalogKey.pubkey,
+    ]);
+  });
+
+  it("keeps S's own newer version over K's older one", async () => {
+    const world = catalogWorld();
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(catalogEvents(world, catalogVersion(world, T0 - 10))) },
+      { now: NOW },
+    );
+    const offer = expectOffer(result);
+    expect(offer.listing.author).toBe(world.store.pubkey);
+    expect(offer.product.price.amount).toBe('49');
+  });
+
+  it('reads three rounds when the store is the only writer', async () => {
+    const world = catalogWorld();
+    const queried: Filter[][] = [];
+    const events = [world.product, world.capableProfile, world.payto, world.auth];
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(events, queried) },
+      { now: NOW },
+    );
+    expect(expectOffer(result).listing.author).toBe(world.store.pubkey);
+    expect(queried).toHaveLength(3);
+  });
+
+  it('a store without the capability takes only its own listings, in two rounds as before', async () => {
+    const world = catalogWorld();
+    const queried: Filter[][] = [];
+    const events = [world.product, world.profile, world.payto, world.auth, world.catalogAuth];
+    const kVersion = catalogVersion(world, T0 + 10);
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom([...events, kVersion], queried, () => []) },
+      { now: NOW },
+    );
+    const offer = expectOffer(result);
+    expect(offer.listing.author).toBe(world.store.pubkey);
+    expect(offer.product.price.amount).toBe('49');
+    expect(queried).toHaveLength(2);
+    // Without S's own listing a K version is not sold through an older store.
+    const withoutOwn = await verifyOffer(
+      naddrOf(world),
+      {
+        fetchEvents: fetchFrom([
+          world.profile,
+          world.payto,
+          world.auth,
+          world.catalogAuth,
+          kVersion,
+        ]),
+      },
+      { now: NOW },
+    );
+    expect(expectRefusal(withoutOwn)).toBe('product_missing');
+  });
+
+  it.each([
+    ['a EUR price', { price: { amount: '39', currency: 'EUR' } }],
+    [
+      'variants',
+      {
+        options: [{ name: 'Size', values: ['S', 'L'] }],
+        variants: [
+          { id: 's', price: '39', available: true, values: ['S'] },
+          { id: 'l', price: '39', available: true, values: ['L'] },
+        ],
+      },
+    ],
+    ['a subscription', { price: { amount: '39', currency: 'USD', frequency: 'month' as const } }],
+    ['an accept with no 10133 coin', { accept: [USDC_MAINNET_CAIP19] }],
+  ])('refuses a newest version with %s as product_not_payable', async (_label, extra) => {
+    const world = catalogWorld();
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(catalogEvents(world, catalogVersion(world, T0 + 10, extra))) },
+      { now: NOW },
+    );
+    expect(expectRefusal(result)).toBe('product_not_payable');
+  });
+
+  it('refuses a hidden newest version as not on sale, and a tombstone as missing: no fallback', async () => {
+    const world = catalogWorld();
+    const hidden = catalogVersion(world, T0 + 10, { visibility: 'hidden' });
+    const hiddenResult = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(catalogEvents(world, hidden)) },
+      { now: NOW },
+    );
+    expect(expectRefusal(hiddenResult)).toBe('product_not_on_sale');
+    const tombstone = sign(
+      {
+        kind: 5,
+        created_at: T0 + 10,
+        tags: [['a', `30402:${world.catalogKey.pubkey}:${D}`]],
+        content: '',
+      },
+      world.catalogKey,
+    );
+    const deleted = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(catalogEvents(world, tombstone)) },
+      { now: NOW },
+    );
+    expect(expectRefusal(deleted)).toBe('product_missing');
+  });
+
+  it("drops a revoked writer's versions", async () => {
+    const world = catalogWorld();
+    const deletion = sign(
+      {
+        kind: 5,
+        created_at: T0 + 1,
+        tags: [['a', `${KIND_CATALOG_AUTH}:${world.owner.pubkey}:${world.catalogKey.pubkey}`]],
+        content: '',
+      },
+      world.owner,
+    );
+    const result = await verifyOffer(
+      naddrOf(world),
+      { fetchEvents: fetchFrom(catalogEvents(world, catalogVersion(world, T0 + 10), deletion)) },
+      { now: NOW },
+    );
+    expect(expectOffer(result).listing.author).toBe(world.store.pubkey);
+  });
+
+  it('fails closed past 32 writers', async () => {
+    const world = catalogWorld();
+    const many = Array.from({ length: 33 }, () =>
+      sign(
+        buildStoreAuthEvent({
+          storePubkey: nostrKey().pubkey,
+          mode: 'self-host',
+          kind: KIND_CATALOG_AUTH,
+          createdAt: T0,
+        }),
+        world.owner,
+      ),
+    );
+    const result = await verifyOffer(
+      naddrOf(world),
+      {
+        fetchEvents: fetchFrom([
+          world.product,
+          world.capableProfile,
+          world.payto,
+          world.auth,
+          ...many,
+        ]),
+      },
+      { now: NOW },
+    );
+    expect(expectRefusal(result)).toBe('too_many_writers');
+  });
+
+  const REQUIRED = 'wss://relay.elisym.network';
+  const DAMUS = 'wss://relay.damus.io';
+  const NOS = 'wss://nos.lol';
+
+  it.each([
+    ['the required relay alone', [REQUIRED], true],
+    ['every other offer relay', [DAMUS, NOS], true],
+    ['one other offer relay only', [DAMUS], false],
+    ['no relay', [], false],
+  ])('passes the EOSE gate on rounds 2-4 with %s', async (_label, reached, passes) => {
+    const world = catalogWorld();
+    for (const round of [2, 3, 4]) {
+      const result = await verifyOffer(
+        naddrOf(world),
+        {
+          fetchEvents: fetchFrom(
+            catalogEvents(world, catalogVersion(world, T0 + 10)),
+            [],
+            (current) => (current === round ? reached : OFFER_RELAYS),
+          ),
+        },
+        { now: NOW },
+      );
+      if (passes) {
+        expect(expectOffer(result).listing.author).toBe(world.catalogKey.pubkey);
+      } else {
+        expect(expectRefusal(result)).toBe('relay_unavailable');
+      }
+    }
+  });
+
+  it('needs no EOSE on round 1 (as today)', async () => {
+    const world = catalogWorld();
+    const result = await verifyOffer(
+      naddrOf(world),
+      {
+        fetchEvents: fetchFrom(catalogEvents(world), [], (current) =>
+          current === 1 ? [] : OFFER_RELAYS,
+        ),
+      },
+      { now: NOW },
+    );
+    expect(expectOffer(result).listing.author).toBe(world.store.pubkey);
+  });
+
+  it('never lets a writer read bring in another profile or payout list', async () => {
+    const world = catalogWorld();
+    const otherWallet = solanaWallet();
+    const kPayto = sign(
+      buildPaytoEvent({
+        accept: [{ caip19: USDC_DEVNET_CAIP19, address: otherWallet.address }],
+        createdAt: T0 + 100,
+      }),
+      world.catalogKey,
+    );
+    const result = await verifyOffer(
+      naddrOf(world),
+      {
+        fetchEvents: async (filters) => ({
+          events: [
+            ...catalogEvents(world, catalogVersion(world, T0 + 10)).filter((event) =>
+              filters.some((filter) => matches(event, filter)),
+            ),
+            kPayto,
+          ],
+          eose: new Set(OFFER_RELAYS),
+        }),
+      },
+      { now: NOW },
+    );
+    expect(expectOffer(result).payouts.map((target) => target.address)).toEqual([
+      world.wallet.address,
+    ]);
   });
 });
