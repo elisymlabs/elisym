@@ -487,7 +487,8 @@ export class TranslationRunner {
     }
     if (capLeft.lessThanOrEqualTo(0)) {
       if (input.lease.lost()) {
-        // A lease found lost during the renew: no call is sent, so nothing is held back.
+        // A lease found lost during the renew: no call is sent, so nothing is held back. Defence in
+        // depth: `holdBack` checks the lease too, so no test can tell this check apart.
         return { ...records, stopped: true, paid: false };
       }
       return { ...records, stopped: true, paid: false, unfit: 'cap', stalled: first };
@@ -516,8 +517,9 @@ export class TranslationRunner {
     ) {
       unfit = 'budget';
     } else if (input.lease.lost()) {
-      // A lease found lost during a reservation that was granted: the call is never sent, and its
-      // reservation is released at no cost rather than left for the sweep to charge in full.
+      // A lease found lost during a reservation that was granted: the call is never sent (no paid
+      // call on a lease another holder now runs), and the reservation is released at no cost. A
+      // settle that fails here fails the run like the `finally` one, and the sweep charges it.
       await this.deps.jobs.settle(attempt, '0');
       return { ...records, stopped: true, paid: false };
     }
