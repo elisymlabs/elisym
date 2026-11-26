@@ -222,8 +222,14 @@ describe('the catalog size against the plan', () => {
     expect(authority.stores.map((store) => store.key)).toEqual([SERVER_KEY]);
   });
 
-  it('says nothing when the owner authorized the key only with a 30490', async () => {
+  it('counts a key the owner authorized only with a 30490: a PayCore store writes the owner catalog', async () => {
     const container = await overview([STORE_AUTH, ...products(5)], 2);
+    await settle(() => (container.textContent ?? '').includes('indexes up to'));
+    expect(container.textContent).toContain('Your catalog has 5 products');
+  });
+
+  it('says nothing when no key the owner authorizes wrote the products', async () => {
+    const container = await overview(products(5), 2);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(container.textContent).not.toContain('indexes up to');
   });

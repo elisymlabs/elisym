@@ -130,27 +130,38 @@ describe('catalog keys', () => {
     expect(authorization?.created_at).toBe(NOW);
   });
 
-  it('asks before revoking, louder for a key the store relies on, and only then signs', async () => {
-    const { api, container } = await mountKeys([signedAuth(SERVER_KEY, NOW - 10)]);
+  it('asks before revoking, and only then signs; the server key is rotated, not revoked here', async () => {
+    const merchant = getPublicKey(generateSecretKey());
+    const { api, container } = await mountKeys([
+      signedAuth(SERVER_KEY, NOW - 10),
+      signedAuth(merchant, NOW - 10),
+    ]);
+    const serverRow = [...container.querySelectorAll('li')].find((row) =>
+      (row.textContent ?? '').includes(nip19.npubEncode(SERVER_KEY)),
+    );
+    expect(serverRow?.textContent).toContain('under Catalog key rotation below');
+    expect(serverRow?.querySelector('button[class*="btn-danger"]')).toBeNull();
     await click(buttonNamed(container, 'Revoke'));
     expect(api.storeEvents).not.toHaveBeenCalled();
-    expect(container.textContent).toContain('This key is the server key of this admin');
+    expect(container.textContent).toContain("This key's version is shown for no product.");
     await click(buttonNamed(container, 'Keep it'));
-    expect(container.textContent).not.toContain('This key is');
+    expect(container.textContent).not.toContain("This key's version is shown");
     expect(api.storeEvents).not.toHaveBeenCalled();
 
     await click(buttonNamed(container, 'Revoke'));
     await click(buttonNamed(container, 'Revoke this key'));
     await settle(() => vi.mocked(api.storeEvents).mock.calls.length === 1);
     const [revocation] = vi.mocked(api.storeEvents).mock.calls[0]?.[0] ?? [];
-    expect(tagOf(revocation, 'd')).toBe(SERVER_KEY);
+    expect(tagOf(revocation, 'd')).toBe(merchant);
     expect(tagOf(revocation, 'mode')).toBe('revoked');
   });
 
   it('dates a revocation after an authorization dated ahead of now, so it wins', async () => {
+    const merchant = getPublicKey(generateSecretKey());
     const { api, container } = await mountKeys([
       signedAuth(SERVER_KEY, NOW - 10),
-      signedAuth(SERVER_KEY, NOW + 30),
+      signedAuth(merchant, NOW - 10),
+      signedAuth(merchant, NOW + 30),
     ]);
     await click(buttonNamed(container, 'Revoke'));
     await click(buttonNamed(container, 'Revoke this key'));
@@ -161,7 +172,7 @@ describe('catalog keys', () => {
 });
 
 describe('authorizing', () => {
-  it('re-authorizes a key after a revocation dated ahead of now, so the new one wins', async () => {
+  it('refuses to authorize a key the owner revoked (D10): a new key takes its place', async () => {
     const merchant = getPublicKey(generateSecretKey());
     const revocation = finalizeEvent(
       { ...buildCatalogRevocation(merchant), created_at: NOW + 30 },
@@ -170,10 +181,8 @@ describe('authorizing', () => {
     const { api, container } = await mountKeys([signedAuth(SERVER_KEY, NOW - 10), revocation]);
     await typeInto(byId(container, 'authorize-key'), merchant);
     await click(buttonNamed(container, 'Sign and authorize'));
-    await settle(() => vi.mocked(api.storeEvents).mock.calls.length === 1);
-    const [authorization] = vi.mocked(api.storeEvents).mock.calls[0]?.[0] ?? [];
-    expect(tagOf(authorization, 'mode')).toBe('self-host');
-    expect(authorization?.created_at).toBe(NOW + 31);
+    await settle(() => (container.textContent ?? '').includes('never authorized again'));
+    expect(api.storeEvents).not.toHaveBeenCalled();
   });
 
   it('is not offered while the authorizations could not be read', async () => {

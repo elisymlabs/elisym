@@ -27,7 +27,7 @@ async function widgetAgainstServer(
     gatewaySecretKey: generateSecretKey(),
     // As in main: only leased (active) stores have a cached config.
     configFor: (owner) => (loaded && owner === store.owner && active ? catalog?.config : undefined),
-    isListed: () => false,
+    listedAddress: () => undefined,
     isUnservable: () => false,
     now: () => NOW,
   });

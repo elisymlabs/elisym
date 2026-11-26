@@ -44,7 +44,7 @@ async function gatewayWith(widget: WidgetSource | undefined) {
     state,
     gatewaySecretKey: generateSecretKey(),
     configFor: () => undefined,
-    isListed: () => false,
+    listedAddress: () => undefined,
     isUnservable: () => false,
     ...(widget === undefined ? {} : { widget }),
   });
@@ -266,7 +266,7 @@ describe('widget paths for HEAD and under load (6)', () => {
       state,
       gatewaySecretKey: generateSecretKey(),
       configFor: () => undefined,
-      isListed: () => false,
+      listedAddress: () => undefined,
       isUnservable: () => false,
       now: () => NOW,
       widget: { current, earlier: (id, mayQuery) => versions.script(id, mayQuery) },

@@ -8,6 +8,7 @@ const SERVER = new URL('../../askr-server/src/', import.meta.url);
 const API_SOURCE = readFileSync(new URL('admin/api.ts', SERVER), 'utf8');
 const NIP98_SOURCE = readFileSync(new URL('admin/nip98.ts', SERVER), 'utf8');
 const STORES_SOURCE = readFileSync(new URL('state/stores.ts', SERVER), 'utf8');
+const ROTATION_SOURCE = readFileSync(new URL('admin/catalog-rotation.ts', SERVER), 'utf8');
 
 const GENERIC = errorMessage(new ApiError(500, 'unexpected'));
 
@@ -16,7 +17,12 @@ function matches(source: string, pattern: RegExp): string[] {
 }
 
 /** Every `{ error: '...' }` code the admin API returns. */
-const CODES = matches(API_SOURCE, /error: '([a-z_]+)'/g);
+const CODES = [
+  ...new Set([
+    ...matches(API_SOURCE, /error: '([a-z_]+)'/g),
+    ...matches(ROTATION_SOURCE, /error: '([a-z_]+)'/g),
+  ]),
+];
 /** Every reason of an unauthorized answer: the `AuthCheck` union in nip98.ts, plus replay. */
 const AUTH_REASONS = [
   ...matches(/reason:\s*((?:'[a-z_]+'\s*\|?\s*)+);/.exec(NIP98_SOURCE)?.[1] ?? '', /'([a-z_]+)'/g),
@@ -39,6 +45,8 @@ const EVENT_REASONS = [
       ),
       /'([a-z_]+)'/g,
     ).filter((reason) => reason !== 'too_many_events'),
+    // The catalog key rotation's own refusals of a step's event.
+    ...matches(ROTATION_SOURCE, /reason: '([a-z_]+)'/g),
   ]),
 ];
 

@@ -1,3 +1,5 @@
+import { sellingStore } from '@elisym/commerce';
+import type { ReactNode } from 'react';
 import { PAYCORE_ONBOARDING_URL, type PayCoreStoreView, discoveredStore } from '../lib/paycore';
 import { npubOf } from '../lib/signer';
 import { PAYCORE_CURRENCY, type StoreForm, linkOf } from '../lib/store-form';
@@ -9,6 +11,8 @@ interface Props {
   onChange: (form: StoreForm) => void;
   /** The owner's PayCore stores; none where the page does not read them. */
   choices: PayCoreChoices | undefined;
+  /** Unix seconds, for the selling store's authorization and profile. */
+  now?: number;
 }
 
 function OnboardingLink({ text }: { text: string }) {
@@ -29,14 +33,52 @@ function StoreLine({ store, fallbackKey }: { store?: PayCoreStoreView; fallbackK
 }
 
 /**
- * The PayCore store a `paycore` source sells from (C7): the linked one, active
- * or not, or the newest one discovery finds through the owner's 30490s, or
- * a link to set one up in PayCore.
+ * The "sell through PayCore" status card (owner catalog P1, P4): which store
+ * sells the owner catalog (the linked one when it can, else the lowest capable
+ * one), whether it declares the catalog capability, and its authorization. The
+ * settings keep the linked store as the catalog key (old pinned widgets filter
+ * on it, D9); discovery only suggests one.
  */
-export function PayCoreSource({ form, onChange, choices }: Props) {
+export function PayCoreSource({
+  form,
+  onChange,
+  choices,
+  now = Math.floor(Date.now() / 1000),
+}: Props) {
   const stores = choices?.state === 'read' ? choices.stores : [];
   const discovered = discoveredStore(stores);
   const link = form.payCore;
+  const events = choices?.state === 'read' ? choices.events : undefined;
+  const owner = choices?.state === 'read' ? choices.owner : undefined;
+  const selling =
+    events === undefined || owner === undefined
+      ? undefined
+      : sellingStore(events, owner, now, link?.key);
+  const sellingView = stores.find((entry) => entry.key === selling);
+  const linkedView =
+    link === undefined ? undefined : stores.find((entry) => entry.key === link.key);
+  let capability: ReactNode = null;
+  if (choices?.state === 'read' && link !== undefined && link.active) {
+    capability =
+      linkedView?.catalog === true ? (
+        <Notice tone="success">
+          This store sells your whole catalog: products from Askr, your connector and your other
+          keys get a Buy button too, at the prices they set.
+        </Notice>
+      ) : (
+        <Notice tone="info">
+          This store does not sell your Askr catalog yet (its PayCore node does not declare it), so
+          only the products it publishes itself get a Buy button.
+        </Notice>
+      );
+  }
+  const sellingLine =
+    selling === undefined || selling === link?.key ? null : (
+      <div className="flex flex-col gap-4">
+        <span className="text-14 font-semibold">Sells your catalog</span>
+        <StoreLine store={sellingView} fallbackKey={selling} />
+      </div>
+    );
   const use = (store: PayCoreStoreView) =>
     onChange({ ...form, payCore: linkOf(store), currency: PAYCORE_CURRENCY });
 
@@ -116,7 +158,10 @@ export function PayCoreSource({ form, onChange, choices }: Props) {
 
   return (
     <div className="flex flex-col gap-12">
+      <span className="text-15 font-semibold">Sell through PayCore</span>
       {store}
+      {capability}
+      {sellingLine}
       <p className="text-13 text-text-2">
         A PayCore store&apos;s prices are in {PAYCORE_CURRENCY}, so the currency is{' '}
         {PAYCORE_CURRENCY}. Your plan&apos;s product limit applies: past it, the assistant leaves

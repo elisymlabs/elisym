@@ -140,6 +140,8 @@ export interface CatalogChangeInput {
 export interface CatalogRead {
   listings: CatalogItemInput[];
   ids: string[];
+  /** Products another writer's version shows (owner catalog): a replace never removes them. */
+  foreign?: string[];
 }
 
 export type WriteState = 'queued' | 'waiting-sync' | 'setting-up' | 'sending' | 'publishing';
@@ -548,7 +550,7 @@ export class CatalogQueue {
       context.onState({ state: 'sending', cancellable: false });
       fresh = await this.options.readProducts();
     }
-    const change = changesOf(fresh.listings, op.items, fresh.ids);
+    const change = changesOf(fresh.listings, op.items, fresh.ids, fresh.foreign);
     // The catalog changed while it waited: the merchant confirms the new count first.
     if (change.hide.length !== op.hidden) {
       return { kind: 'stop', outcome: { kind: 'recount', hidden: change.hide.length, fresh } };

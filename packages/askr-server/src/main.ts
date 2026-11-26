@@ -41,7 +41,7 @@ import { reserveWarning } from './state/budget';
 import { PgState } from './state/pg-state';
 import { StoreDirectory } from './state/stores';
 import type { PriceSource } from './stats';
-import { isListed } from './worker/catalog';
+import { listedAddress } from './worker/catalog';
 import { readStoreConfig } from './worker/config-read';
 import { Worker } from './worker/worker';
 
@@ -238,7 +238,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     gatewaySecretKey,
     widget: { current: widget, earlier: (id, mayQuery) => widgetVersions.script(id, mayQuery) },
     configFor: (owner): StoreConfig | undefined => catalogs.get(owner)?.config,
-    isListed: (owner, address) => isListed(catalogs.get(owner), address),
+    listedAddress: (owner, address) => listedAddress(catalogs.get(owner), address),
     isUnservable: (owner) => worker.isUnservable(owner),
   });
   // The public store files for AI agents: from the worker's cached catalogs, never the model.

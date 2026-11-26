@@ -42,6 +42,7 @@ import {
   StoreMovedError,
 } from '../state/stores';
 import type { StoreRecord } from '../state/types';
+import { createCatalogRotation } from './catalog-rotation';
 import { AUTH_WINDOW_SECS, checkNip98 } from './nip98';
 
 export const ADMIN_PREFIX = '/v1/admin/';
@@ -66,6 +67,7 @@ const POLICY_PATH_RE = /^\/v1\/admin\/policies\/([a-z0-9-]{1,64})$/;
 const MANAGED_BY_DELEGATE_ROUTES: ReadonlySet<string> = new Set([
   'POST /v1/admin/store/events',
   'POST /v1/admin/store/assistant/rotate',
+  'POST /v1/admin/catalog-key/rotate',
   'PUT /v1/admin/connector',
   'DELETE /v1/admin/connector',
   'POST /v1/admin/connector/preview',
@@ -133,6 +135,8 @@ interface OwnerCatalogCount {
   listed: Set<string>;
   /** Those whose word is another writer's (a PayCore store, an agent key): a replace leaves them (D6). */
   foreign: Set<string>;
+  /** Those whose word is the server K's: the only ones a hide by K takes out of the catalog. */
+  own: Set<string>;
 }
 
 /**
@@ -161,16 +165,19 @@ async function ownerCatalogCount(
   const listings = ownerCatalog(read.events, read.writers.writers, now);
   const listed = new Set<string>();
   const foreign = new Set<string>();
+  const own = new Set<string>();
   for (const [d, listing] of listings) {
     if (listing.status !== 'listed') {
       continue;
     }
     listed.add(d);
-    if (listing.author !== serverKey) {
+    if (listing.author === serverKey) {
+      own.add(d);
+    } else {
       foreign.add(d);
     }
   }
-  return { listed, foreign };
+  return { listed, foreign, own };
 }
 
 /** What a sync left or could not copy (owner catalog), in the log beside its outcome. */
@@ -504,6 +511,9 @@ export function createAdminApi(
       // month, or a paid plan's billing period): the admin says so on every tab.
       budgetPaused: budgetReached(usage, store.tier) ? 'month' : null,
       catalogSync: await deps.directory.catalogSync(store.owner, now()),
+      // The server catalog key rotation (owner catalog D5): K' and the last step done, and
+      // whether K is revoked as compromised (connectors and admin writes paused meanwhile).
+      catalogRotation: await deps.directory.catalogRotation(store.owner),
       connector: (await deps.directory.connector(store.owner)) ?? null,
       events: await deps.directory.eventStatus(store.owner),
       movedFrom: (await deps.directory.movedFrom(store.owner))?.from ?? null,
@@ -621,6 +631,9 @@ export function createAdminApi(
   };
 
   const catalog = async (store: StoreRecord, body: string): Promise<Response> => {
+    if (store.catalogKeyCompromised) {
+      return json({ error: 'catalog_key_compromised' }, 409);
+    }
     const parsed = CatalogRequestSchema.safeParse(parseJson(body));
     if (!parsed.success) {
       return json({ error: 'bad_request' }, 400);
@@ -678,8 +691,10 @@ export function createAdminApi(
     const total = new Set(items.map((item) => item.d));
     if (change.mode === 'upsert') {
       const hidden = new Set(change.hide ?? []);
+      // A hide takes a product out only when its word is K's: K hides its own listing, and
+      // another writer's version (or a `d` K never wrote) stays listed and counts.
       for (const d of counted.listed) {
-        if (!hidden.has(d)) {
+        if (!(hidden.has(d) && counted.own.has(d))) {
           total.add(d);
         }
       }
@@ -750,6 +765,9 @@ export function createAdminApi(
     slug: string,
     body: string,
   ): Promise<Response> => {
+    if (store.catalogKeyCompromised) {
+      return json({ error: 'catalog_key_compromised' }, 409);
+    }
     const options = { signer: store.catalogSecretKey, store: store.owner, client: deps.syncClient };
     // While a Shopify connector is set to import policies, its slugs are its own: each sync
     // puts the shop's version back over a change made here. A connector saved but not enabled
@@ -792,6 +810,20 @@ export function createAdminApi(
   };
 
   const storesPerIp = new WindowLimiter(NEW_STORES_PER_IP_PER_HOUR, HOUR_MS);
+
+  const rotateCatalogKey = createCatalogRotation({
+    directory: deps.directory,
+    syncClient: deps.syncClient,
+    now,
+    log,
+    storeEventsChanged: deps.storeEventsChanged,
+    connectorsChanged: () => deps.connectors.refresh(),
+    ...(deps.syncPace === undefined ? {} : { syncPace: deps.syncPace }),
+    refusal: async (event, store) =>
+      refusal(event, store, await deps.directory.nextAssistant(store.owner), now()),
+    withSyncGuard,
+    overTier,
+  });
 
   return async ({ request, clientAddress }) => {
     const url = new URL(request.url);
@@ -943,6 +975,9 @@ export function createAdminApi(
       }
       await deps.directory.setContactEmail(owner, parsed.data.email ?? undefined);
       return json(await view(store), 200);
+    }
+    if (route === 'POST /v1/admin/catalog-key/rotate') {
+      return rotateCatalogKey(store, body);
     }
     if (route === 'POST /v1/admin/store/assistant/rotate') {
       return json({ nextAssistant: await deps.directory.beginRotation(owner) }, 200);

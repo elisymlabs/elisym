@@ -5,6 +5,7 @@ import { errorMessage } from '../lib/errors';
 import { HELP } from '../lib/help';
 import { newestConfig } from '../lib/save';
 import { npubOf } from '../lib/signer';
+import { readAuthority } from '../lib/store-data';
 import { authorizationsOf, formOfConfig, signStoreEvents } from '../lib/store-form';
 import type { StoreView } from '../lib/types';
 import { ConfigUnreadable } from './ConfigUnreadable';
@@ -56,6 +57,7 @@ export function RotateAssistant({ deps, view, config, configError, onRetry, onCh
       }
       const form = formOfConfig(source, privatePart);
       const keys = { assistant: nextAssistant, serverKey: view.catalogKey };
+      const authority = await readAuthority(deps.reader, deps.signer.pubkey, deps.now());
       const events = await signStoreEvents({
         form,
         keys,
@@ -67,6 +69,7 @@ export function RotateAssistant({ deps, view, config, configError, onRetry, onCh
         authorized: new Set(
           authorizationsOf(form, view.catalogKey).map((authorization) => authorization.key),
         ),
+        authorityEvents: authority.events,
       });
       await postSigned(deps, events);
       setDone(

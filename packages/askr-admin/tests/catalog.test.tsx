@@ -17,10 +17,12 @@ import { changesOf, importItems, removeItem, upsertItem } from '../src/lib/catal
 import { CatalogQueue, type Outcome } from '../src/lib/catalog-writer';
 import type { AdminClient } from '../src/lib/deps';
 import type { RelayReader } from '../src/lib/relay';
-import { inputOfListing, readCatalog } from '../src/lib/store-data';
+import { inputOfListing, readOwnerProducts } from '../src/lib/store-data';
 import type { StoreView } from '../src/lib/types';
 import {
   NOW,
+  OWNER,
+  authorizedReader,
   SERVER_KEY,
   SERVER_KEY_SECRET,
   adminConfig,
@@ -165,6 +167,11 @@ describe('the change a publish sends', () => {
   });
 });
 
+/** Reads of the listings (owner catalog): each catalog read also reads their deletions. */
+function listingReads(query: { mock: { calls: [Filter][] } }): number {
+  return query.mock.calls.filter(([filter]) => filter.kinds?.includes(30402) === true).length;
+}
+
 /** A relay whose next reads can be held, and whose events can change, as the tests need. */
 function relayOf(initial: readonly NostrEvent[]) {
   let events = [...initial];
@@ -243,11 +250,11 @@ async function mountProducts({
   const queue = new CatalogQueue({
     api,
     reload,
-    readProducts: () => readCatalog(reader, SERVER_KEY, NOW),
+    readProducts: () => readOwnerProducts(authorizedReader(reader), OWNER, SERVER_KEY, NOW),
     pollMs,
   });
   queues.push(queue);
-  const deps = sessionDeps(api, reader);
+  const deps = sessionDeps(api, authorizedReader(reader));
   const section = (shown: StoreView) => (
     <ProductsSection
       deps={deps}
@@ -453,7 +460,7 @@ describe('the product editor', () => {
   it('is shown only for the admin source', async () => {
     mounted = await mount(
       <ProductsSection
-        deps={sessionDeps(fakeApi(), fakeReader([listing(MUG)]))}
+        deps={sessionDeps(fakeApi(), authorizedReader(fakeReader([listing(MUG)])))}
         view={storeView()}
         config={adminConfig({ source: { kind: 'catalog' }, catalogKey: 'a'.repeat(64) })}
       />,
@@ -467,7 +474,7 @@ describe('the product editor', () => {
     const query = vi.spyOn(reader, 'query');
     const { container, rerender } = await mountProducts({ reader });
     await settle(() => text(container).includes('Teapot'));
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(listingReads(query)).toBe(1);
     await click(rowButton(container, 'Edit', 'Mug'));
     await typeInto(byId(container, 'product-title'), 'Mug 2');
     await rerender(storeView({ catalogSync: catalogSyncOf('running') }));
@@ -475,7 +482,7 @@ describe('the product editor', () => {
     expect(container.querySelector('table')).not.toBeNull();
     expect(byId(container, 'product-title')).toHaveProperty('value', 'Mug 2');
     await rerender(storeView({ catalogSync: catalogSyncOf('done') }));
-    await settle(() => query.mock.calls.length === 2);
+    await settle(() => listingReads(query) === 2);
     expect(byId(container, 'product-title')).toHaveProperty('value', 'Mug 2');
   });
 
@@ -705,7 +712,7 @@ describe('writes one after another', () => {
     const queue = new CatalogQueue({
       api,
       reload: async () => undefined,
-      readProducts: () => readCatalog(reader, SERVER_KEY, NOW),
+      readProducts: () => readOwnerProducts(authorizedReader(reader), OWNER, SERVER_KEY, NOW),
       pollMs: 5,
     });
     queues.push(queue);
@@ -713,14 +720,14 @@ describe('writes one after another', () => {
     await settle(() => queue.entries()[0]?.progress.state === 'waiting-sync');
     mounted = await mount(
       <ProductsSection
-        deps={sessionDeps(api, reader)}
+        deps={sessionDeps(api, authorizedReader(reader))}
         view={storeView()}
         config={adminConfig()}
         queue={queue}
       />,
     );
     await settle(() => text(mounted?.container ?? document.body).includes('Teapot'));
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(listingReads(query)).toBe(1);
   });
 
   it('the read after a write waits until nothing is queued or waiting', async () => {
@@ -754,13 +761,13 @@ describe('writes one after another', () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
     });
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(listingReads(query)).toBe(1);
     const cancel = container.querySelector('button[aria-label="Cancel the change to Teapot"]');
     if (!(cancel instanceof HTMLButtonElement)) {
       throw new Error('no cancel');
     }
     await click(cancel);
-    await settle(() => query.mock.calls.length === 2);
+    await settle(() => listingReads(query) === 2);
   });
 });
 
@@ -1143,13 +1150,13 @@ describe('review round 1', () => {
     await settle(() => text(container).includes('Teapot'));
     await editTitle(container, 'Mug', 'Big mug');
     await settle(() => text(container).includes('Saved.'));
-    await settle(() => query.mock.calls.length === 2);
+    await settle(() => listingReads(query) === 2);
     await rerender(storeView({ catalogSync: catalogSyncOf('running', { syncId: 'sync-1' }) }));
     await rerender(storeView({ catalogSync: catalogSyncOf('done', { syncId: 'sync-1' }) }));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(listingReads(query)).toBe(2);
   });
 
   it('after Replace all the file is the whole list: nothing reads as unreadable', async () => {
@@ -1213,13 +1220,13 @@ describe('review round 1', () => {
     const queue = new CatalogQueue({
       api,
       reload: async () => undefined,
-      readProducts: () => readCatalog(relay.reader, SERVER_KEY, NOW),
+      readProducts: () => readOwnerProducts(authorizedReader(relay.reader), OWNER, SERVER_KEY, NOW),
       pollMs: 5,
     });
     queues.push(queue);
     const page = (
       <ProductsSection
-        deps={sessionDeps(api, relay.reader)}
+        deps={sessionDeps(api, authorizedReader(relay.reader))}
         view={storeView()}
         config={adminConfig()}
         queue={queue}
@@ -1267,7 +1274,7 @@ describe('review round 2', () => {
   function pageOver(queue: CatalogQueue, api: AdminClient, reader: RelayReader) {
     return (
       <ProductsSection
-        deps={sessionDeps(api, reader)}
+        deps={sessionDeps(api, authorizedReader(reader))}
         view={storeView()}
         config={adminConfig()}
         queue={queue}
@@ -1279,7 +1286,7 @@ describe('review round 2', () => {
     const queue = new CatalogQueue({
       api,
       reload: async () => undefined,
-      readProducts: () => readCatalog(reader, SERVER_KEY, NOW),
+      readProducts: () => readOwnerProducts(authorizedReader(reader), OWNER, SERVER_KEY, NOW),
       pollMs: 1,
     });
     queues.push(queue);
@@ -2478,13 +2485,13 @@ describe('the sweep', () => {
     const queue = new CatalogQueue({
       api,
       reload: async () => undefined,
-      readProducts: () => readCatalog(reader, SERVER_KEY, NOW),
+      readProducts: () => readOwnerProducts(authorizedReader(reader), OWNER, SERVER_KEY, NOW),
       pollMs: 1,
     });
     queues.push(queue);
     const page = (
       <ProductsSection
-        deps={sessionDeps(api, reader)}
+        deps={sessionDeps(api, authorizedReader(reader))}
         view={storeView()}
         config={adminConfig()}
         queue={queue}
@@ -2585,7 +2592,7 @@ describe('the sweep', () => {
   it('without a queue nothing can be written', async () => {
     mounted = await mount(
       <ProductsSection
-        deps={sessionDeps(fakeApi(), fakeReader([listing(MUG), listing(TEAPOT)]))}
+        deps={sessionDeps(fakeApi(), authorizedReader(fakeReader([listing(MUG), listing(TEAPOT)])))}
         view={storeView()}
         config={adminConfig()}
       />,

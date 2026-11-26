@@ -507,12 +507,16 @@ describe('keys and policy keys', () => {
     );
     const { container } = mounted;
     await settle(() => (container.textContent ?? '').includes(npubOf(SERVER_KEY)));
-    expect(container.textContent).not.toContain(npubOf(storeKey));
-    expect(container.textContent).not.toContain('PayCore');
+    // A 30490 key writes the owner catalog through PayCore: listed, explained, never revoked here.
     const rows = [...container.querySelectorAll('li')];
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.textContent).toContain('catalog key');
-    expect(rows[0]?.querySelector('button')?.textContent).toBe('Revoke');
+    expect(rows).toHaveLength(2);
+    const storeRow = rows.find((row) => (row.textContent ?? '').includes(npubOf(storeKey)));
+    expect(storeRow?.textContent).toContain('writes your catalog through PayCore');
+    expect(storeRow?.textContent).not.toContain('catalog key,');
+    expect(storeRow?.querySelector('button')).toBeNull();
+    const serverRow = rows.find((row) => (row.textContent ?? '').includes(npubOf(SERVER_KEY)));
+    expect(serverRow?.textContent).toContain('catalog key');
+    expect(serverRow?.querySelector('button')).toBeNull();
   });
 
   it('drops a kept policy key when the merchant catalog key changes', async () => {
@@ -544,6 +548,7 @@ describe('keys and policy keys', () => {
         keys: { assistant: ASSISTANT, serverKey: SERVER_KEY },
         signer: secretKeySigner(OWNER_KEY),
         now: NOW,
+        authorityEvents: [],
       });
       return tagOf(event, 'policy-key');
     };

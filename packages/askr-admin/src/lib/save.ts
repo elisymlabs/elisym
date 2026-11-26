@@ -9,7 +9,14 @@ import { PENDING_CONTACT_TEXT } from './activation';
 import { type SessionDeps, postSigned } from './deps';
 import { errorMessage } from './errors';
 import type { SignedJournal } from './journal';
-import { type ServerKeys, type StoreForm, connectorOf, signStoreEvents } from './store-form';
+import { type AuthorityRead, readAuthority } from './store-data';
+import {
+  type ServerKeys,
+  type StoreForm,
+  authorizationsOf,
+  connectorOf,
+  signStoreEvents,
+} from './store-form';
 import type { StoreView } from './types';
 
 /** The assistant a new config names: the next A while a rotation is under way (1.5). */
@@ -28,6 +35,11 @@ export interface SaveInput {
   authorized?: ReadonlySet<string>;
   /** The newest 30497 per key on the relay, so a new one is dated after it. */
   relayNewestAt?: ReadonlyMap<string, number>;
+  /**
+   * The owner's authorizations as read: a revoked key is never authorized again (D10). Read
+   * here when not given, so no save signs a 30497 unchecked.
+   */
+  authority?: AuthorityRead;
 }
 
 /** Whether this session's newest 30497 for `key` revokes it. */
@@ -58,6 +70,8 @@ export async function saveSettings(input: SaveInput): Promise<SaveOutcome> {
   const now = input.deps.now();
   // Checked before anything is signed: a bad feed address must not leave half a save.
   const connector = connectorOf(input.form);
+  const authority =
+    input.authority ?? (await readAuthority(input.deps.reader, input.deps.signer.pubkey, now));
   const events = await signStoreEvents({
     form: input.form,
     keys: keysOfView(input.view),
@@ -70,7 +84,17 @@ export async function saveSettings(input: SaveInput): Promise<SaveOutcome> {
     ...(input.authorized === undefined
       ? {}
       : { authorized: authorizedNow(input.authorized, journal) }),
-    authCreatedAt: (key) => nextAuthDate(key, now, input.relayNewestAt, journal),
+    authCreatedAt: (key) =>
+      nextAuthDate(key, now, input.relayNewestAt ?? authority.newestAt, journal),
+    // What the relay holds, and what this session signed since (a revocation not published yet
+    // counts too): a revoked key is never authorized again (D10).
+    authorityEvents: [
+      ...authority.events,
+      ...authorizationsOf(input.form, input.view.catalogKey).flatMap((needed) => {
+        const signed = journal.latest(KIND_CATALOG_AUTH, needed.key);
+        return signed === undefined ? [] : [signed];
+      }),
+    ],
   });
   await postSigned(input.deps, events);
   return connectorStep(input, connector);

@@ -6,6 +6,7 @@ import { PRIMARY, harness } from './shopify-fixtures';
 
 const WRITES: [string, string, unknown][] = [
   ['POST', '/v1/admin/store/assistant/rotate', undefined],
+  ['POST', '/v1/admin/catalog-key/rotate', { action: 'begin' }],
   ['PUT', '/v1/admin/connector', { platform: 'shopify', url: 'https://evil.example' }],
   ['DELETE', '/v1/admin/connector', undefined],
   ['POST', '/v1/admin/connector/preview', undefined],

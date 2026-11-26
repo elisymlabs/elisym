@@ -233,25 +233,47 @@ export function buildStoreCatalog(
   // The admin refuses a policy past the cap; one published with the store's own key or by a
   // connector reaches the relay anyway, so only the ones `policiesInUse` keeps are used.
   const usedPolicies = policiesInUse(policies);
-  return new StoreCatalog(
+  const catalog = new StoreCatalog(
     config,
     decryptPrivateConfig(config, assistantSecretKey),
     indexed,
     usedPolicies,
   );
+  if (owned.ok) {
+    const sellingStore = owned.context.sellingStore;
+    LISTING_KEYS.set(
+      catalog,
+      new Set([...owned.writers.writers, ...(sellingStore === undefined ? [] : [sellingStore])]),
+    );
+  }
+  return catalog;
 }
 
 /**
- * Whether `address` (`30402:<key>:<d>`) names a listing in this cached catalog:
- * by the store's owner (the catalog it was built for) and `d`, whichever
- * writer's version the owner catalog took, so the key part is not compared.
+ * The keys a click may name a cached catalog's listing by: the owner catalog's
+ * writers when it was built, and the store that sells it. Kept beside the
+ * catalog, never on the wire.
  */
-export function isListed(catalog: StoreCatalog | undefined, address: string): boolean {
+const LISTING_KEYS = new WeakMap<StoreCatalog, ReadonlySet<string>>();
+
+/**
+ * The cached catalog's own address of the listing `address` (`30402:<key>:<d>`)
+ * names, or undefined: `d` must be listed and the key one of the owner
+ * catalog's writers or its selling store (whichever writer's version won, so
+ * the key need not be the winner's). A click is counted under the returned
+ * address, never the client's string, so made-up keys cannot grow the counters.
+ */
+export function listedAddress(
+  catalog: StoreCatalog | undefined,
+  address: string,
+): string | undefined {
   const parsed = parseAddress(address);
-  return (
-    catalog !== undefined &&
-    parsed !== undefined &&
-    parsed.kind === KIND_PRODUCT &&
-    catalog.items.has(parsed.d)
-  );
+  if (catalog === undefined || parsed === undefined || parsed.kind !== KIND_PRODUCT) {
+    return undefined;
+  }
+  const item = catalog.items.get(parsed.d);
+  if (item === undefined || LISTING_KEYS.get(catalog)?.has(parsed.author) !== true) {
+    return undefined;
+  }
+  return item.address;
 }

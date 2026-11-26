@@ -336,8 +336,9 @@ export interface SignOptions {
   /**
    * The owner's authorizations and their deletions as read (`readAuthority`'s
    * `events`): a key the owner revoked is never authorized again (D10).
+   * Required: without them nothing is signed (a missing read never fails open).
    */
-  authorityEvents?: readonly NostrEvent[];
+  authorityEvents: readonly NostrEvent[];
 }
 
 /**
@@ -346,6 +347,12 @@ export interface SignOptions {
  * unless already in force, the 30497 of the source's key.
  */
 export async function signStoreEvents(options: SignOptions): Promise<NostrEvent[]> {
+  // Typed as required; checked here too, so a caller that lost its read signs nothing.
+  if (!Array.isArray(options.authorityEvents)) {
+    throw new FormError(
+      'Your catalog key authorizations are not read yet, so nothing is signed. Retry in a moment.',
+    );
+  }
   const createdAt = Math.max(options.now, (options.previousCreatedAt ?? 0) + 1);
   const input = configInputOf(options.form, options.keys, createdAt);
   let template;
@@ -366,14 +373,12 @@ export async function signStoreEvents(options: SignOptions): Promise<NostrEvent[
         'PayCore store: its authorization is not active, so it cannot be linked. Re-authorize it in PayCore, or choose another store.',
       );
     }
-    if (options.authorityEvents !== undefined) {
-      try {
-        assertNotRevoked(options.authorityEvents, options.signer.pubkey, key, KIND_CATALOG_AUTH);
-      } catch {
-        throw new FormError(
-          `Catalog key ${npubOf(key)}: you revoked it, and a revoked key is never authorized again. Use a new key.`,
-        );
-      }
+    try {
+      assertNotRevoked(options.authorityEvents, options.signer.pubkey, key, KIND_CATALOG_AUTH);
+    } catch {
+      throw new FormError(
+        `Catalog key ${npubOf(key)}: you revoked it, and a revoked key is never authorized again. Use a new key.`,
+      );
     }
     return buildCatalogAuth({
       key,

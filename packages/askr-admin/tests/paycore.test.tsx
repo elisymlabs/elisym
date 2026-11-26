@@ -360,7 +360,14 @@ describe('discovery and detection', () => {
       NOW,
     );
     expect(noNames).toEqual([
-      { key: STORE, active: true, mode: 'hosted', operator: 'elisym.network', newestAt: NOW - 100 },
+      {
+        key: STORE,
+        active: true,
+        mode: 'hosted',
+        operator: 'elisym.network',
+        newestAt: NOW - 100,
+        catalog: false,
+      },
     ]);
   });
 });
@@ -373,6 +380,7 @@ describe('a PayCore form', () => {
       keys: KEYS,
       signer,
       now: NOW,
+      authorityEvents: [],
       ...(authorized === undefined ? {} : { authorized }),
     });
 
@@ -767,7 +775,7 @@ describe('the embed code of a PayCore store', () => {
 });
 
 describe('the catalog keys list', () => {
-  it('names a store key with a 30490 as the PayCore store, inactive or not', async () => {
+  it('names a store key with an active 30490 as a PayCore store writing through PayCore, and an inactive one as no writer', async () => {
     const config = configOf(payCoreConfigEvent());
     mounted = await mount(
       <CatalogKeys
@@ -777,8 +785,11 @@ describe('the catalog keys list', () => {
       />,
     );
     const { container } = mounted;
-    await settle(() => (container.textContent ?? '').includes('your PayCore store'));
-    expect(container.textContent).not.toContain('authorization inactive');
+    await settle(() =>
+      (container.textContent ?? '').includes('writes your catalog through PayCore'),
+    );
+    // Its 30497 does not take it out either: no Revoke is offered for it.
+    expect(container.textContent).toContain('revoking its catalog key here would not take it out');
     await mounted.unmount();
     mounted = await mount(
       <CatalogKeys
@@ -788,9 +799,10 @@ describe('the catalog keys list', () => {
       />,
     );
     const inactive = mounted.container;
-    await settle(() =>
-      (inactive.textContent ?? '').includes('your PayCore store (authorization inactive)'),
-    );
+    // Revoked as a store, it writes only through its catalog key now, which can be revoked.
+    await settle(() => (inactive.textContent ?? '').includes(npubOf(STORE)));
+    expect(inactive.textContent).not.toContain('writes your catalog through PayCore');
+    expect(buttonNamed(inactive, 'Revoke')).toBeDefined();
   });
 });
 
@@ -886,15 +898,16 @@ describe('linking and leaving a PayCore store', () => {
       }
       expect(store.mode).toBe('hosted');
       const form = { ...PAYCORE_FORM, payCore: { ...store } };
-      await expect(signStoreEvents({ form, keys: KEYS, signer, now: NOW })).rejects.toThrow(
-        /^PayCore store: its authorization is not active/u,
-      );
+      await expect(
+        signStoreEvents({ form, keys: KEYS, signer, now: NOW, authorityEvents: [] }),
+      ).rejects.toThrow(/^PayCore store: its authorization is not active/u);
       // With its 30497 in force, the settings still save.
       const saved = await signStoreEvents({
         form,
         keys: KEYS,
         signer,
         now: NOW,
+        authorityEvents: [],
         authorized: new Set([STORE, SERVER_KEY]),
       });
       expect(saved).toHaveLength(1);
@@ -909,7 +922,13 @@ describe('linking and leaving a PayCore store', () => {
       merchantKey: npubOf(merchant),
     };
     expect(authorizationsOf(form, SERVER_KEY)).toEqual([{ key: merchant, mode: 'self-host' }]);
-    const [, auth, ...rest] = await signStoreEvents({ form, keys: KEYS, signer, now: NOW });
+    const [, auth, ...rest] = await signStoreEvents({
+      form,
+      keys: KEYS,
+      signer,
+      now: NOW,
+      authorityEvents: [],
+    });
     expect(rest).toEqual([]);
     expect(auth === undefined ? undefined : modeOf(auth)).toEqual(['mode', 'self-host']);
     expect(auth === undefined ? undefined : dOf(auth)).toBe(merchant);
@@ -926,6 +945,7 @@ describe('linking and leaving a PayCore store', () => {
       keys: KEYS,
       signer,
       now: NOW,
+      authorityEvents: [],
       authCreatedAt: (key) => (key === merchant ? NOW + 5 : NOW + 9),
     });
     expect(merchantAuth?.created_at).toBe(NOW + 5);

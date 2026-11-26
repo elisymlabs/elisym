@@ -1612,8 +1612,12 @@ describe('the plan cap counts the owner catalog (D8)', () => {
       error: 'too_many_products',
       max: 1000,
     });
-    // Hiding one of the foreign products by ID frees its place in an upsert.
-    expect((await dry({ mode: 'upsert', items: many(999), hide: ['pc-1'] })).status).toBe(200);
+    // Hiding a foreign product by ID frees no place: K hides only its own listings, so the
+    // other writer's version stays listed (a hide list cannot get round the cap).
+    expect((await dry({ mode: 'upsert', items: many(999), hide: ['pc-1'] })).body).toEqual({
+      error: 'too_many_products',
+      max: 1000,
+    });
     // Writing the same ID as K takes no second place.
     expect(
       (

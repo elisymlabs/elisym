@@ -1,7 +1,7 @@
 import type { StoreConfig } from '@elisym/askr';
 import { useEffect, useState } from 'react';
 import type { RelayReader } from '../lib/relay';
-import { countListed, readAuthority } from '../lib/store-data';
+import { countOwnerListed } from '../lib/store-data';
 import { Notice } from './Notice';
 
 interface Props {
@@ -13,9 +13,9 @@ interface Props {
 
 /**
  * The admin, CSV and connectors refuse a catalog over the plan, but one
- * published with the store's own catalog key reaches the relay anyway; the
- * assistant then uses only the plan's number of products. Says so when that
- * happens.
+ * published by another writer (a catalog key of the store's own, a PayCore
+ * store) reaches the relay anyway; the assistant then uses only the plan's
+ * number of products of the owner catalog. Says so when that happens.
  */
 export function CatalogSize({ reader, now, config, maxProducts }: Props) {
   const [count, setCount] = useState<number>();
@@ -23,15 +23,8 @@ export function CatalogSize({ reader, now, config, maxProducts }: Props) {
   useEffect(() => {
     let current = true;
     setCount(undefined);
-    const read = async () => {
-      // A key the owner does not authorize now gives the assistant no products at all.
-      const authority = await readAuthority(reader, config.owner, now());
-      if (!authority.keys.has(config.catalogKey)) {
-        return 0;
-      }
-      return countListed(reader, config.catalogKey, config.currency, now());
-    };
-    read()
+    // The assistant counts the owner catalog against the plan: every writer's products (D8).
+    countOwnerListed(reader, config.owner, config.currency, now())
       .then((listed) => {
         if (current) {
           setCount(listed);
@@ -42,7 +35,7 @@ export function CatalogSize({ reader, now, config, maxProducts }: Props) {
     return () => {
       current = false;
     };
-  }, [reader, now, config.owner, config.catalogKey, config.currency]);
+  }, [reader, now, config.owner, config.currency]);
 
   if (count === undefined || count <= maxProducts) {
     return null;

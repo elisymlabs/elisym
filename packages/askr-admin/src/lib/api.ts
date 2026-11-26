@@ -10,6 +10,7 @@ import type { Signer } from './signer';
 import type {
   Activation,
   BillingInterval,
+  CatalogRotationView,
   ConnectorRecord,
   ConnectorSyncResult,
   PinnedWidget,
@@ -43,6 +44,17 @@ export interface ConnectorSettingsInput {
   currency?: string;
   importPolicies: boolean;
 }
+
+/** A step of the catalog key rotation, as `POST /v1/admin/catalog-key/rotate` takes it. */
+export type CatalogRotationRequest =
+  | { action: 'begin'; compromised?: boolean; event?: NostrEvent }
+  | { action: 'authorize' | 'config' | 'revoke' | 'abort'; event: NostrEvent }
+  | {
+      action: 'migrate';
+      items: readonly CatalogItemInput[];
+      policies: readonly { slug: string; title: string; body: string }[];
+    }
+  | { action: 'swap' };
 
 export interface AdminApiOptions {
   signer: Signer;
@@ -242,6 +254,16 @@ export class AdminApi {
   /** Pause syncing; the connector stays as set up. */
   disableConnector(): Promise<{ connector: ConnectorRecord | null }> {
     return this.call('POST', '/v1/admin/connector/disable');
+  }
+
+  /** One step of the server catalog key rotation (owner catalog D5): `action` names it. */
+  rotateCatalogKey(request: CatalogRotationRequest): Promise<{
+    rotation: CatalogRotationView;
+    started?: boolean;
+    syncId?: string;
+    diff?: SyncDiff;
+  }> {
+    return this.call('POST', '/v1/admin/catalog-key/rotate', request);
   }
 
   rotateAssistant(): Promise<{ nextAssistant: string }> {

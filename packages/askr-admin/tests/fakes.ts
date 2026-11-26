@@ -1,5 +1,5 @@
 import type { CatalogItemInput, StoreConfig } from '@elisym/askr';
-import { buildCatalogItemEvent, buildConfigEvent } from '@elisym/askr';
+import { buildCatalogAuth, buildCatalogItemEvent, buildConfigEvent } from '@elisym/askr';
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { matchFilter } from 'nostr-tools/filter';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
@@ -128,6 +128,45 @@ export function listing(input: CatalogItemInput, createdAt = NOW - 50): NostrEve
   );
 }
 
+/** The owner's 30497 authorizing the server K, as a published store has it. */
+export const SERVER_AUTH: NostrEvent = finalizeEvent(
+  buildCatalogAuth({ key: SERVER_KEY, mode: 'hosted', createdAt: NOW - 1000 }),
+  OWNER_KEY,
+);
+
+const AUTHORITY_KINDS: readonly number[] = [30497, 30490, 10133];
+
+/**
+ * `reader` with the owner's catalog authority answered beside it (owner
+ * catalog): reads of the owner's 30497, 30490 and 10133, their deletions by
+ * `#a` and the store profiles get `authority`; every other read, the listings
+ * and their deletions, reaches `reader` as before.
+ */
+export function authorizedReader(
+  reader: RelayReader,
+  authority: readonly NostrEvent[] = [SERVER_AUTH],
+): RelayReader {
+  return {
+    query: async (filter: Filter) => {
+      const kinds = filter.kinds ?? [];
+      const byOwner = filter.authors?.includes(OWNER) === true;
+      const authorityRead = byOwner && kinds.some((kind) => AUTHORITY_KINDS.includes(kind));
+      const authorityDeletions =
+        byOwner &&
+        kinds.includes(5) &&
+        (filter['#a'] ?? []).length > 0 &&
+        (filter['#a'] ?? []).every(
+          (address) => address.startsWith('30497:') || address.startsWith('30490:'),
+        );
+      const profiles = kinds.length === 1 && kinds[0] === 0;
+      if (authorityRead || authorityDeletions || profiles) {
+        return authority.filter((event) => matchFilter(filter, event));
+      }
+      return reader.query(filter);
+    },
+  };
+}
+
 /** A relay holding `events`, answering any filter. */
 export function fakeReader(events: readonly NostrEvent[]): RelayReader {
   return {
@@ -183,6 +222,9 @@ export function fakeApi(overrides: Partial<AdminClient> = {}): AdminClient {
     enableConnector: vi.fn(async () => ({ connector: null })),
     disableConnector: vi.fn(async () => ({ connector: null })),
     rotateAssistant: vi.fn(async () => ({ nextAssistant: ASSISTANT })),
+    rotateCatalogKey: vi.fn(async () => ({
+      rotation: { next: null, from: null, step: 0, compromised: false },
+    })),
     movedSettings: vi.fn(async () => ({
       from: ASSISTANT,
       signedBy: null,

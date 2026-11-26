@@ -17,10 +17,12 @@ import type { SessionDeps } from '../lib/deps';
 import { errorMessage } from '../lib/errors';
 import { HELP } from '../lib/help';
 import { SOURCE_LABELS } from '../lib/labels';
-import { readCatalog } from '../lib/store-data';
+import { npubOf } from '../lib/signer';
+import { type OwnerProducts, readOwnerProducts } from '../lib/store-data';
 import type { StoreView } from '../lib/types';
 import { useQueueEntries } from '../lib/use-catalog-queue';
 import { CsvImport, type ReplacePrepared } from './CsvImport';
+import { ForeignEdits } from './ForeignEdits';
 import { InfoTip } from './InfoTip';
 import { NeedsActiveStore } from './NeedsActiveStore';
 import { Notice } from './Notice';
@@ -40,6 +42,11 @@ interface Props {
   onChoosePlan?: () => void;
 }
 
+/** Who else writes the products shown: the writer of each foreign one, PayCore stores, pending versions. */
+type Writers = Pick<OwnerProducts, 'authors' | 'storeKeys' | 'pending'>;
+
+const NO_WRITERS: Writers = { authors: new Map(), storeKeys: new Set(), pending: new Map() };
+
 /** The open editor; `entryId` is its save in the queue, while on its way or after it failed. */
 type Editing =
   | { mode: 'new'; draft?: CatalogItemInput; entryId?: number; notSent?: boolean }
@@ -51,6 +58,19 @@ const UNKNOWN_IMPORT = 'The import was sent; its result could not be read. Press
 
 function byId(items: readonly CatalogItemInput[]): CatalogItemInput[] {
   return [...items].sort((left, right) => left.d.localeCompare(right.d));
+}
+
+/** How the list and the editor name a product another writer's version shows. */
+function editedLabel(author: string, storeKeys: ReadonlySet<string>): string {
+  return storeKeys.has(author)
+    ? 'Edited in PayCore'
+    : `Edited by ${npubOf(author).slice(0, 16)}...`;
+}
+
+/** A pending foreign version in the merchant's words, as the writers warn of it. */
+function pendingLine(entry: { key: string; createdAt: number; kind: string }): string {
+  const date = new Date(entry.createdAt * 1000).toISOString().replace('T', ' ').slice(0, 16);
+  return `A pending ${entry.kind === 'deletion' ? 'removal' : 'version'} by ${npubOf(entry.key)} dated ${date} UTC will replace this.`;
 }
 
 function plural(count: number, noun: string): string {
@@ -155,16 +175,26 @@ function appliedIds(ids: readonly string[], op: CatalogOp): string[] {
   return [...new Set([...ids, ...idsOf(op)])];
 }
 
+/** The products a write publishes as the server K: theirs is K's version once it went through. */
+function writtenIds(op: CatalogOp): string[] {
+  if (op.kind === 'remove') {
+    return [];
+  }
+  return op.kind === 'save' ? [op.item.d] : op.items.map((item) => item.d);
+}
+
 /**
- * The catalog of the server K (source `admin`), read from every listing K
- * shows on the relay. Every save, removal and import is published at once,
- * one at a time, through the session's queue (2.1, 2.2).
+ * The owner catalog (source `admin`, owner catalog P4): every product any
+ * writer the owner authorizes shows, a product edited in PayCore marked so.
+ * Saving any version publishes it as the server K. Every save, removal and
+ * import is published at once, one at a time, through the session's queue.
  */
 export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Props) {
   /** The catalog as last read from the relay, with every write that went through applied. */
   const [products, setProducts] = useState<CatalogItemInput[]>();
-  /** Every product ID K lists on the relay, readable or not. */
+  /** Every product ID K lists on the relay while its version is the catalog's, readable or not. */
   const [listedIds, setListedIds] = useState<string[]>([]);
+  const [writers, setWriters] = useState<Writers>(NO_WRITERS);
   const [readError, setReadError] = useState('');
   const [editing, setEditing] = useState<Editing>();
   const [notice, setNotice] = useState('');
@@ -213,9 +243,13 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     target?.focus();
   }, [editing]);
 
-  const applyRead = (fresh: CatalogRead) => {
+  const applyRead = (fresh: CatalogRead & Partial<Writers>) => {
     setProducts(byId(fresh.listings));
     setListedIds(fresh.ids);
+    const { authors, storeKeys, pending } = fresh;
+    if (authors !== undefined && storeKeys !== undefined && pending !== undefined) {
+      setWriters({ authors, storeKeys, pending });
+    }
     forgetSettledRemovals(queue, fresh);
     setReadError('');
   };
@@ -225,18 +259,26 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
       const startedAt = generation.current;
       const stillWanted = () => isCurrent() && startedAt === generation.current;
       try {
-        const fresh = await readCatalog(deps.reader, view.catalogKey, deps.now());
+        const fresh = await readOwnerProducts(
+          deps.reader,
+          deps.signer.pubkey,
+          view.catalogKey,
+          deps.now(),
+        );
         if (stillWanted()) {
           setProducts(byId(fresh.listings));
           setListedIds(fresh.ids);
+          setWriters(fresh);
           setReadError('');
           forgetSettledRemovals(queue, fresh);
         }
-      } catch {
+      } catch (failure) {
         if (stillWanted()) {
           setProducts(undefined);
           setReadError(
-            'Your current products could not be read. Nothing can be changed until they are. Retry in a moment.',
+            failure instanceof Error && failure.message.startsWith('You authorize')
+              ? failure.message
+              : 'Your current products could not be read. Nothing can be changed until they are. Retry in a moment.',
           );
         }
       }
@@ -288,6 +330,14 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
       generation.current += 1;
       setProducts((list) => (list === undefined ? list : applied(list, op)));
       setListedIds((ids) => appliedIds(ids, op));
+      // What went through is the server K's version now, whoever wrote it before.
+      setWriters((current) => {
+        const authors = new Map(current.authors);
+        for (const d of writtenIds(op)) {
+          authors.delete(d);
+        }
+        return { ...current, authors };
+      });
     }
     if (outcome.kind !== 'cancelled' && outcome.kind !== 'recount') {
       rereadWanted.current = true;
@@ -355,6 +405,9 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
             ? 'The product editor works once your settings, with products managed here in the admin, are published.'
             : `Your products come from: ${SOURCE_LABELS[config.source.kind]}. The editor here is for products managed in the admin; change the product source in Settings to use it.`}
         </Notice>
+        {config?.source.kind === 'connector' ? (
+          <ForeignEdits deps={deps} serverKey={view.catalogKey} />
+        ) : null}
       </Section>
     );
   }
@@ -468,12 +521,16 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
   ): Promise<Outcome> => {
     let op: CatalogOp = { kind: 'merge', items };
     if (mode === 'replace') {
-      const fresh = replaceSnapshot.current ?? { listings: products ?? [], ids: listedIds };
+      const fresh = replaceSnapshot.current ?? {
+        listings: products ?? [],
+        ids: listedIds,
+        foreign: [...writers.authors.keys()],
+      };
       op = {
         kind: 'replace',
         items,
         fresh,
-        hidden: changesOf(fresh.listings, items, fresh.ids).hide.length,
+        hidden: changesOf(fresh.listings, items, fresh.ids, fresh.foreign).hide.length,
       };
     }
     const queued = enqueue(op);
@@ -510,14 +567,22 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
           return { kind: 'cancelled' };
         }
       }
-      const fresh = await readCatalog(deps.reader, view.catalogKey, deps.now());
+      const fresh = await readOwnerProducts(
+        deps.reader,
+        deps.signer.pubkey,
+        view.catalogKey,
+        deps.now(),
+      );
       if (pause.stopped) {
         return { kind: 'cancelled' };
       }
       replaceSnapshot.current = fresh;
       generation.current += 1;
       applyRead(fresh);
-      return { kind: 'ready', hidden: changesOf(fresh.listings, items, fresh.ids).hide.length };
+      return {
+        kind: 'ready',
+        hidden: changesOf(fresh.listings, items, fresh.ids, fresh.foreign).hide.length,
+      };
     } catch (failure) {
       return { kind: 'failed', message: errorMessage(failure) };
     }
@@ -732,6 +797,15 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
     replaceHint = 'Replace all waits until the products being published are done.';
   }
 
+  const editLabel = (author: string) => editedLabel(author, writers.storeKeys);
+  const editedElsewhere = new Map(
+    [...writers.authors].map(([d, author]) => [d, editLabel(author)] as const),
+  );
+  const editingD = editing?.mode === 'edit' ? editing.item.d : undefined;
+  const editingAuthor = editingD === undefined ? undefined : writers.authors.get(editingD);
+  const editingPending =
+    editingD === undefined ? [] : (writers.pending.get(editingD) ?? []).map(pendingLine);
+
   const currency = config?.currency ?? DEFAULT_CURRENCY;
   const maxProducts = view.tier?.maxProducts;
   const listWait =
@@ -770,6 +844,8 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
           {...(editing.notSent === true && editorStatus === undefined
             ? { note: 'Not sent. Your edits are kept.' }
             : {})}
+          {...(editingAuthor === undefined ? {} : { editedElsewhere: editLabel(editingAuthor) })}
+          pending={editingPending}
         />
       )}
       <Section
@@ -806,6 +882,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
               items={products}
               onEdit={editProduct}
               onRemove={remove}
+              editedElsewhere={editedElsewhere}
               rows={rows}
               lockedIds={lockedIds}
               locked={locked}
@@ -837,6 +914,7 @@ export function ProductsSection({ deps, view, config, queue, onChoosePlan }: Pro
             prepareReplace={prepareReplace}
             onConfirming={setReplacing}
             onMounted={panelMounted}
+            foreignIds={writers.authors}
             locked={!canWrite || replacePending}
             {...(importPending === undefined ? {} : { pending: importPending })}
           />

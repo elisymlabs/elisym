@@ -6,6 +6,8 @@ import {
   KIND_CATALOG_AUTH,
   KIND_POLICY,
   type OwnerCatalogItems,
+  type OwnerCatalogRead,
+  type PendingForeignVersion,
   type Policy,
   type StoreConfig,
   authorityFollowUpFilters,
@@ -25,11 +27,15 @@ import {
   KIND_DELETION,
   KIND_PRODUCT,
   MAX_FUTURE_SKEW_SECS,
+  type OwnerListing,
   catalogWriters,
   newestDeletion,
+  ownerCatalog,
+  tagValues,
 } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { verifyEvent } from 'nostr-tools/pure';
+import type { CatalogRead } from './catalog-writer';
 import { type PayCoreStoreAuth, payCoreStoresOf } from './paycore';
 import type { RelayReader } from './relay';
 
@@ -230,6 +236,164 @@ export async function readOwnerCatalogItems(
     return read;
   }
   return ownerCatalogItems(read.events, owner, now, preferredStore);
+}
+
+/** The owner catalog's events, read whole (authority, payout list, profiles, listings, deletions). */
+export function readOwnerCatalogEvents(
+  reader: RelayReader,
+  owner: string,
+  now: number = nowSecs(),
+): Promise<OwnerCatalogRead> {
+  return readOwnerCatalog(catalogQueryOf(reader), owner, { now });
+}
+
+/** The writers' refusal as the merchant reads it. */
+export function tooManyWritersMessage(count: number): string {
+  return `You authorize ${count} keys to write your catalog, more than a reader reads, so none of your products show. Revoke the ones you no longer use in Advanced.`;
+}
+
+/**
+ * The products tab's catalog (owner catalog, P4): every product the owner
+ * catalog has a version of, whichever writer wrote it, hidden ones included
+ * (marked `hidden`) so they can be shown again. Saving any of them publishes it
+ * as the server K, which then becomes the catalog's version.
+ */
+export interface OwnerProducts extends CatalogRead {
+  /** Products another writer's version shows: never removed by the server K's ID. */
+  foreign: string[];
+  /** The writer whose version each foreign product shows. */
+  authors: Map<string, string>;
+  /** Keys with an active 30490: PayCore stores. */
+  storeKeys: ReadonlySet<string>;
+  /**
+   * Products the server K has its own version of while another writer's shows
+   * (edited in PayCore, say): K's connector no longer updates them (D6).
+   */
+  overridden: string[];
+  /**
+   * Per product, another writer's events dated beyond the clock skew: once real
+   * time reaches one, it replaces the product's version ("a pending version by <key> dated <t> will replace this").
+   */
+  pending: Map<string, PendingForeignVersion[]>;
+}
+
+function ownerProductOf(listing: OwnerListing, now: number): CatalogItemInput | undefined {
+  if (listing.status === 'listed') {
+    const item = parseCatalogItem(listing.event, { now });
+    return item === undefined ? undefined : inputOfListing(item);
+  }
+  if (listing.reason !== 'hidden') {
+    return undefined;
+  }
+  const readable = {
+    ...listing.event,
+    tags: listing.event.tags.map((tag) =>
+      tag[0] === 'visibility' ? ['visibility', 'on-sale'] : tag,
+    ),
+  };
+  const item = parseCatalogItem(readable, { now });
+  return item === undefined ? undefined : inputOfListing(item, true);
+}
+
+/** Other writers' versions and tombstones of each `d` dated beyond the clock skew. */
+export function pendingForeignOf(
+  events: readonly NostrEvent[],
+  writers: ReadonlySet<string>,
+  serverKey: string,
+  now: number,
+): Map<string, PendingForeignVersion[]> {
+  const horizon = now + MAX_FUTURE_SKEW_SECS;
+  const pending = new Map<string, PendingForeignVersion[]>();
+  const note = (entry: PendingForeignVersion) => {
+    pending.set(entry.d, [...(pending.get(entry.d) ?? []), entry]);
+  };
+  for (const event of events) {
+    if (
+      event.pubkey === serverKey ||
+      !writers.has(event.pubkey) ||
+      event.created_at <= horizon ||
+      !verifyEvent(event)
+    ) {
+      continue;
+    }
+    if (event.kind === KIND_PRODUCT) {
+      const d = dOf(event);
+      if (d !== undefined) {
+        note({ d, key: event.pubkey, createdAt: event.created_at, kind: 'version' });
+      }
+    } else if (event.kind === KIND_DELETION) {
+      const prefix = `${KIND_PRODUCT}:${event.pubkey}:`;
+      for (const address of tagValues(event.tags, 'a')) {
+        if (address.startsWith(prefix)) {
+          note({
+            d: address.slice(prefix.length),
+            key: event.pubkey,
+            createdAt: event.created_at,
+            kind: 'deletion',
+          });
+        }
+      }
+    }
+  }
+  return pending;
+}
+
+/** {@link readOwnerProducts} from events already read. */
+export function ownerProductsOf(
+  events: readonly NostrEvent[],
+  writers: Extract<CatalogWriters, { ok: true }>,
+  serverKey: string,
+  now: number,
+): OwnerProducts {
+  const words = ownerCatalog(events, writers.writers, now);
+  const listings: CatalogItemInput[] = [];
+  const foreign: string[] = [];
+  const authors = new Map<string, string>();
+  for (const [d, word] of words) {
+    const input = ownerProductOf(word, now);
+    if (input === undefined) {
+      continue;
+    }
+    listings.push(input);
+    if (word.author !== serverKey) {
+      foreign.push(d);
+      authors.set(d, word.author);
+    }
+  }
+  // The server K's own product IDs, while its word is the catalog's (or no word counts yet):
+  // one another writer's version shows is never removed by K's ID (D6).
+  const ownIds = writers.writers.has(serverKey) ? listedIdsOf(events, serverKey, now) : [];
+  const ids = ownIds.filter((d) => {
+    const word = words.get(d);
+    return word === undefined || word.author === serverKey;
+  });
+  const others = new Set(foreign);
+  return {
+    listings,
+    ids,
+    foreign,
+    authors,
+    storeKeys: writers.storeKeys,
+    overridden: ownIds.filter((d) => others.has(d)),
+    pending: pendingForeignOf(events, writers.writers, serverKey, now),
+  };
+}
+
+/**
+ * The owner catalog as the products tab edits it (P4): see {@link OwnerProducts}.
+ * More writers than a reader reads fails: nothing is shown or changed until some are revoked.
+ */
+export async function readOwnerProducts(
+  reader: RelayReader,
+  owner: string,
+  serverKey: string,
+  now: number = nowSecs(),
+): Promise<OwnerProducts> {
+  const read = await readOwnerCatalogEvents(reader, owner, now);
+  if (!read.ok) {
+    throw new Error(tooManyWritersMessage(read.count));
+  }
+  return ownerProductsOf(read.events, read.writers, serverKey, now);
 }
 
 /**

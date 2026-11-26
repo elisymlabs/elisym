@@ -58,7 +58,14 @@ async function sign(
     authCreatedAt?: (key: string) => number;
   } = {},
 ) {
-  return signStoreEvents({ form, keys: { assistant, serverKey }, signer, now: NOW, ...extra });
+  return signStoreEvents({
+    form,
+    keys: { assistant, serverKey },
+    signer,
+    now: NOW,
+    authorityEvents: [],
+    ...extra,
+  });
 }
 
 describe('the onboarding events', () => {

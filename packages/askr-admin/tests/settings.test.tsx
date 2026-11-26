@@ -188,19 +188,17 @@ describe('the settings save', () => {
     expect(storedEvents(deps, 1)[0]?.created_at).toBe(NOW + 1);
   });
 
-  it('dates the authorization it signs after a revocation on the relay dated ahead', async () => {
+  it('never authorizes again a key revoked on the relay (D10), even dated ahead', async () => {
     const event = publishedConfig(NOW - 100);
     const revocation = ownerSigned({ ...buildCatalogRevocation(SERVER_KEY), created_at: NOW + 30 });
     const deps = sessionDeps(fakeApi(), fakeReader([event, revocation]));
     const { container } = await mountSettings({ deps, config: configOf(event) });
     await click(buttonNamed(container, 'Sign and save'));
-    await settle(() => vi.mocked(deps.api.storeEvents).mock.calls.length === 1);
-    const [, authorization] = storedEvents(deps, 0);
-    expect(tagOf(authorization, 'mode')).toBe('hosted');
-    expect(authorization?.created_at).toBe(NOW + 31);
+    await settle(() => (container.textContent ?? '').includes('never authorized again'));
+    expect(deps.api.storeEvents).not.toHaveBeenCalled();
   });
 
-  it('authorizes again a key this session revoked, though the relay still shows it', async () => {
+  it('never authorizes again a key this session revoked, though the relay still shows it', async () => {
     const event = publishedConfig(NOW - 100);
     const auth = ownerSigned({
       ...buildCatalogAuth({ key: SERVER_KEY, mode: 'hosted' }),
@@ -212,11 +210,8 @@ describe('the settings save', () => {
     ]);
     const { container } = await mountSettings({ deps, config: configOf(event) });
     await click(buttonNamed(container, 'Sign and save'));
-    await settle(() => vi.mocked(deps.api.storeEvents).mock.calls.length === 1);
-    const [, authorization] = storedEvents(deps, 0);
-    expect(tagOf(authorization, 'd')).toBe(SERVER_KEY);
-    expect(storedEvents(deps, 0)).toHaveLength(2);
-    expect(authorization?.created_at).toBe(NOW);
+    await settle(() => (container.textContent ?? '').includes('never authorized again'));
+    expect(deps.api.storeEvents).not.toHaveBeenCalled();
   });
 });
 

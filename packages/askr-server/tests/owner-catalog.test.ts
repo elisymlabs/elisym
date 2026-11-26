@@ -11,7 +11,7 @@ import {
 } from '../../askr/tests/shared/owner-catalog-vectors';
 import { mirrorRelaysFromEnv } from '../src/config';
 import { isCatalogAuthority } from '../src/publisher';
-import { buildStoreCatalog, isListed } from '../src/worker/catalog';
+import { buildStoreCatalog, listedAddress } from '../src/worker/catalog';
 import { ORIGIN } from './fixtures';
 
 /** The fixture keys, derived as `owner-catalog.gen.ts` derives them. */
@@ -95,15 +95,17 @@ describe('buildStoreCatalog: the shared owner-catalog vectors', () => {
       if (item?.payable !== undefined) {
         expect(decodeProductNaddr(item.payable.naddr)?.storePubkey).toBe(card.seller);
       }
-      expect(isListed(catalog, `30402:${getPublicKey(generateSecretKey())}:${vector.d}`)).toBe(
-        true,
-      );
+      // Counted under the catalog's own address, named by a writer only (never a made-up key).
+      expect(listedAddress(catalog, `30402:${card.author}:${vector.d}`)).toBe(item?.address);
+      expect(
+        listedAddress(catalog, `30402:${getPublicKey(generateSecretKey())}:${vector.d}`),
+      ).toBeUndefined();
     },
   );
 });
 
-describe('isListed by owner and d', () => {
-  it('takes any key part for a listed d, nothing else', () => {
+describe('listedAddress by writer and d', () => {
+  it('takes a writer key for a listed d and answers the canonical address, nothing else', () => {
     const ownerSecret = generateSecretKey();
     const owner = getPublicKey(ownerSecret);
     const assistantSecret = generateSecretKey();
@@ -147,12 +149,16 @@ describe('isListed by owner and d', () => {
       ),
     );
     const catalog = buildStoreCatalog(events, owner, assistantSecret, 1000);
-    expect(isListed(catalog, `30402:${store}:mug`)).toBe(true);
-    expect(isListed(catalog, `30402:${getPublicKey(generateSecretKey())}:mug`)).toBe(true);
-    expect(isListed(catalog, `30402:${store}:cup`)).toBe(false);
-    expect(isListed(catalog, `30401:${store}:mug`)).toBe(false);
-    expect(isListed(catalog, 'not an address')).toBe(false);
-    expect(isListed(undefined, `30402:${store}:mug`)).toBe(false);
+    expect(listedAddress(catalog, `30402:${store}:mug`)).toBe(`30402:${store}:mug`);
+    // A key that writes nothing for this owner: the click is not counted at all.
+    expect(
+      listedAddress(catalog, `30402:${getPublicKey(generateSecretKey())}:mug`),
+    ).toBeUndefined();
+    expect(listedAddress(catalog, `30402:${owner}:mug`)).toBeUndefined();
+    expect(listedAddress(catalog, `30402:${store}:cup`)).toBeUndefined();
+    expect(listedAddress(catalog, `30401:${store}:mug`)).toBeUndefined();
+    expect(listedAddress(catalog, 'not an address')).toBeUndefined();
+    expect(listedAddress(undefined, `30402:${store}:mug`)).toBeUndefined();
   });
 });
 

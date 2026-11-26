@@ -9,7 +9,7 @@ import type { SessionDeps } from '../lib/deps';
 import { errorMessage } from '../lib/errors';
 import type { PlanIntent } from '../lib/plan-intent';
 import { npubOf } from '../lib/signer';
-import { readCatalog, readConfig } from '../lib/store-data';
+import { readConfig, readOwnerProducts } from '../lib/store-data';
 import { ownSignedEvents, withStoredEvents } from '../lib/stored-events';
 import type { StoreStatus, StoreView } from '../lib/types';
 import { BillingReturnNotice } from './BillingReturnNotice';
@@ -180,7 +180,7 @@ export function Session({
         if (key === undefined) {
           return Promise.reject(new Error('The store is not read yet. Retry in a moment.'));
         }
-        return readCatalog(deps.reader, key, deps.now());
+        return readOwnerProducts(deps.reader, deps.signer.pubkey, key, deps.now());
       },
     });
     setCatalogQueue(queue);
