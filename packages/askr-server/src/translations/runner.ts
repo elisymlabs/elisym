@@ -720,6 +720,8 @@ export class TranslationRunner {
           `translation ${input.attempt.jobId}: a string whose answer changed a number is asked again in 20 hours`,
         );
         records.struck.add(source.id);
+      } else if (input.lease.lost()) {
+        // A lease lost during the check: another holder runs this job now, so nothing is judged.
       } else if (input.run.numbersSeen) {
         this.log(
           `translation ${input.attempt.jobId}: a string whose answer changed a number, at least 20 hours after an answer of its own failed, is kept in its source language`,

@@ -1200,6 +1200,71 @@ describe('a batch cut at the answer token cap is asked again in halves (round 11
     expect(await listedPairs(data)).toEqual([['DE Soup', false]]);
   });
 
+  it("paid progress before a budget refusal after a paid failing call puts the rule off: a cut string's refused retry, or an unusable call's refused canary, strikes nothing, and the string waits for the next run", async () => {
+    const cases: { name: string; answer: Answer; refuseAfter: number; asked: string[][] }[] = [
+      {
+        // The pair is cut (it holds Cake); Soup's half is translated, Cake's half is cut and its
+        // retry's reservation is refused.
+        name: 'a retry refused',
+        answer: (asked, request) =>
+          Object.values(asked).includes('Cake') && request.maxTokens < 8_000
+            ? { stopReason: 'max_tokens' }
+            : {},
+        refuseAfter: 3,
+        asked: [['Soup', 'Cake'], ['Soup'], ['Cake']],
+      },
+      {
+        // The pair answers Soup and drops Cake; the next batch, Cake alone, is refused by the
+        // provider, and its canary's reservation (the probe Soup) is refused.
+        name: 'a canary refused',
+        answer: (asked) => {
+          const entries = Object.entries(asked);
+          if (entries.length === 1 && entries[0]?.[1] === 'Cake') {
+            return { stopReason: 'refusal' };
+          }
+          return {
+            text: JSON.stringify({
+              translations: Object.fromEntries(
+                entries
+                  .filter(([, value]) => value !== 'Cake')
+                  .map(([id, value]) => [id, `DE ${value}`]),
+              ),
+            }),
+          };
+        },
+        refuseAfter: 2,
+        asked: [['Soup', 'Cake'], ['Cake']],
+      },
+    ];
+    for (const entry of cases) {
+      const data = await setup([itemFor('a', 'Soup', ''), itemFor('b', 'Cake', '')]);
+      const provider = translator(entry.answer);
+      const reserve = data.jobs.reserve.bind(data.jobs);
+      data.jobs.reserve = async (...args) =>
+        provider.asked.length === entry.refuseAfter ? false : reserve(...args);
+      const logs: string[] = [];
+      expect(await runOn(data, provider, 0, { log: (line) => logs.push(line) }), entry.name).toBe(
+        'done',
+      );
+      expect(provider.asked, entry.name).toEqual(entry.asked);
+      expect(await listedPairs(data), entry.name).toEqual([['DE Soup', false]]);
+      expect(await strikeRows(data), entry.name).toEqual([]);
+      expect(
+        logs.filter((line) => line.includes(`struck: ${UNCHECKED_LOG}`)),
+        entry.name,
+      ).toEqual([]);
+      expect(
+        logs.filter((line) => line.includes('kept in its source language')),
+        entry.name,
+      ).toEqual([]);
+      // Not held back: the next run, at once, asks Cake again.
+      const before = provider.asked.length;
+      data.jobs.reserve = reserve;
+      await runOn(data, provider, 0);
+      expect(provider.asked.slice(before)[0], entry.name).toEqual(['Cake']);
+    }
+  });
+
   it("a single string cut whose retry the store's budget refuses on every run: runs at +0h to +3h pay for its cut call once, then nothing until 20 hours on, never kept", async () => {
     const cut = (_asked: Record<string, string>, request: TurnRequest) =>
       request.maxTokens < 8_000 ? { stopReason: 'max_tokens' } : {};
@@ -2312,6 +2377,54 @@ describe('a string whose answer changed a number keeps its source text, 20 hours
     expect(logs.filter((line) => line.includes(CHANGED_KEPT_LOG))).toEqual([]);
     expect(logs.filter((line) => line.includes(NUMBERS_UNSEEN_LOG))).toEqual([]);
     expect(await data.job()).toMatchObject({ status: 'running', lease_holder: 'thief' });
+  });
+
+  it('a lease lost while the number check runs: its numbers came back intact, yet nothing is kept and the strike stays as it was (F3)', async () => {
+    // The call changes the number again; the lease is lost while the canary, the probe 2 eggs,
+    // runs, and it comes back translated with its number intact. Either another holder takes it,
+    // or the renewals during the canary find it gone while the row still names this holder, so a
+    // put would not be fenced out by the store: only the runner's own check stops it.
+    for (const stolen of [true, false]) {
+      const data = await setup([itemFor('w', '5 oz tea', ''), itemFor('e', '2 eggs', '')]);
+      await probeOf(data, '2 eggs');
+      await strikeAgo(data, '5 oz tea', DAY_SECS);
+      let calls = 0;
+      const provider = translator(async (asked) => {
+        calls += 1;
+        if (calls === 1) {
+          return mangled(asked);
+        }
+        if (stolen) {
+          await data.seeded.db.query("update translation_jobs set lease_holder = 'thief'");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return {};
+      });
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      const original = data.translations.renew.bind(data.translations);
+      data.translations.renew = async (job, holder, now, onHeld) =>
+        onHeld !== undefined && calls > 1 ? false : original(job, holder, now, onHeld);
+      await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+      data.translations.renew = original;
+      const name = stolen ? 'stolen' : 'found lost';
+      expect(provider.asked, name).toEqual([['⟦1:5⟧ oz tea'], ['⟦1:2⟧ eggs']]);
+      expect(await listedPairs(data), name).toEqual([['DE 2 eggs', false]]);
+      expect(await strikeRows(data), name).toEqual([[contentHash('5 oz tea'), -DAY_SECS]]);
+      expect(await strikeFlags(data), name).toEqual([[contentHash('5 oz tea'), true]]);
+      expect(
+        logs.filter((line) => line.includes(CHANGED_KEPT_LOG)),
+        name,
+      ).toEqual([]);
+      expect(
+        logs.filter((line) => line.includes(NUMBERS_UNSEEN_LOG)),
+        name,
+      ).toEqual([]);
+      expect(await data.job(), name).toMatchObject({
+        status: 'running',
+        lease_holder: stolen ? 'thief' : HOLDER,
+      });
+    }
   });
 });
 
