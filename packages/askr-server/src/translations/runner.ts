@@ -444,7 +444,9 @@ export class TranslationRunner {
    * every string was asked; what came back so far is still returned, with the error of a half
    * that failed after others answered. A call (or its number check) that comes back after the
    * lease was lost judges nothing: no keep, strike, renewal or hold-back, only `stopped` with what
-   * was recorded before it. An answer that changed a number is judged by `numberChanged`.
+   * was recorded before it; a lease found lost before the call is sent sends nothing and judges
+   * nothing either, a reservation already granted settled to 0. An answer that changed a number
+   * is judged by `numberChanged`.
    */
   private async askBatch(input: BatchInput): Promise<BatchOutcome> {
     const { holder, model } = this.deps;
@@ -484,6 +486,10 @@ export class TranslationRunner {
       return { ...records, stopped: false, paid: false };
     }
     if (capLeft.lessThanOrEqualTo(0)) {
+      if (input.lease.lost()) {
+        // A lease found lost during the renew: no call is sent, so nothing is held back.
+        return { ...records, stopped: true, paid: false };
+      }
       return { ...records, stopped: true, paid: false, unfit: 'cap', stalled: first };
     }
     // Before any evidence the model works, an unusable call asks its canary next (F3), a single
@@ -509,6 +515,11 @@ export class TranslationRunner {
       ))
     ) {
       unfit = 'budget';
+    } else if (input.lease.lost()) {
+      // A lease found lost during a reservation that was granted: the call is never sent, and its
+      // reservation is released at no cost rather than left for the sweep to charge in full.
+      await this.deps.jobs.settle(attempt, '0');
+      return { ...records, stopped: true, paid: false };
     }
     if (unfit !== undefined) {
       if (input.lease.lost()) {

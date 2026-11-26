@@ -6127,6 +6127,71 @@ describe('strikes that show no failure, a lone string with no canary, and a fail
       expect(logs.filter((line) => line.includes('struck'))).toEqual([]);
       expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
     });
+
+    it('a call that fits, the lease found lost while its reservation is granted: never sent, the reservation released at no cost', async () => {
+      // The reservation is granted, but the renewals find the lease gone while it is made: the
+      // call is never sent and its reservation is settled to nothing, not left for the sweep.
+      const data = await setup([itemFor('a', 'Soup', '')]);
+      const provider = translator();
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      let reserving = false;
+      const original = data.jobs.reserve.bind(data.jobs);
+      data.jobs.reserve = async (attempt, amount, leaseUntil, now) => {
+        reserving = true;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return original(attempt, amount, leaseUntil, now);
+      };
+      const restore = loseLeaseAfter(data, () => reserving);
+      await data.runner(provider, { renewMs: 10, log: (line) => logs.push(line) }).tick();
+      restore();
+      data.jobs.reserve = original;
+      expect(reserving).toBe(true);
+      expect(provider.asked).toEqual([]);
+      expect(await data.seeded.db.query('select job_id from job_reservations')).toEqual([]);
+      expect(await data.jobs.used(data.owner, NOW)).toEqual({ spent: '0', reserved: '0' });
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
+
+    it('a stall at the cap, the lease found lost while the never-sent strings are stored: the stall holds nothing back', async () => {
+      // The cut call is billed 0.0035 of a 0.005 cap, so neither half fits and the run stalls at
+      // the cap with no paid progress; the never-sent Box is stored first, and the renewals find
+      // the lease gone while it is. Only the hold-back's own lease check stops the strike.
+      const usage = {
+        inputTokens: 3_500,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+      };
+      const data = await setup([
+        itemFor('n', 'Box \u27e67\u27e7', ''),
+        itemFor('a', 'Soup', ''),
+        itemFor('b', 'Tea', ''),
+      ]);
+      const provider = translator(() => ({ stopReason: 'max_tokens', usage }));
+      const logs: string[] = [];
+      await data.runner(provider).enqueueFor(data.owner);
+      let storing = false;
+      const original = data.translations.put.bind(data.translations);
+      data.translations.put = async (...args) => {
+        storing = true;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return original(...args);
+      };
+      const restore = loseLeaseAfter(data, () => storing);
+      await data
+        .runner(provider, { maxUsd: '0.005', renewMs: 10, log: (line) => logs.push(line) })
+        .tick();
+      restore();
+      data.translations.put = original;
+      expect(storing).toBe(true);
+      expect(provider.asked).toEqual([SOUP_TEA]);
+      expect(await strikeRows(data)).toEqual([]);
+      expect(logs.filter((line) => line.includes('struck'))).toEqual([]);
+      expect(await data.job()).toMatchObject({ status: 'running', lease_holder: HOLDER });
+    });
   });
 
   it('a lease lost before a lone string with no canary is held back writes no strike (F3)', async () => {
