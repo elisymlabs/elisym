@@ -6,12 +6,6 @@ import { MAX_IMPORT_ATTEMPTS } from './imports';
 /** A translation job's lease (7, same rules as imports, 5.3). */
 export const TRANSLATION_LEASE_SECS = 120;
 
-/** A string's strikes (5.8): how many, and the UTC day of the last one. */
-export interface TranslationStrike {
-  strikes: number;
-  day: number;
-}
-
 export interface ClaimedTranslation {
   id: string;
   owner: string;
@@ -112,31 +106,26 @@ export class TranslationDirectory {
     return new Set(rows.map((row) => row.content_hash));
   }
 
-  /** A language's strikes by hash (5.8). */
-  async strikes(owner: string, lang: string): Promise<Map<string, TranslationStrike>> {
-    const rows = await this.db.query<{
-      content_hash: string;
-      strikes: number;
-      last_strike_day: number;
-    }>(
-      `select content_hash, strikes, last_strike_day from translation_strikes
+  /** A language's strikes (5.8): when each struck hash was struck, in unix seconds. */
+  async strikes(owner: string, lang: string): Promise<Map<string, number>> {
+    const rows = await this.db.query<{ content_hash: string; last_strike_at: number }>(
+      `select content_hash, last_strike_at from translation_strikes
        where owner = $1 and lang = $2`,
       [owner, lang],
     );
-    return new Map(
-      rows.map((row) => [row.content_hash, { strikes: row.strikes, day: row.last_strike_day }]),
-    );
+    return new Map(rows.map((row) => [row.content_hash, row.last_strike_at]));
   }
 
   /**
-   * One strike for each of `hashes` on UTC day `day`, fenced by the job's lease: at most one a
-   * day, so a second strike the same day changes nothing (5.8). False once the lease was lost.
+   * A strike at `now` for each of `hashes`, fenced by the job's lease (5.8). A hash already
+   * struck keeps its earlier strike: a second strike changes nothing (a string struck less than
+   * 20 hours ago is not asked, and one asked later is kept instead). False once the lease was lost.
    */
   async strike(
     job: ClaimedTranslation,
     holder: string,
     hashes: Iterable<string>,
-    day: number,
+    now: number,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       const held = await tx.query(
@@ -149,12 +138,10 @@ export class TranslationDirectory {
       }
       for (const hash of hashes) {
         await tx.query(
-          `insert into translation_strikes (owner, lang, content_hash, strikes, last_strike_day)
-           values ($1, $2, $3, 1, $4)
-           on conflict (owner, lang, content_hash) do update
-             set strikes = translation_strikes.strikes + 1, last_strike_day = $4
-             where translation_strikes.last_strike_day < $4`,
-          [job.owner, job.lang, hash, day],
+          `insert into translation_strikes (owner, lang, content_hash, last_strike_at)
+           values ($1, $2, $3, $4)
+           on conflict (owner, lang, content_hash) do nothing`,
+          [job.owner, job.lang, hash, now],
         );
       }
       return true;
@@ -227,7 +214,11 @@ export class TranslationDirectory {
     return found;
   }
 
-  /** The merchant's own translation of one string, or none to fall back to the machine's (m7). */
+  /**
+   * The merchant's own translation of one string, or none to fall back to the machine's (m7).
+   * Either way the string's strike in that language goes (5.8): what the merchant decided starts
+   * it afresh.
+   */
   async override(
     owner: string,
     lang: string,
@@ -235,19 +226,25 @@ export class TranslationDirectory {
     text: string | null,
     now: number,
   ): Promise<void> {
-    if (text === null) {
-      await this.db.query(
-        'delete from translation_overrides where owner = $1 and lang = $2 and content_hash = $3',
+    await this.db.transaction(async (tx) => {
+      await tx.query(
+        'delete from translation_strikes where owner = $1 and lang = $2 and content_hash = $3',
         [owner, lang, hash],
       );
-      return;
-    }
-    await this.db.query(
-      `insert into translation_overrides (owner, lang, content_hash, text, reviewed_at)
-       values ($1, $2, $3, $4, $5)
-       on conflict (owner, lang, content_hash) do update set text = $4, reviewed_at = $5`,
-      [owner, lang, hash, text, now],
-    );
+      if (text === null) {
+        await tx.query(
+          'delete from translation_overrides where owner = $1 and lang = $2 and content_hash = $3',
+          [owner, lang, hash],
+        );
+        return;
+      }
+      await tx.query(
+        `insert into translation_overrides (owner, lang, content_hash, text, reviewed_at)
+         values ($1, $2, $3, $4, $5)
+         on conflict (owner, lang, content_hash) do update set text = $4, reviewed_at = $5`,
+        [owner, lang, hash, text, now],
+      );
+    });
   }
 
   /** Machine and merchant translations of a language, for its review page. */

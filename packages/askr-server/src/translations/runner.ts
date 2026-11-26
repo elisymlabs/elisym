@@ -15,13 +15,11 @@ import {
 } from '@elisym/askr-agent';
 import Decimal from 'decimal.js-light';
 import { chargeOf, keepLease } from '../imports/job-run';
-import { utcDay } from '../state/budget-window';
 import type { JobAttempt, JobBudget } from '../state/job-budget';
 import {
   type ClaimedTranslation,
   TRANSLATION_LEASE_SECS,
   type TranslationDirectory,
-  type TranslationStrike,
 } from '../state/translations';
 import { catalogStrings } from './strings';
 
@@ -38,10 +36,12 @@ const POLL_MS = 5_000;
 /** What a run logs when it fails because nothing it asked came back usable (5.8). */
 const NO_USABLE_LOG = 'no usable answer this run: the provider or model looks unavailable';
 /**
- * Strikes, each on its own UTC day, that keep a string in its source language (5.8): a string
- * the model cannot translate is so tried on two different days, never kept by one run.
+ * How long a strike holds a string back (5.8): a string struck less than this long ago is not
+ * asked, and one that comes back unusable again after it keeps its source text. A string the
+ * model cannot translate is so tried twice at least 20 hours apart, never kept by one run or by
+ * two runs on either side of midnight.
  */
-const STRIKES_TO_KEEP = 2;
+export const STRIKE_SPACING_SECS = 20 * 60 * 60;
 
 export interface TranslationModel {
   provider: LlmProvider;
@@ -194,11 +194,12 @@ export class TranslationRunner {
         const strings = catalogStrings(catalog);
         const have = await this.deps.translations.translated(job.owner, job.lang);
         const strikes = await this.deps.translations.strikes(job.owner, job.lang);
-        // A string struck today waits for another day (5.8): bad strings never hold back the rest,
-        // and a run whose missing strings were all struck today asks nothing.
-        const today = utcDay(this.now());
+        // A string struck less than STRIKE_SPACING_SECS ago waits (5.8): a struck string is not
+        // asked again by this run or the next ones until then, and a run whose missing strings
+        // were all struck that recently asks nothing.
+        const now = this.now();
         const open = [...strings].filter(
-          ([hash]) => !have.has(hash) && strikes.get(hash)?.day !== today,
+          ([hash]) => !have.has(hash) && !struckRecently(strikes.get(hash), now),
         );
         if (open.length === 0) {
           break;
@@ -231,7 +232,7 @@ export class TranslationRunner {
         const struck =
           !lease.lost() &&
           outcome.struck.size > 0 &&
-          (await this.deps.translations.strike(job, holder, outcome.struck, utcDay(this.now())));
+          (await this.deps.translations.strike(job, holder, outcome.struck, this.now()));
         // Only what a paid call brought counts (`paid`): records made for free (a never-sent
         // string, one above the whole cap) leave the cut cascade that stopped the run unresolved.
         progressed = progressed || (wrote && outcome.paid);
@@ -267,7 +268,7 @@ export class TranslationRunner {
    * its cap (`unfit` 'cap') records the first sendable string of the call it stopped at in its
    * source language, logged. Paid progress is what a paid call brought: a translation, or a
    * string kept in its source language because its answer changed a number, was still cut at
-   * TRANSLATE_MAX_TOKENS, was dropped (F2), or came back unusable alone on a second UTC day
+   * TRANSLATE_MAX_TOKENS, was dropped (F2), or came back unusable alone again after its strike
    * (`strikeOrKeep`), and a string whose full-answer retry is above the run's whole cap (its cut
    * call was paid). Records made for free do not count: a never-sent string, and one whose first
    * call's estimate is above the run's whole cap. A strike is no record. Every run so makes
@@ -432,19 +433,22 @@ export class TranslationRunner {
       spending.spent = spending.spent.plus(charged);
     }
     const answered = result;
-    const witness =
+    const resolvedHere =
       answered === undefined
-        ? undefined
-        : batch.find(
+        ? []
+        : batch.filter(
             (source) => answered.texts.has(source.id) || answered.keptSource.has(source.id),
           );
-    if (witness !== undefined) {
+    const resolved = resolvedHere.length > 0;
+    if (resolved) {
       // An answer that resolved a string: the model and the provider work for this batch, until
       // the next unusable answer. A parsed answer that dropped everything is no such evidence (F4).
+      // The witness is the longest string resolved so far (F7): it best shows long inputs work.
       run.usableSeen = true;
-      run.witness = run.witness ?? witness;
+      run.witness = longest(
+        run.witness === undefined ? resolvedHere : [run.witness, ...resolvedHere],
+      );
     }
-    const resolved = witness !== undefined;
     if (input.canary === 'probe') {
       // A probe is evidence only (`canaryFor`): nothing of its answer is stored, and one that
       // resolved nothing fails the run (`withCanary`).
@@ -499,10 +503,10 @@ export class TranslationRunner {
    * A call that came back unusable (`TranslationUnusableError`): the model's own answer to these
    * strings, or a provider or model failure. One run cannot tell them apart from what it sees, so
    * the call is judged by evidence that comes after it: the evidence so far (`usableSeen`) is
-   * cleared, since the provider may have failed since, and the canary is asked (`withCanary`),
-   * unless this call was the canary, which fails the run, keeping and striking nothing. A failure
-   * that starts part way through a batch so costs about 2 calls and strikes or keeps nothing, and
-   * a string is kept only across days (`strikeOrKeep`).
+   * cleared, since the provider may have failed since, and the canary is asked (`withCanary`).
+   * When this call was itself a canary, its answer goes back to `withCanary` (`unusable`), which
+   * decides. A failure that starts part way through a batch so costs about 3 calls at most and
+   * strikes or keeps nothing, and a string is kept only across runs (`strikeOrKeep`).
    */
   private async afterUnusable(
     input: BatchInput,
@@ -513,46 +517,49 @@ export class TranslationRunner {
   ): Promise<BatchOutcome> {
     input.run.usableSeen = false;
     if (input.canary !== undefined) {
-      this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
-      throw error;
+      return { ...records, stopped: false, paid: false, unusable: error };
     }
     return this.withCanary(input, batch, error, records, canary);
   }
 
   /**
    * A string that came back unusable asked alone, with evidence the model works from a canary
-   * answered after it (5.8): kept in its source language, logged and paid progress, when it already has a strike
-   * (from an earlier UTC day: a string struck today is not asked again that day); otherwise it
-   * gets a strike (one a day at most, written by `run`) and waits for another day. A one-off bad
-   * answer, or a failure that starts part way through a batch, so never keeps a string.
+   * answered after it (5.8): kept in its source language, logged and paid progress, when it
+   * already has a strike (one at least STRIKE_SPACING_SECS old: a string struck more recently is
+   * not asked); otherwise it gets a strike (written by `run`) and waits STRIKE_SPACING_SECS. A
+   * one-off bad answer, or a failure that starts part way through a batch, so never keeps a string.
    */
   private strikeOrKeep(
     input: BatchInput,
     source: TranslationSource,
     records: Records,
   ): BatchOutcome {
-    const prior: TranslationStrike | undefined = input.run.strikes.get(source.id);
-    if (prior !== undefined && prior.strikes + 1 >= STRIKES_TO_KEEP) {
+    if (input.run.strikes.has(source.id)) {
       this.log(
-        `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for, asked alone on two different days, is kept in its source language`,
+        `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for, asked alone twice at least 20 hours apart, is kept in its source language`,
       );
       keepSource([source], source.id, records);
       return { ...records, stopped: false, paid: true };
     }
     this.log(
-      `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for is asked again on another day`,
+      `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for is asked again in 20 hours`,
     );
     records.struck.add(source.id);
     return { ...records, stopped: false, paid: false };
   }
 
   /**
-   * An unusable answer (`afterUnusable`): the canary (`canaryFor`) is asked alone. An unusable
-   * canary fails the run, keeping and striking nothing, so a provider or model failure costs about
-   * 2 calls once it shows, wherever in the run it starts: the unusable one and the canary. A canary that resolved nothing (dropped, or still cut) fails the run too, its
-   * own record kept as any single string's. One that answers is the evidence: the batch is asked
-   * in halves (the canary left out), or the single string asked is judged (`strikeOrKeep`). A
-   * canary that does not fit, or a lease lost during it, stops the run with nothing kept for it.
+   * An unusable answer (`afterUnusable`): the canary (`canaryFor`) is asked alone. A witness or a
+   * probe that comes back unusable fails the run, keeping and striking nothing. A fresh missing
+   * string is no known-good string: when it comes back unusable, one more canary is asked (another
+   * fresh string, or one struck earlier), and when that one answers, the fresh canary is judged
+   * as any string asked alone (`strikeOrKeep`), so one bad fresh canary never fails the run on its
+   * own (F2). A provider or model failure so costs about 3 calls at most once it shows, wherever
+   * in the run it starts: the unusable one and one or two canaries. A canary that resolved
+   * nothing (dropped, or still cut) fails the run too, its own record kept as any single string's.
+   * A canary that answers is the evidence: the batch is asked in halves (the canaries left out),
+   * or the single string asked is judged (`strikeOrKeep`). A canary that does not fit, or a lease
+   * lost during it, stops the run with nothing kept for it.
    */
   private async withCanary(
     input: BatchInput,
@@ -566,55 +573,83 @@ export class TranslationRunner {
       this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
       throw error;
     }
+    const asked = [canary.source.id];
+    const first = await this.askCanary(input, canary, records);
+    let paid = first.paid;
+    if (first.stopped) {
+      // Not the string the run stalled on: the progress rule never keeps a canary (F3).
+      return { ...records, stopped: true, paid };
+    }
+    let failedFresh: TranslationSource | undefined;
+    if (first.unusable !== undefined && canary.tier === 'fresh') {
+      const second = await this.canaryFor(input, batch, canary.source.id);
+      if (second !== undefined) {
+        asked.push(second.source.id);
+        const again = await this.askCanary(input, second, records);
+        paid = paid || again.paid;
+        if (again.stopped) {
+          return { ...records, stopped: true, paid };
+        }
+        failedFresh = canary.source;
+      }
+    }
+    if (!input.run.usableSeen) {
+      this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
+      return { ...records, stopped: true, paid, error };
+    }
+    if (failedFresh !== undefined) {
+      // A fresh canary has no strike: it is struck, no record.
+      this.strikeOrKeep(input, failedFresh, records);
+    }
+    const [only] = batch;
+    if (batch.length === 1 && only !== undefined) {
+      const judged = this.strikeOrKeep(input, only, records);
+      return { ...judged, paid: paid || judged.paid };
+    }
+    const rest = batch.filter((source) => !asked.includes(source.id));
+    const after = await this.inHalves(input, rest, records);
+    return { ...after, paid: paid || after.paid };
+  }
+
+  /** Ask `canary` alone, adding what it brings to `records`. */
+  private async askCanary(
+    input: BatchInput,
+    canary: Canary,
+    records: Records,
+  ): Promise<BatchOutcome> {
+    const probe = canary.tier === 'witness' || canary.tier === 'probe';
     const asked = await this.translateBatch({
       ...input,
       batch: [canary.source],
       fullAnswer: false,
-      canary: canary.probe ? 'probe' : 'missing',
+      canary: probe ? 'probe' : 'missing',
     });
     absorb(records, asked);
-    if (asked.stopped) {
-      // Not the string the run stalled on: the progress rule never keeps a canary (F3).
-      return { ...records, stopped: true, paid: asked.paid };
-    }
-    if (!input.run.usableSeen) {
-      this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
-      return { ...records, stopped: true, paid: asked.paid, error };
-    }
-    const [first] = batch;
-    if (batch.length === 1 && first !== undefined) {
-      const judged = this.strikeOrKeep(input, first, records);
-      return { ...judged, paid: asked.paid || judged.paid };
-    }
-    const rest = batch.filter((source) => source.id !== canary.source.id);
-    const after = await this.inHalves(input, rest, records);
-    return { ...after, paid: asked.paid || after.paid };
+    return asked;
   }
 
   /**
-   * The canary (5.8): once a string of this top-level batch resolved, that string (its witness),
-   * asked again as a probe, so a cascade of bad strings never picks a bad canary. Before that,
-   * picked from the run's seed (`pickCanary`): a missing string of the run with no strike, from
-   * all of them, not only the failing batch's (F2: a batch of bad strings is not its only source
-   * of evidence); when none is left, a probe, a string this language already
-   * has a machine translation of (asked as evidence only, its answer not stored); when there is
-   * none either, a missing string with a strike from an earlier day. Never a string this batch
-   * resolved or struck, nor the single string just asked alone (that would be a second ask). None
-   * at all (a lone missing string in a language with nothing translated): the run fails.
+   * The canary (5.8), from the first tier that has one: 'witness', once a string of this
+   * top-level batch resolved, its witness (the longest resolved so far, F7) asked again as a
+   * probe, so a cascade of bad strings never picks a bad canary; 'probe', a string this language
+   * already has a machine translation of (current hashes, not a kept source text, never another
+   * language's), asked as evidence only, its answer not stored: a known-good string is better
+   * evidence than an unknown missing one; 'fresh', a missing string of the run with no strike,
+   * from all of them, not only the failing batch's (F2: a batch of bad strings is not its only
+   * source of evidence); 'struck', a missing string struck at least STRIKE_SPACING_SECS ago.
+   * Below the witness, picked from the run's seed (`pickCanary`). Never a string this batch
+   * resolved, the single string just asked alone (that would be a second ask), or `except` (a
+   * canary already asked). None at all (a lone missing string in a language with nothing
+   * translated): the run fails.
    */
   private async canaryFor(
     input: BatchInput,
     batch: readonly TranslationSource[],
+    except?: string,
   ): Promise<Canary | undefined> {
     const { run, job } = input;
     if (run.witness !== undefined) {
-      return this.canaryOf(input, [run.witness], true);
-    }
-    const alone = batch.length === 1 ? batch[0]?.id : undefined;
-    const open = run.pool.filter((source) => source.id !== alone && !run.resolved.has(source.id));
-    const fresh = open.filter((source) => !run.strikes.has(source.id));
-    if (fresh.length > 0) {
-      return this.canaryOf(input, fresh, false);
+      return this.canaryOf(input, [run.witness], 'witness');
     }
     const machine = await this.deps.translations.machineTranslated(job.owner, job.lang);
     // A never-sent string is always kept, never a machine translation: no probe.
@@ -622,16 +657,24 @@ export class TranslationRunner {
       .filter(([hash]) => machine.has(hash))
       .map(([hash, text]) => ({ id: hash, text }));
     if (probes.length > 0) {
-      return this.canaryOf(input, probes, true);
+      return this.canaryOf(input, probes, 'probe');
     }
-    return this.canaryOf(input, open, false);
+    const alone = batch.length === 1 ? batch[0]?.id : undefined;
+    const open = run.pool.filter(
+      (source) => source.id !== alone && source.id !== except && !run.resolved.has(source.id),
+    );
+    const fresh = open.filter((source) => !run.strikes.has(source.id));
+    if (fresh.length > 0) {
+      return this.canaryOf(input, fresh, 'fresh');
+    }
+    return this.canaryOf(input, open, 'struck');
   }
 
   /** One string of `pool` by the run's seed, with its call's estimate; none from an empty pool. */
   private canaryOf(
     input: BatchInput,
     pool: readonly TranslationSource[],
-    probe: boolean,
+    tier: CanaryTier,
   ): Canary | undefined {
     const index = this.pickCanary(
       input.run.seed,
@@ -647,7 +690,7 @@ export class TranslationRunner {
       from: input.from,
       to: input.job.lang,
     });
-    return { source, probe, estimate };
+    return { source, tier, estimate };
   }
 
   /**
@@ -707,22 +750,28 @@ interface RunState {
    * and the provider work.
    */
   usableSeen: boolean;
-  /** The first string an answer of this top-level batch resolved: the probe of later canaries. */
+  /**
+   * The longest string (as sent) an answer of this top-level batch resolved, the first of
+   * equals: the probe of later canaries (F7).
+   */
   witness?: TranslationSource;
   /** What this top-level batch resolved so far: never a canary, never asked again. */
   resolved: Set<string>;
-  /** The language's strikes when the batch started, by hash. */
-  strikes: ReadonlyMap<string, TranslationStrike>;
-  /** The run's sendable missing strings without a strike today: the canaries. */
+  /** The language's strikes when the batch started: when each hash was struck, unix seconds. */
+  strikes: ReadonlyMap<string, number>;
+  /** The run's sendable missing strings not struck recently: the fresh and struck canaries. */
   pool: readonly TranslationSource[];
   /** The catalog's strings by hash: the probes are picked from those already translated. */
   strings: ReadonlyMap<string, string>;
 }
 
-/** The canary picked (`canaryFor`) and its call's estimate. */
+/** Where a canary comes from (`canaryFor`), in the order its tiers are tried. */
+type CanaryTier = 'witness' | 'probe' | 'fresh' | 'struck';
+
+/** The canary picked (`canaryFor`), its tier and its call's estimate. */
 interface Canary {
   source: TranslationSource;
-  probe: boolean;
+  tier: CanaryTier;
   estimate: Decimal;
 }
 
@@ -737,7 +786,7 @@ interface Records {
   texts: Map<string, string>;
   /** The strings recorded in their source language (7). */
   kept: Set<string>;
-  /** The strings that came back unusable alone, with evidence, for the first time (5.8). */
+  /** The strings that came back unusable alone, with evidence, with no strike yet (5.8). */
   struck: Set<string>;
 }
 
@@ -746,7 +795,7 @@ interface BatchOutcome extends Records {
   /**
    * A paid call brought progress (the progress rule, 5.8): a translation, or a string kept in its
    * source language because its answer changed a number, was still cut at TRANSLATE_MAX_TOKENS,
-   * was dropped, or came back unusable alone on a second UTC day (`strikeOrKeep`), or because its
+   * was dropped, or came back unusable alone again after its strike (`strikeOrKeep`), or because its
    * full-answer retry (after a paid cut call) is above the run's whole cap. Never-sent strings and
    * strings whose first call is above the run's whole cap are recorded for free, and a strike is
    * no record: they do not count.
@@ -765,6 +814,29 @@ interface BatchOutcome extends Records {
   stalled?: TranslationSource;
   /** A later half's call failed after earlier halves answered: stored first, then the job fails. */
   error?: unknown;
+  /** A canary call came back unusable: `withCanary` decides what follows. */
+  unusable?: TranslationUnusableError;
+}
+
+/** Struck less than STRIKE_SPACING_SECS before `now` (5.8): not asked yet. */
+function struckRecently(struckAt: number | undefined, now: number): boolean {
+  return struckAt !== undefined && now - struckAt < STRIKE_SPACING_SECS;
+}
+
+/** A string's length as sent, numbers masked as placeholders. */
+function sentLength(text: string): number {
+  return maskNumbers(text, 0).text.length;
+}
+
+/** The longest of `sources` as sent, the first of equals; none of none (F7). */
+function longest(sources: readonly TranslationSource[]): TranslationSource | undefined {
+  let best: TranslationSource | undefined;
+  for (const source of sources) {
+    if (best === undefined || sentLength(source.text) > sentLength(best.text)) {
+      best = source;
+    }
+  }
+  return best;
 }
 
 function emptyRecords(): Records {
