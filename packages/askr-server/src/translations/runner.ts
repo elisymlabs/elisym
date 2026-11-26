@@ -63,7 +63,7 @@ export interface TranslationRunnerDeps {
   now?: () => number;
   log?: (message: string) => void;
   /**
-   * Which string is the canary (5.8): an index into `pool`, the texts it is picked from, from the
+   * Which fresh or struck string is the canary (5.8): an index into `pool`, the texts it is picked from, from the
    * run's seed (its job id and start time), taken modulo the pool's size; `canaryIndex` of the
    * pool's size by default (tests: deterministic).
    */
@@ -184,6 +184,9 @@ export class TranslationRunner {
     // whole cap on the call it stopped at and the cascade before it (the progress rule, 5.8).
     let progressed = false;
     const seed = `${job.id}:${this.now()}`;
+    // The language's machine translations (the probes), read once a run and again after a write,
+    // and each canary candidate's estimate.
+    const cache: RunCache = { machine: undefined, estimates: new Map() };
     try {
       for (;;) {
         const catalog = this.deps.catalogFor(job.owner);
@@ -215,6 +218,7 @@ export class TranslationRunner {
             .filter(([, text]) => !neverSent(text))
             .map(([hash, text]) => ({ id: hash, text })),
           strings,
+          cache,
         };
         const outcome = await this.translateBatch({
           job,
@@ -229,6 +233,10 @@ export class TranslationRunner {
           !lease.lost() &&
           outcome.texts.size > 0 &&
           (await this.deps.translations.put(job, holder, outcome.texts, this.now(), outcome.kept));
+        if (wrote) {
+          // What this run wrote may be a probe for its next batch.
+          cache.machine = undefined;
+        }
         const struck =
           !lease.lost() &&
           outcome.struck.size > 0 &&
@@ -298,8 +306,8 @@ export class TranslationRunner {
 
   /**
    * `askBatch`, noting what it resolved, so no later canary or half of the top-level batch asks it
-   * again. A string struck needs no note: a strike needs evidence, and after evidence no canary is
-   * picked, nor is a string asked twice in halves.
+   * again. A string struck is noted when it is struck (`strikeOrKeep`): a fresh canary struck may
+   * sit in a later half of a batch split before it was asked.
    */
   private async translateBatch(input: BatchInput): Promise<BatchOutcome> {
     const outcome = await this.askBatch(input);
@@ -377,11 +385,18 @@ export class TranslationRunner {
     if (capLeft.lessThanOrEqualTo(0)) {
       return { ...records, stopped: true, paid: false, unfit: 'cap', stalled: first };
     }
-    // Before any evidence the model works, an unusable batch asks its canary next (F3).
-    const canary =
-      !run.usableSeen && batch.length > 1 ? await this.canaryFor(input, batch) : undefined;
+    // Before any evidence the model works, an unusable call asks its canary next (F3), a single
+    // string's too, so the room of the cheapest canary it could pick is kept beside it: one that
+    // cannot fit even beside that stops the run at its cap (`stalled`), so the progress rule
+    // applies, rather than paying for it on every run. The canary picked after it is the best one
+    // that fits then (`canaryFor`). A canary call keeps no room for another: its second canary
+    // (`withCanary`) is refused by the cap like any call.
+    const room =
+      !run.usableSeen && input.canary === undefined
+        ? await this.canaryRoom(input, batch)
+        : undefined;
     let unfit: UnfitReason | undefined;
-    if (call.estimate.plus(canary?.estimate ?? 0).greaterThan(capLeft)) {
+    if (call.estimate.plus(room ?? 0).greaterThan(capLeft)) {
       unfit = 'cap';
     } else if (
       !(await this.deps.jobs.reserve(
@@ -451,7 +466,7 @@ export class TranslationRunner {
     }
     if (input.canary === 'probe') {
       // A probe is evidence only (`canaryFor`): nothing of its answer is stored, and one that
-      // resolved nothing fails the run (`withCanary`).
+      // resolved nothing (unusable, dropped or cut) is followed by one more canary (`withCanary`).
       return { ...emptyRecords(), stopped: false, paid: false };
     }
     if (answered !== undefined) {
@@ -469,7 +484,7 @@ export class TranslationRunner {
       }
     }
     if (unusable !== undefined) {
-      return this.afterUnusable(input, batch, unusable, records, canary);
+      return this.afterUnusable(input, batch, unusable, records);
     }
     if (answered !== undefined) {
       if (batch.length > 1) {
@@ -483,6 +498,12 @@ export class TranslationRunner {
       return { ...records, stopped: false, paid: true };
     }
     if (batch.length === 1) {
+      if (input.canary !== undefined) {
+        // A cut canary is no evidence and is not retried at TRANSLATE_MAX_TOKENS: `withCanary`
+        // asks one more canary instead, so a failure still costs 3 calls at most. Nothing is kept
+        // of it: a later run asks it as any missing string, with its retry.
+        return { ...records, stopped: false, paid: false };
+      }
       if (input.fullAnswer !== true && (call.request?.maxTokens ?? 0) < TRANSLATE_MAX_TOKENS) {
         // A retry that does not fit stops the run as any call does (its `unfit` carried up). An
         // unusable retry is an unusable answer to the string asked alone (`afterUnusable`).
@@ -513,13 +534,12 @@ export class TranslationRunner {
     batch: readonly TranslationSource[],
     error: TranslationUnusableError,
     records: Records,
-    canary: Canary | undefined,
   ): Promise<BatchOutcome> {
     input.run.usableSeen = false;
     if (input.canary !== undefined) {
       return { ...records, stopped: false, paid: false, unusable: error };
     }
-    return this.withCanary(input, batch, error, records, canary);
+    return this.withCanary(input, batch, error, records);
   }
 
   /**
@@ -534,6 +554,8 @@ export class TranslationRunner {
     source: TranslationSource,
     records: Records,
   ): BatchOutcome {
+    // Struck or kept, it is not asked again by this top-level batch, as a canary or in a half.
+    input.run.resolved.add(source.id);
     if (input.run.strikes.has(source.id)) {
       this.log(
         `translation ${input.attempt.jobId}: a string whose answer was not in the form asked for, asked alone twice at least 20 hours apart, is kept in its source language`,
@@ -549,16 +571,19 @@ export class TranslationRunner {
   }
 
   /**
-   * An unusable answer (`afterUnusable`): the canary (`canaryFor`) is asked alone. A witness or a
-   * probe that comes back unusable fails the run, keeping and striking nothing. A fresh missing
-   * string is no known-good string: when it comes back unusable, one more canary is asked (another
-   * fresh string, or one struck earlier), and when that one answers, the fresh canary is judged
-   * as any string asked alone (`strikeOrKeep`), so one bad fresh canary never fails the run on its
-   * own (F2). A provider or model failure so costs about 3 calls at most once it shows, wherever
-   * in the run it starts: the unusable one and one or two canaries. A canary that resolved
-   * nothing (dropped, or still cut) fails the run too, its own record kept as any single string's.
-   * A canary that answers is the evidence: the batch is asked in halves (the canaries left out),
-   * or the single string asked is judged (`strikeOrKeep`). A canary that does not fit, or a lease
+   * An unusable answer (`afterUnusable`): the canary (`canaryFor`) is asked alone. Whichever tier
+   * it came from, a canary that brings no evidence (unusable, dropped, or cut: a cut canary is not
+   * retried at TRANSLATE_MAX_TOKENS) is followed by exactly one more canary, picked without it
+   * (the next probe, else a fresh string, else one struck earlier), so no single string, a probe
+   * the provider now refuses or the longest one cut, fails the run on its own. A provider or model
+   * failure so costs 3 calls at most once it shows, wherever in the run it starts: the unusable
+   * one and two canaries. When the second canary answers, only a fresh canary that came back
+   * unusable is judged as any string asked alone (`strikeOrKeep`: struck, it has no strike yet);
+   * a witness or a probe keeps its stored translation and is not struck, a canary struck earlier
+   * waits for a later run, and a dropped canary keeps its record as any single string dropped.
+   * When neither answers, or there is no second, the run fails, keeping and striking nothing. A
+   * canary that answers is the evidence: the batch is asked in halves (the canaries left out), or
+   * the single string asked is judged (`strikeOrKeep`). A canary that does not fit, or a lease
    * lost during it, stops the run with nothing kept for it.
    */
   private async withCanary(
@@ -566,14 +591,13 @@ export class TranslationRunner {
     batch: readonly TranslationSource[],
     error: TranslationUnusableError,
     records: Records,
-    precomputed: Canary | undefined,
   ): Promise<BatchOutcome> {
-    const canary = precomputed ?? (await this.canaryFor(input, batch));
+    const canary = await this.canaryFor(input, batch);
     if (canary === undefined) {
       this.log(`translation ${input.attempt.jobId}: ${NO_USABLE_LOG}`);
       throw error;
     }
-    const asked = [canary.source.id];
+    const asked = new Set([canary.source.id]);
     const first = await this.askCanary(input, canary, records);
     let paid = first.paid;
     if (first.stopped) {
@@ -581,16 +605,18 @@ export class TranslationRunner {
       return { ...records, stopped: true, paid };
     }
     let failedFresh: TranslationSource | undefined;
-    if (first.unusable !== undefined && canary.tier === 'fresh') {
-      const second = await this.canaryFor(input, batch, canary.source.id);
+    if (!input.run.usableSeen) {
+      const second = await this.canaryFor(input, batch, asked);
       if (second !== undefined) {
-        asked.push(second.source.id);
+        asked.add(second.source.id);
         const again = await this.askCanary(input, second, records);
         paid = paid || again.paid;
         if (again.stopped) {
           return { ...records, stopped: true, paid };
         }
-        failedFresh = canary.source;
+        if (first.unusable !== undefined && canary.tier === 'fresh') {
+          failedFresh = canary.source;
+        }
       }
     }
     if (!input.run.usableSeen) {
@@ -606,7 +632,7 @@ export class TranslationRunner {
       const judged = this.strikeOrKeep(input, only, records);
       return { ...judged, paid: paid || judged.paid };
     }
-    const rest = batch.filter((source) => !asked.includes(source.id));
+    const rest = batch.filter((source) => !asked.has(source.id));
     const after = await this.inHalves(input, rest, records);
     return { ...after, paid: paid || after.paid };
   }
@@ -629,60 +655,123 @@ export class TranslationRunner {
   }
 
   /**
-   * The canary (5.8), from the first tier that has one: 'witness', once a string of this
-   * top-level batch resolved, its witness (the longest resolved so far, F7) asked again as a
-   * probe, so a cascade of bad strings never picks a bad canary; 'probe', a string this language
-   * already has a machine translation of (current hashes, not a kept source text, never another
-   * language's), asked as evidence only, its answer not stored: a known-good string is better
-   * evidence than an unknown missing one; 'fresh', a missing string of the run with no strike,
-   * from all of them, not only the failing batch's (F2: a batch of bad strings is not its only
-   * source of evidence); 'struck', a missing string struck at least STRIKE_SPACING_SECS ago.
-   * Below the witness, picked from the run's seed (`pickCanary`). Never a string this batch
-   * resolved, the single string just asked alone (that would be a second ask), or `except` (a
-   * canary already asked). None at all (a lone missing string in a language with nothing
-   * translated): the run fails.
+   * The canary (5.8), from the first tier with one that fits what is left of the run's cap:
+   * 'witness', once a string of this top-level batch resolved, its witness (the longest resolved
+   * so far, F7) asked again as a probe, so a cascade of bad strings never picks a bad canary;
+   * 'probe', a string this language already has a machine translation of (current hashes, not a
+   * kept source text, never another language's), asked as evidence only, its answer not stored: a
+   * known-good string is better evidence than an unknown missing one; the longest that fits as
+   * sent (the first of equals), since the longest best shows long inputs work, shorter ones when
+   * it does not fit; 'fresh', a missing string of the run with no strike, from all of them, not
+   * only the failing batch's (F2: a batch of bad strings is not its only source of evidence);
+   * 'struck', a missing string struck at least STRIKE_SPACING_SECS ago. The fresh and struck ones
+   * are picked from the run's seed (`pickCanary`) among those that fit. Never a string this batch
+   * resolved or struck (but the witness), the single string just asked alone (that would be a
+   * second ask), one of `except` (the canaries already asked), or one whose estimate alone is
+   * above the run's whole cap (it could never be asked). When none fits, the cheapest is returned:
+   * its call stops the run at the cap. None at all (a lone missing string in a language with
+   * nothing translated): the run fails. The room kept for it beforehand is the cheapest one's
+   * (`canaryRoom`), so a call is never unfit for want of a canary room some canary had.
    */
   private async canaryFor(
     input: BatchInput,
     batch: readonly TranslationSource[],
-    except?: string,
+    except: ReadonlySet<string> = new Set(),
   ): Promise<Canary | undefined> {
-    const { run, job } = input;
-    if (run.witness !== undefined) {
-      return this.canaryOf(input, [run.witness], 'witness');
+    const tiers = await this.canaryTiers(input, batch, except);
+    const capLeft = new Decimal(this.deps.model.maxUsd).minus(input.spending.spent);
+    const fits = (source: TranslationSource) =>
+      this.aloneEstimate(input, source).lessThanOrEqualTo(capLeft);
+    for (const { tier, pool } of tiers) {
+      const fitting = pool.filter(fits);
+      // The witness and the probes are tried longest first; the others are picked by the seed.
+      const source =
+        tier === 'fresh' || tier === 'struck' ? this.picked(input, fitting) : fitting[0];
+      if (source !== undefined) {
+        return this.canaryOf(input, source, tier);
+      }
     }
-    const machine = await this.deps.translations.machineTranslated(job.owner, job.lang);
+    // None fits what is left of the cap: the cheapest is asked, and its call stops the run.
+    return this.cheapest(input, tiers);
+  }
+
+  /**
+   * The room kept beside a call before any evidence (F3): the estimate of the cheapest canary
+   * `canaryFor` could pick after it, so a call is unfit for want of canary room only when not
+   * even that one fits beside it; none without a canary.
+   */
+  private async canaryRoom(
+    input: BatchInput,
+    batch: readonly TranslationSource[],
+  ): Promise<Decimal | undefined> {
+    return this.cheapest(input, await this.canaryTiers(input, batch, new Set()))?.estimate;
+  }
+
+  /** The cheapest canary of `tiers`, the first of equals in tier order; none of none. */
+  private cheapest(input: BatchInput, tiers: readonly TierPool[]): Canary | undefined {
+    let best: Canary | undefined;
+    for (const { tier, pool } of tiers) {
+      for (const source of pool) {
+        const estimate = this.aloneEstimate(input, source);
+        if (best === undefined || estimate.lessThan(best.estimate)) {
+          best = { source, tier, estimate };
+        }
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The canary candidates (`canaryFor`), by tier in the order they are tried: the witness; the
+   * probes, longest first as sent (the first of equals); the fresh strings; the struck ones.
+   */
+  private async canaryTiers(
+    input: BatchInput,
+    batch: readonly TranslationSource[],
+    except: ReadonlySet<string>,
+  ): Promise<TierPool[]> {
+    const { run } = input;
+    const tiers: TierPool[] = [];
+    if (run.witness !== undefined && !except.has(run.witness.id)) {
+      tiers.push({ tier: 'witness', pool: [run.witness] });
+    }
+    const machine = await this.machineOf(input);
+    // A canary above the run's whole cap could never be asked: no room is kept for it.
+    const usable = (source: TranslationSource) =>
+      !except.has(source.id) &&
+      !run.resolved.has(source.id) &&
+      this.aloneEstimate(input, source).lessThanOrEqualTo(this.deps.model.maxUsd);
     // A never-sent string is always kept, never a machine translation: no probe.
     const probes = [...run.strings]
       .filter(([hash]) => machine.has(hash))
-      .map(([hash, text]) => ({ id: hash, text }));
-    if (probes.length > 0) {
-      return this.canaryOf(input, probes, 'probe');
-    }
+      .map(([hash, text]) => ({ id: hash, text }))
+      .filter(usable)
+      .sort((left, right) => sentLength(right.text) - sentLength(left.text));
     const alone = batch.length === 1 ? batch[0]?.id : undefined;
-    const open = run.pool.filter(
-      (source) => source.id !== alone && source.id !== except && !run.resolved.has(source.id),
+    const open = run.pool.filter((source) => source.id !== alone && usable(source));
+    tiers.push(
+      { tier: 'probe', pool: probes },
+      { tier: 'fresh', pool: open.filter((source) => !run.strikes.has(source.id)) },
+      { tier: 'struck', pool: open.filter((source) => run.strikes.has(source.id)) },
     );
-    const fresh = open.filter((source) => !run.strikes.has(source.id));
-    if (fresh.length > 0) {
-      return this.canaryOf(input, fresh, 'fresh');
-    }
-    return this.canaryOf(input, open, 'struck');
+    return tiers;
   }
 
-  /** One string of `pool` by the run's seed, with its call's estimate; none from an empty pool. */
-  private canaryOf(
-    input: BatchInput,
-    pool: readonly TranslationSource[],
-    tier: CanaryTier,
-  ): Canary | undefined {
-    const index = this.pickCanary(
-      input.run.seed,
-      pool.map((source) => source.text),
-    );
-    const source = pool[index % pool.length];
-    if (source === undefined) {
-      return undefined;
+  /** The language's machine translations, read once a run and again after the run wrote (5.8). */
+  private async machineOf(input: BatchInput): Promise<ReadonlySet<string>> {
+    const { run, job } = input;
+    if (run.cache.machine === undefined) {
+      run.cache.machine = await this.deps.translations.machineTranslated(job.owner, job.lang);
+    }
+    return run.cache.machine;
+  }
+
+  /** What `source` asked alone can cost at most, worked out once a run. */
+  private aloneEstimate(input: BatchInput, source: TranslationSource): Decimal {
+    const { estimates } = input.run.cache;
+    const known = estimates.get(source.id);
+    if (known !== undefined) {
+      return known;
     }
     const { estimate } = buildTranslationCall({
       price: this.deps.model.price,
@@ -690,7 +779,28 @@ export class TranslationRunner {
       from: input.from,
       to: input.job.lang,
     });
-    return { source, tier, estimate };
+    estimates.set(source.id, estimate);
+    return estimate;
+  }
+
+  /** One string of `pool` by the run's seed (`pickCanary`); none of an empty pool. */
+  private picked(
+    input: BatchInput,
+    pool: readonly TranslationSource[],
+  ): TranslationSource | undefined {
+    if (pool.length === 0) {
+      return undefined;
+    }
+    const index = this.pickCanary(
+      input.run.seed,
+      pool.map((source) => source.text),
+    );
+    return pool[index % pool.length];
+  }
+
+  /** `source` as the canary of `tier`, with its call's estimate. */
+  private canaryOf(input: BatchInput, source: TranslationSource, tier: CanaryTier): Canary {
+    return { source, tier, estimate: this.aloneEstimate(input, source) };
   }
 
   /**
@@ -763,10 +873,26 @@ interface RunState {
   pool: readonly TranslationSource[];
   /** The catalog's strings by hash: the probes are picked from those already translated. */
   strings: ReadonlyMap<string, string>;
+  /** What the run looked up or worked out for its canaries. */
+  cache: RunCache;
+}
+
+/** A run's canary lookups (5.8). */
+interface RunCache {
+  /** The language's machine translations (`machineOf`), cleared when the run writes. */
+  machine: ReadonlySet<string> | undefined;
+  /** Each canary candidate's call estimate asked alone, by hash (`aloneEstimate`). */
+  estimates: Map<string, Decimal>;
 }
 
 /** Where a canary comes from (`canaryFor`), in the order its tiers are tried. */
 type CanaryTier = 'witness' | 'probe' | 'fresh' | 'struck';
+
+/** The candidates of one canary tier (`canaryTiers`). */
+interface TierPool {
+  tier: CanaryTier;
+  pool: readonly TranslationSource[];
+}
 
 /** The canary picked (`canaryFor`), its tier and its call's estimate. */
 interface Canary {
