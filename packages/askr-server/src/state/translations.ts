@@ -153,7 +153,7 @@ export class TranslationDirectory {
    * Move the strike of `hash` to `now`, fenced by the job's lease (5.8): a string struck at least
    * 20 hours ago whose answer a run still could not check is held back another 20 hours, never
    * kept. A strike gone meanwhile (its string translated, the merchant's own text, a prune) stays
-   * gone. False once the lease was lost.
+   * gone. True only when a strike was moved: false once the lease was lost or the strike is gone.
    */
   async refreshStrike(
     job: ClaimedTranslation,
@@ -170,12 +170,13 @@ export class TranslationDirectory {
       if (held.length === 0) {
         return false;
       }
-      await tx.query(
+      const updated = await tx.query(
         `update translation_strikes set last_strike_at = $4
-         where owner = $1 and lang = $2 and content_hash = $3`,
+         where owner = $1 and lang = $2 and content_hash = $3
+         returning 1`,
         [job.owner, job.lang, hash, now],
       );
-      return true;
+      return updated.length > 0;
     });
   }
 
