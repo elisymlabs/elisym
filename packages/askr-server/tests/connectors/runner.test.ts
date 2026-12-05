@@ -332,7 +332,11 @@ describe('verifyOrigin', () => {
         const web = new FakeWeb()
           .route(`${SHOP}/.well-known/askr`, { status: otherStatus })
           .route(`${SHOP}/`, { status, body: '<title>Just a moment...</title>' });
-        const http = new ShopHttp({ fetch: web.deps(), limiter: new ShopRateLimiter(0) });
+        // A 429 is waited for and asked again before it counts as refused: no real waiting here.
+        const http = new ShopHttp({
+          fetch: web.deps(),
+          limiter: new ShopRateLimiter(0, Date.now, noSleep),
+        });
         expect(await verifyOrigin(http, SHOP, keys.owner)).toBe('blocked');
       }
     }
