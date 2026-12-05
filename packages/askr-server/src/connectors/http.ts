@@ -3,6 +3,8 @@ import {
   MAX_RATE_LIMIT_RETRIES,
   MAX_RATE_LIMIT_WAIT_MS,
   MAX_REQUESTS_PER_SYNC,
+  RATE_LIMITED_GAP_MS,
+  RATE_LIMITED_PACE_MS,
   RATE_LIMIT_BASE_WAIT_MS,
 } from './constants';
 import {
@@ -24,6 +26,8 @@ function defaultSleep(ms: number): Promise<void> {
  */
 export class ShopRateLimiter {
   private readonly nextAt = new Map<string, number>();
+  /** Origins that rate-limited a read lately, until when they are read at the slower pace. */
+  private readonly slowUntil = new Map<string, number>();
 
   constructor(
     private readonly gapMs: number = DEFAULT_SHOP_GAP_MS,
@@ -36,7 +40,7 @@ export class ShopRateLimiter {
    * further off is not booked: the caller gives up at once instead of holding
    * a place in a long queue (an owner key proof, K21).
    */
-  async acquire(origin: string, maxWaitMs?: number): Promise<void> {
+  async acquire(origin: string, maxWaitMs?: number, signal?: AbortSignal): Promise<void> {
     const now = this.clock();
     if (this.nextAt.size > MAX_TRACKED_SHOPS) {
       for (const [stored, at] of this.nextAt) {
@@ -44,14 +48,46 @@ export class ShopRateLimiter {
           this.nextAt.delete(stored);
         }
       }
+      for (const [stored, until] of this.slowUntil) {
+        if (until <= now) {
+          this.slowUntil.delete(stored);
+        }
+      }
     }
     const at = Math.max(now, this.nextAt.get(origin) ?? 0);
     if (maxWaitMs !== undefined && at - now > maxWaitMs) {
       throw new ShopBusyError();
     }
-    this.nextAt.set(origin, at + this.gapMs);
+    const slow = (this.slowUntil.get(origin) ?? 0) > now;
+    this.nextAt.set(origin, at + (slow ? Math.max(this.gapMs, RATE_LIMITED_GAP_MS) : this.gapMs));
     if (at > now) {
-      await this.sleep(at - now);
+      await this.wait(at - now, signal);
+    }
+  }
+
+  /** Sleep, ended early by the sync's deadline (`SyncDeadlineError`). */
+  private async wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
+    if (signal === undefined) {
+      await this.sleep(ms);
+      return;
+    }
+    if (signal.aborted) {
+      throw new SyncDeadlineError();
+    }
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => {
+      onAbort = () => resolve();
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([this.sleep(ms), aborted]);
+    } finally {
+      if (onAbort !== undefined) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+    if (signal.aborted) {
+      throw new SyncDeadlineError();
     }
   }
 
@@ -59,8 +95,9 @@ export class ShopRateLimiter {
    * The shop asked to slow down: no request to `origin` from any sync before `waitMs` from now.
    */
   holdOff(origin: string, waitMs: number): void {
-    const until = this.clock() + waitMs;
-    this.nextAt.set(origin, Math.max(this.nextAt.get(origin) ?? 0, until));
+    const now = this.clock();
+    this.nextAt.set(origin, Math.max(this.nextAt.get(origin) ?? 0, now + waitMs));
+    this.slowUntil.set(origin, now + RATE_LIMITED_PACE_MS);
   }
 }
 
@@ -204,7 +241,7 @@ export class ShopHttp {
     if (this.requests > this.maxRequests) {
       throw new RequestBudgetError();
     }
-    await this.limiter.acquire(origin, this.deps.maxSlotWaitMs);
+    await this.limiter.acquire(origin, this.deps.maxSlotWaitMs, this.deps.signal);
   }
 
   async get(url: string, request: GuardedRequest): Promise<GuardedResponse> {
@@ -234,8 +271,11 @@ export class ShopHttp {
         throw error;
       }
       // A shop that says "too many requests" is waited for, and every read of it slows down,
-      // instead of failing the whole sync on its first refusal.
-      const waitMs = retry < MAX_RATE_LIMIT_RETRIES ? rateLimitWait(response, retry) : undefined;
+      // instead of failing the whole sync on its first refusal. A read with a short slot wait
+      // (an owner key proof) only needs the answer: it takes the refusal as it is.
+      const retries = this.deps.maxSlotWaitMs === undefined;
+      const waitMs =
+        retries && retry < MAX_RATE_LIMIT_RETRIES ? rateLimitWait(response, retry) : undefined;
       if (waitMs === undefined) {
         return response;
       }

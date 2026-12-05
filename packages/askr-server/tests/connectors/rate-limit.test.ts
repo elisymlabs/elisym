@@ -1,8 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_RATE_LIMIT_RETRIES } from '../../src/connectors/constants';
-import { ShopHttp, ShopRateLimiter, getJson, rateLimitWait } from '../../src/connectors/http';
+import {
+  MAX_RATE_LIMIT_RETRIES,
+  RATE_LIMITED_GAP_MS,
+  RATE_LIMITED_PACE_MS,
+} from '../../src/connectors/constants';
+import {
+  ShopHttp,
+  ShopRateLimiter,
+  SyncDeadlineError,
+  getJson,
+  rateLimitWait,
+} from '../../src/connectors/http';
 import { fetchShopifyProducts } from '../../src/connectors/shopify';
-import { FakeWeb } from './helpers';
+import { verifyOrigin } from '../../src/connectors/verification';
+import { FakeWeb, storeKeys } from './helpers';
 
 const SHOP = 'https://tea.example';
 const PAGE = `${SHOP}/products.json?limit=250&page=1`;
@@ -100,5 +111,75 @@ describe('a shop that answers "too many requests" (HTTP 429)', () => {
     expect(at({}, 503)).toBeUndefined();
     expect(at({ 'retry-after': '5' }, 500)).toBeUndefined();
     expect(at({ 'retry-after': '5' }, 200)).toBeUndefined();
+  });
+});
+
+describe('rate limits, review round', () => {
+  it('lets an owner key proof take a 429 as it is: blocked at once, no waiting', async () => {
+    const keys = storeKeys();
+    const web = new FakeWeb()
+      .route(`${SHOP}/.well-known/askr`, { status: 429, headers: { 'retry-after': '30' } })
+      .route(`${SHOP}/`, { status: 429, headers: { 'retry-after': '30' } });
+    const { waits, limiter } = clockedLimiter();
+    const http = new ShopHttp({ fetch: web.deps(), limiter, maxSlotWaitMs: 10_000 });
+    expect(await verifyOrigin(http, SHOP, keys.owner)).toBe('blocked');
+    expect(web.requests).toHaveLength(2);
+    expect(waits).toEqual([]);
+  });
+
+  it('ends a hold-off at the sync deadline', async () => {
+    const web = new FakeWeb().route(PAGE, { status: 429, headers: { 'retry-after': '60' } });
+    const deadline = new AbortController();
+    const http = new ShopHttp({
+      fetch: web.deps(),
+      limiter: new ShopRateLimiter(0),
+      signal: deadline.signal,
+    });
+    setTimeout(() => deadline.abort(), 50);
+    const started = Date.now();
+    await expect(getJson(http, PAGE, REQUEST, true)).rejects.toBeInstanceOf(SyncDeadlineError);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('holds off the origin that answered, after a redirect', async () => {
+    const OTHER = 'https://www.tea.example';
+    const web = new FakeWeb()
+      .route(PAGE, {
+        status: 301,
+        headers: { location: `${OTHER}/products.json?limit=250&page=1` },
+      })
+      .route(
+        `${OTHER}/products.json?limit=250&page=1`,
+        limitedThen(1, { status: 429, headers: { 'retry-after': '5' } }),
+      );
+    const { clock, limiter } = clockedLimiter();
+    const http = new ShopHttp({ fetch: web.deps(), limiter });
+    await getJson(http, PAGE, REQUEST, true);
+    const before = clock.now;
+    await limiter.acquire(OTHER);
+    // The answering origin is now on the slower pace.
+    await limiter.acquire(OTHER);
+    expect(clock.now - before).toBeGreaterThanOrEqual(RATE_LIMITED_GAP_MS);
+  });
+
+  it('never shortens a longer hold, and keeps a rate-limited shop on the slower pace for a while', async () => {
+    const { clock, limiter } = clockedLimiter(500);
+    limiter.holdOff(SHOP, 30_000);
+    limiter.holdOff(SHOP, 1_000);
+    const start = clock.now;
+    await limiter.acquire(SHOP);
+    expect(clock.now - start).toBe(30_000);
+    const next = clock.now;
+    await limiter.acquire(SHOP);
+    expect(clock.now - next).toBe(RATE_LIMITED_GAP_MS);
+    clock.now += RATE_LIMITED_PACE_MS;
+    await limiter.acquire(SHOP);
+    const after = clock.now;
+    await limiter.acquire(SHOP);
+    expect(clock.now - after).toBe(500);
+  });
+
+  it('honours a Retry-After of exactly the cap', () => {
+    expect(rateLimitWait({ status: 429, headers: { 'retry-after': '60' } }, 0)).toBe(60_000);
   });
 });

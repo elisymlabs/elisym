@@ -40,6 +40,10 @@ export const MAX_RATE_LIMIT_RETRIES = 4;
 export const RATE_LIMIT_BASE_WAIT_MS = 2_000;
 /** A shop's `Retry-After` is honoured up to this long; a longer one fails the request. */
 export const MAX_RATE_LIMIT_WAIT_MS = 60_000;
+/** After a shop rate-limited a read, its reads are spaced at least this far apart... */
+export const RATE_LIMITED_GAP_MS = 2_000;
+/** ...for this long. */
+export const RATE_LIMITED_PACE_MS = 10 * 60_000;
 
 /** Default gap between two requests to the same shop origin (per-shop rate limit). */
 export const DEFAULT_SHOP_GAP_MS = 500;
