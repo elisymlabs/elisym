@@ -31,6 +31,16 @@ export const PREVIEW_DEADLINE_MS = 2 * 60 * 1000;
 /** Requests one sync may make to a shop, variation reads and redirect hops included. */
 export const MAX_REQUESTS_PER_SYNC = 2_000;
 
+/**
+ * A shop that answers "too many requests" (HTTP 429, or 503 with `Retry-After`) is waited for
+ * and asked again, at most this many times per request; then the sync fails as before.
+ */
+export const MAX_RATE_LIMIT_RETRIES = 4;
+/** The wait after a rate-limited answer without `Retry-After`, doubled per retry. */
+export const RATE_LIMIT_BASE_WAIT_MS = 2_000;
+/** A shop's `Retry-After` is honoured up to this long; a longer one fails the request. */
+export const MAX_RATE_LIMIT_WAIT_MS = 60_000;
+
 /** Default gap between two requests to the same shop origin (per-shop rate limit). */
 export const DEFAULT_SHOP_GAP_MS = 500;
 

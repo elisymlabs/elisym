@@ -1,4 +1,10 @@
-import { DEFAULT_SHOP_GAP_MS, MAX_REQUESTS_PER_SYNC } from './constants';
+import {
+  DEFAULT_SHOP_GAP_MS,
+  MAX_RATE_LIMIT_RETRIES,
+  MAX_RATE_LIMIT_WAIT_MS,
+  MAX_REQUESTS_PER_SYNC,
+  RATE_LIMIT_BASE_WAIT_MS,
+} from './constants';
 import {
   type FetchGuardDeps,
   type GuardedRequest,
@@ -48,6 +54,38 @@ export class ShopRateLimiter {
       await this.sleep(at - now);
     }
   }
+
+  /**
+   * The shop asked to slow down: no request to `origin` from any sync before `waitMs` from now.
+   */
+  holdOff(origin: string, waitMs: number): void {
+    const until = this.clock() + waitMs;
+    this.nextAt.set(origin, Math.max(this.nextAt.get(origin) ?? 0, until));
+  }
+}
+
+/**
+ * How long a rate-limited answer asks to wait, in ms: its `Retry-After` (seconds or an HTTP
+ * date), else `RATE_LIMIT_BASE_WAIT_MS` doubled per retry so far. Undefined when the answer is
+ * no rate limit, or asks for longer than `MAX_RATE_LIMIT_WAIT_MS`.
+ */
+export function rateLimitWait(
+  response: Pick<GuardedResponse, 'status' | 'headers'>,
+  retry: number,
+  now: number = Date.now(),
+): number | undefined {
+  const header = response.headers['retry-after']?.trim();
+  if (response.status !== 429 && !(response.status === 503 && header !== undefined)) {
+    return undefined;
+  }
+  let waitMs = RATE_LIMIT_BASE_WAIT_MS * 2 ** retry;
+  if (header !== undefined && header !== '') {
+    const seconds = /^\d+$/u.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
+    if (Number.isFinite(seconds)) {
+      waitMs = Math.max(0, seconds);
+    }
+  }
+  return waitMs > MAX_RATE_LIMIT_WAIT_MS ? undefined : waitMs;
 }
 
 /** An origin's next slot is further off than the caller would wait. */
@@ -177,20 +215,31 @@ export class ShopHttp {
   }
 
   private async read(url: string, request: GuardedRequest): Promise<GuardedResponse> {
-    await this.take(originOf(url));
-    try {
-      return await guardedFetch(
-        url,
-        {
-          ...request,
-          ...(this.deps.signal ? { signal: this.deps.signal } : {}),
-          beforeRedirect: (next) => this.take(next.origin),
-        },
-        this.deps.fetch,
-      );
-    } catch (error) {
-      this.checkDeadline();
-      throw error;
+    const origin = originOf(url);
+    for (let retry = 0; ; retry += 1) {
+      await this.take(origin);
+      let response: GuardedResponse;
+      try {
+        response = await guardedFetch(
+          url,
+          {
+            ...request,
+            ...(this.deps.signal ? { signal: this.deps.signal } : {}),
+            beforeRedirect: (next) => this.take(next.origin),
+          },
+          this.deps.fetch,
+        );
+      } catch (error) {
+        this.checkDeadline();
+        throw error;
+      }
+      // A shop that says "too many requests" is waited for, and every read of it slows down,
+      // instead of failing the whole sync on its first refusal.
+      const waitMs = retry < MAX_RATE_LIMIT_RETRIES ? rateLimitWait(response, retry) : undefined;
+      if (waitMs === undefined) {
+        return response;
+      }
+      this.limiter.holdOff(originOf(response.url), waitMs);
     }
   }
 }
@@ -226,6 +275,11 @@ export async function getJson(
     accept: 'application/json',
   });
   if (response.status !== 200) {
+    if (response.status === 429) {
+      throw new Error(
+        `The shop is limiting how fast ${new URL(url).host} can be read (HTTP 429): the sync tries again later`,
+      );
+    }
     if (firstOfSource && CLOSED_STATUSES.has(response.status)) {
       throw new SourceClosedError(url, `HTTP ${response.status}`, response.status);
     }
