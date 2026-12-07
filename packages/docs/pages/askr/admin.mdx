@@ -382,7 +382,7 @@ Shown once a connector is set up in Settings.
 
 ### Connector
 
-Imports your products from Shopify, WooCommerce or a Google feed on your plan's schedule. Askr reads only what the shop shows the public: no store token is needed. The page shows the shop, whether syncing is on, the last and next run and what the last run did. A shop behind a bot check that refuses automated readers cannot be read: let the `AskrConnector` user agent through where your host allows it, or use a feed or a CSV file. A shop that keeps answering "too many requests" (HTTP 429), as Shopify can do to automated readers on servers, is reported as such: syncing tries again on its schedule, and a CSV file or a feed imports right away.
+Imports your products from Shopify, WooCommerce or a Google feed on your plan's schedule. Askr reads only what the shop shows the public: no store token is needed. The page shows the shop, whether syncing is on, the last and next run and what the last run did. A shop behind a bot check that refuses automated readers cannot be read: let the `AskrConnector` user agent through where your host allows it, or use a feed or a CSV file. A shop that keeps answering "too many requests" (HTTP 429), as Shopify can do to automated readers on servers, is reported as such: try again later (a store that is already syncing tries again on its schedule), or import right away from a CSV file or a feed.
 
 ### Prove the site is yours
 

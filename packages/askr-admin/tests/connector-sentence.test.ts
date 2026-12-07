@@ -44,7 +44,7 @@ describe('connectorResultSentence', () => {
         message: 'shop.example answered "too many requests" (HTTP 429)',
       }),
     ).toBe(
-      'The shop answered "too many requests" (HTTP 429), so nothing was imported. Some shops, Shopify among them, limit automated readers on servers this way: a synced store tries again on its schedule; to import now, use a CSV file or a product feed.',
+      'The shop answered "too many requests" (HTTP 429), so nothing was imported. Some shops, Shopify among them, limit automated readers on servers this way: try again later (a store that is already syncing tries again on its schedule), or use a CSV file or a product feed to import now.',
     );
     expect(connectorResultSentence({ status: 'error', message: 'boom' })).toBe(
       'The sync failed: boom.',

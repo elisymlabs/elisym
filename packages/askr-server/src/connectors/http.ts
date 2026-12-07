@@ -28,6 +28,8 @@ export class ShopRateLimiter {
   private readonly nextAt = new Map<string, number>();
   /** Origins that rate-limited a read lately, until when they are read at the slower pace. */
   private readonly slowUntil = new Map<string, number>();
+  /** Of those, the ones whose answer was 429 "too many requests" (not a 503), until when. */
+  private readonly tooManyUntil = new Map<string, number>();
 
   constructor(
     private readonly gapMs: number = DEFAULT_SHOP_GAP_MS,
@@ -48,9 +50,11 @@ export class ShopRateLimiter {
           this.nextAt.delete(stored);
         }
       }
-      for (const [stored, until] of this.slowUntil) {
-        if (until <= now) {
-          this.slowUntil.delete(stored);
+      for (const map of [this.slowUntil, this.tooManyUntil]) {
+        for (const [stored, until] of map) {
+          if (until <= now) {
+            map.delete(stored);
+          }
         }
       }
     }
@@ -93,16 +97,20 @@ export class ShopRateLimiter {
 
   /**
    * The shop asked to slow down: no request to `origin` from any sync before `waitMs` from now.
+   * `tooManyRequests` when it said so with 429 (a 503 with `Retry-After` is an outage instead).
    */
-  holdOff(origin: string, waitMs: number): void {
+  holdOff(origin: string, waitMs: number, tooManyRequests = true): void {
     const now = this.clock();
     this.nextAt.set(origin, Math.max(this.nextAt.get(origin) ?? 0, now + waitMs));
     this.slowUntil.set(origin, now + RATE_LIMITED_PACE_MS);
+    if (tooManyRequests) {
+      this.tooManyUntil.set(origin, now + RATE_LIMITED_PACE_MS);
+    }
   }
 
-  /** Whether `origin` rate-limited a read lately (it is read at the slower pace). */
+  /** Whether `origin` answered a read with 429 "too many requests" lately. */
   rateLimited(origin: string): boolean {
-    return (this.slowUntil.get(origin) ?? 0) > this.clock();
+    return (this.tooManyUntil.get(origin) ?? 0) > this.clock();
   }
 }
 
@@ -348,7 +356,7 @@ export class ShopHttp {
         return response;
       }
       // Every later read of the shop keeps the wait it asked for, whether or not this one waits.
-      this.limiter.holdOff(originOf(response.url), waitMs);
+      this.limiter.holdOff(originOf(response.url), waitMs, response.status === 429);
       // A wait longer than the caller waits (a preview), or one that would outlast the deadline,
       // only loses the answer: report it now instead.
       const cap = this.deps.maxRateLimitWaitMs;

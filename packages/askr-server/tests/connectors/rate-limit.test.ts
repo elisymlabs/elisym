@@ -6,6 +6,7 @@ import {
 } from '../../src/connectors/constants';
 import { fetchGoogleFeed } from '../../src/connectors/google-feed';
 import {
+  ShopBusyError,
   ShopHttp,
   ShopRateLimitedError,
   ShopRateLimiter,
@@ -425,5 +426,104 @@ describe('rate limits, review round 2', () => {
       maxRateLimitWaitMs: 10_000,
     });
     await expect(fetchGoogleFeed(http, FEED)).rejects.toBeInstanceOf(ShopRateLimitedError);
+  });
+});
+
+describe('rate limits, review round 3', () => {
+  const html = (body: string) => ({ headers: { 'content-type': 'text/html' }, body });
+  function run(web: FakeWeb, overrides: Partial<ConnectorSyncOptions> = {}) {
+    const keys = storeKeys();
+    return syncConnector({
+      platform: 'shopify',
+      url: SHOP,
+      owner: keys.owner,
+      serverKey: keys.serverKey,
+      client: keys.relay,
+      origins: [SHOP],
+      fetch: web.deps(),
+      limiter: clockedLimiter().limiter,
+      importPolicies: false,
+      currency: 'USD',
+      ...overrides,
+    });
+  }
+  const RATE_LIMITED = {
+    status: 'error',
+    reason: 'rate_limited',
+    message:
+      'tea.example answered "too many requests" (HTTP 429), as some sites do to automated readers',
+  };
+
+  it('keeps a bot check (403) a blocked proof, not a rate limit', async () => {
+    const web = new FakeWeb()
+      .route(`${SHOP}/.well-known/askr`, { status: 403, body: '' })
+      .route(`${SHOP}/`, { status: 403, body: '' });
+    expect(await run(web)).toEqual({
+      status: 'verification_failed',
+      failures: [{ origin: SHOP, reason: 'blocked' }],
+    });
+  });
+
+  it('keeps a 503 with Retry-After an outage in a preview: blocked, never "429"', async () => {
+    const outage = { status: 503, headers: { 'retry-after': '30' }, body: '' };
+    const web = new FakeWeb().route(`${SHOP}/.well-known/askr`, outage).route(`${SHOP}/`, outage);
+    expect(await run(web, { maxRateLimitWaitMs: 10_000 })).toEqual({
+      status: 'verification_failed',
+      failures: [{ origin: SHOP, reason: 'blocked' }],
+    });
+  });
+
+  it('reports a scheduled sync answered 429 on every page, after its retries, as rate_limited', async () => {
+    const limited = { status: 429, headers: { 'retry-after': '1' }, body: '' };
+    const web = new FakeWeb().route(`${SHOP}/.well-known/askr`, limited).route(`${SHOP}/`, limited);
+    expect(await run(web)).toEqual(RATE_LIMITED);
+  });
+
+  it('reports rate_limited when the well-known file answered 429 and the home page is missing', async () => {
+    const web = new FakeWeb()
+      .route(`${SHOP}/.well-known/askr`, { status: 429, body: '' })
+      .route(`${SHOP}/`, { status: 404, body: '' });
+    expect(await run(web)).toEqual(RATE_LIMITED);
+  });
+
+  it('lets a preview wait in an ordinary queue longer than its cap: the cap is for rate limits', async () => {
+    const web = new FakeWeb().route(PAGE, {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ products: [] }),
+    });
+    const { waits, limiter } = clockedLimiter(60_000);
+    await limiter.acquire(SHOP);
+    const http = new ShopHttp({ fetch: web.deps(), limiter, maxRateLimitWaitMs: 10_000 });
+    expect(await getJson(http, PAGE, REQUEST, true)).toEqual({ products: [] });
+    expect(waits).toEqual([60_000]);
+  });
+
+  it('forgets a rate limit after the slower pace ends', () => {
+    const { clock, limiter } = clockedLimiter();
+    limiter.holdOff(SHOP, 1_000);
+    expect(limiter.rateLimited(SHOP)).toBe(true);
+    clock.now += RATE_LIMITED_PACE_MS;
+    expect(limiter.rateLimited(SHOP)).toBe(false);
+    limiter.holdOff(SHOP, 1_000, false);
+    expect(limiter.rateLimited(SHOP)).toBe(false);
+  });
+
+  it('keeps a slot wait cap of its own (a proof): ShopBusyError, whatever the deadline', async () => {
+    const web = new FakeWeb().route(PAGE, html(''));
+    const { clock, waits, limiter } = clockedLimiter(60_000);
+    await limiter.acquire(SHOP);
+    const proof = new ShopHttp({ fetch: web.deps(), limiter, maxSlotWaitMs: 10_000 });
+    await expect(proof.get(PAGE, REQUEST)).rejects.toBeInstanceOf(ShopBusyError);
+    // With both, the nearer bound decides: a deadline before the slot wait cap is the deadline.
+    const both = new ShopHttp({
+      fetch: web.deps(),
+      limiter,
+      maxSlotWaitMs: 90_000,
+      deadlineAt: clock.now + 30_000,
+      clock: () => clock.now,
+    });
+    await expect(both.get(PAGE, REQUEST)).rejects.toBeInstanceOf(SyncDeadlineError);
+    expect(waits).toEqual([]);
+    expect(web.requests).toHaveLength(0);
   });
 });

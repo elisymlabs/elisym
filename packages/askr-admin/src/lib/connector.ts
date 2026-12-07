@@ -1,7 +1,7 @@
 const BOT_CHECK_WAY_OUT =
   'let the AskrConnector user agent through where your host allows it, or import a CSV file or a product feed instead';
 const RATE_LIMIT_WAY_OUT =
-  'a synced store tries again on its schedule; to import now, use a CSV file or a product feed';
+  'try again later (a store that is already syncing tries again on its schedule), or use a CSV file or a product feed to import now';
 /** Statuses a bot check in front of a shop answers with. */
 const REFUSED_STATUSES = new Set([401, 403, 429, 503]);
 
