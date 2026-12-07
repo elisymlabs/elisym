@@ -2,7 +2,7 @@ import type { CatalogAttr, Visibility } from '@elisym/askr';
 import { FEED_TIMEOUT_MS, MAX_FEED_BYTES } from './constants';
 import { htmlToText, inlineText } from './html';
 import type { ShopHttp } from './http';
-import { SourceClosedError } from './http';
+import { ShopRateLimitedError, SourceClosedError } from './http';
 import { type ProductDraft, normalizeAmount } from './listing';
 import { type XmlElement, XmlParseError, parseXml } from './xml';
 
@@ -268,6 +268,9 @@ export async function fetchGoogleFeed(http: ShopHttp, feedUrl: string): Promise<
   });
   if (CLOSED_STATUSES.has(response.status)) {
     throw new SourceClosedError(feedUrl, `HTTP ${response.status}`, response.status);
+  }
+  if (response.status === 429) {
+    throw new ShopRateLimitedError(new URL(feedUrl).host);
   }
   if (response.status !== 200) {
     throw new Error(`HTTP ${response.status} from ${feedUrl}`);

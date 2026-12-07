@@ -4,6 +4,7 @@ import {
   RATE_LIMITED_GAP_MS,
   RATE_LIMITED_PACE_MS,
 } from '../../src/connectors/constants';
+import { fetchGoogleFeed } from '../../src/connectors/google-feed';
 import {
   ShopHttp,
   ShopRateLimitedError,
@@ -12,7 +13,7 @@ import {
   getJson,
   rateLimitWait,
 } from '../../src/connectors/http';
-import { syncConnector } from '../../src/connectors/runner';
+import { type ConnectorSyncOptions, syncConnector } from '../../src/connectors/runner';
 import { fetchShopifyProducts } from '../../src/connectors/shopify';
 import { verifyOrigin } from '../../src/connectors/verification';
 import { FakeWeb, storeKeys } from './helpers';
@@ -83,7 +84,7 @@ describe('a shop that answers "too many requests" (HTTP 429)', () => {
     const failure = getJson(http, PAGE, REQUEST, true);
     await expect(failure).rejects.toBeInstanceOf(ShopRateLimitedError);
     await expect(failure).rejects.toThrow(
-      'tea.example kept answering "too many requests" (HTTP 429): it limits automated readers, and the sync tries again later',
+      'tea.example answered "too many requests" (HTTP 429), as some sites do to automated readers',
     );
     expect(web.requests).toHaveLength(MAX_RATE_LIMIT_RETRIES + 1);
   });
@@ -254,8 +255,175 @@ describe('rate limits that cannot be waited out (a shop refusing automated reade
       status: 'error',
       reason: 'rate_limited',
       message:
-        'tea.example kept answering "too many requests" (HTTP 429): it limits automated readers, and the sync tries again later',
+        'tea.example answered "too many requests" (HTTP 429), as some sites do to automated readers',
     });
     expect(keys.relay.published).toEqual([]);
+  });
+});
+
+describe('rate limits, review round 2', () => {
+  const homeWith = (npub: string) => ({
+    headers: { 'content-type': 'text/html' },
+    body: `<html><head><meta name="askr-verification" content="${npub}"></head></html>`,
+  });
+  const LIMITED = { status: 429, headers: { 'retry-after': '60' }, body: '' };
+  const PRODUCTS_OK = {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ products: [] }),
+  };
+  function sync(web: FakeWeb, overrides: Partial<ConnectorSyncOptions> = {}) {
+    const keys = storeKeys();
+    return {
+      keys,
+      run: (route?: (npub: string) => void) => {
+        route?.(keys.ownerNpub);
+        return syncConnector({
+          platform: 'shopify',
+          url: SHOP,
+          owner: keys.owner,
+          serverKey: keys.serverKey,
+          client: keys.relay,
+          origins: [SHOP],
+          fetch: web.deps(),
+          limiter: new ShopRateLimiter(0),
+          importPolicies: false,
+          currency: 'USD',
+          ...overrides,
+        });
+      },
+    };
+  }
+  const RATE_LIMITED = {
+    status: 'error',
+    reason: 'rate_limited',
+    message:
+      'tea.example answered "too many requests" (HTTP 429), as some sites do to automated readers',
+  };
+
+  it('reports a shop answering 429 on every page as rate_limited, not a failed proof', async () => {
+    const web = new FakeWeb()
+      .route(`${SHOP}/.well-known/askr`, LIMITED)
+      .route(`${SHOP}/`, LIMITED)
+      .route(PAGE, LIMITED);
+    expect(await sync(web, { maxRateLimitWaitMs: 10_000 }).run()).toEqual(RATE_LIMITED);
+  });
+
+  it('does not call the meta tag missing when the home page answered 429', async () => {
+    const web = new FakeWeb().route(`${SHOP}/`, LIMITED).route(PAGE, PRODUCTS_OK);
+    expect(await sync(web, { maxRateLimitWaitMs: 10_000 }).run()).toEqual(RATE_LIMITED);
+  });
+
+  it('still says not_found when the home page was read without the tag after a 429', async () => {
+    // A scheduled sync: the well-known file is refused with 429 until its retries are spent, then
+    // the home page reads, without the tag.
+    const web = new FakeWeb()
+      .route(`${SHOP}/.well-known/askr`, { status: 429, body: '' })
+      .route(`${SHOP}/`, { headers: { 'content-type': 'text/html' }, body: '<html></html>' });
+    const { limiter } = clockedLimiter();
+    expect(await sync(web, { limiter }).run()).toEqual({
+      status: 'verification_failed',
+      failures: [{ origin: SHOP, reason: 'not_found' }],
+    });
+  });
+
+  it('keeps an owner key proof as it was: a 429-hidden home page is not_found or blocked', async () => {
+    const keys = storeKeys();
+    const limiter = new ShopRateLimiter(0);
+    const proof = () => new ShopHttp({ fetch: web.deps(), limiter, maxSlotWaitMs: 10_000 });
+    const web = new FakeWeb().route(`${SHOP}/`, LIMITED);
+    expect(await verifyOrigin(proof(), SHOP, keys.owner)).toBe('not_found');
+  });
+
+  it('a scheduled sync (no cap) waits out a 30 s Retry-After and goes through', async () => {
+    let calls = 0;
+    const { waits, limiter } = clockedLimiter();
+    const web = new FakeWeb();
+    const job = sync(web, { limiter });
+    const result = await job.run((npub) => {
+      web.route(`${SHOP}/`, homeWith(npub)).route(PAGE, () => {
+        calls += 1;
+        return calls === 1
+          ? { status: 429, headers: { 'retry-after': '30' }, body: '' }
+          : PRODUCTS_OK;
+      });
+    });
+    // The read went through after the wait (publishing is not this test's concern).
+    expect(result).not.toMatchObject({ reason: 'rate_limited' });
+    expect(calls).toBe(2);
+    expect(waits).toContain(30_000);
+  });
+
+  it('a sync whose deadline comes before the wait reports rate_limited at once', async () => {
+    const { waits, limiter } = clockedLimiter();
+    const web = new FakeWeb();
+    const job = sync(web, { limiter, deadlineMs: 20_000 });
+    const result = await job.run((npub) => {
+      web
+        .route(`${SHOP}/`, homeWith(npub))
+        .route(PAGE, { status: 429, headers: { 'retry-after': '30' }, body: '' });
+    });
+    expect(result).toEqual(RATE_LIMITED);
+    expect(waits).toEqual([]);
+  });
+
+  it('keeps the hold-off a preview did not wait for, for every later read', async () => {
+    const web = new FakeWeb().route(PAGE, LIMITED);
+    const { clock, limiter } = clockedLimiter();
+    const http = new ShopHttp({ fetch: web.deps(), limiter, maxRateLimitWaitMs: 10_000 });
+    await expect(getJson(http, PAGE, REQUEST, true)).rejects.toBeInstanceOf(ShopRateLimitedError);
+    expect(limiter.rateLimited(SHOP)).toBe(true);
+    const before = clock.now;
+    await limiter.acquire(SHOP);
+    expect(clock.now - before).toBe(60_000);
+  });
+
+  it('does not queue a preview behind a hold-off longer than its cap', async () => {
+    const web = new FakeWeb().route(PAGE, PRODUCTS_OK);
+    const { waits, limiter } = clockedLimiter();
+    limiter.holdOff(SHOP, 60_000);
+    const http = new ShopHttp({ fetch: web.deps(), limiter, maxRateLimitWaitMs: 10_000 });
+    await expect(getJson(http, PAGE, REQUEST, true)).rejects.toBeInstanceOf(ShopRateLimitedError);
+    expect(waits).toEqual([]);
+    expect(web.requests).toHaveLength(0);
+  });
+
+  it('does not book a slot after the deadline: rate_limited behind a hold-off, else the deadline', async () => {
+    const web = new FakeWeb().route(PAGE, PRODUCTS_OK);
+    const held = clockedLimiter();
+    held.limiter.holdOff(SHOP, 60_000);
+    const behindHold = new ShopHttp({
+      fetch: web.deps(),
+      limiter: held.limiter,
+      deadlineAt: held.clock.now + 30_000,
+      clock: () => held.clock.now,
+    });
+    await expect(getJson(behindHold, PAGE, REQUEST, true)).rejects.toBeInstanceOf(
+      ShopRateLimitedError,
+    );
+    expect(held.waits).toEqual([]);
+    const busy = clockedLimiter(60_000);
+    await busy.limiter.acquire(SHOP);
+    const behindQueue = new ShopHttp({
+      fetch: web.deps(),
+      limiter: busy.limiter,
+      deadlineAt: busy.clock.now + 30_000,
+      clock: () => busy.clock.now,
+    });
+    await expect(getJson(behindQueue, PAGE, REQUEST, true)).rejects.toBeInstanceOf(
+      SyncDeadlineError,
+    );
+    expect(busy.waits).toEqual([]);
+    expect(web.requests).toHaveLength(0);
+  });
+
+  it('reports a product feed answering 429 as the rate limit', async () => {
+    const FEED = 'https://feeds.tea.example/products.xml';
+    const web = new FakeWeb().route(FEED, LIMITED);
+    const http = new ShopHttp({
+      fetch: web.deps(),
+      limiter: new ShopRateLimiter(0),
+      maxRateLimitWaitMs: 10_000,
+    });
+    await expect(fetchGoogleFeed(http, FEED)).rejects.toBeInstanceOf(ShopRateLimitedError);
   });
 });

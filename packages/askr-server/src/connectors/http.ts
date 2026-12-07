@@ -99,18 +99,22 @@ export class ShopRateLimiter {
     this.nextAt.set(origin, Math.max(this.nextAt.get(origin) ?? 0, now + waitMs));
     this.slowUntil.set(origin, now + RATE_LIMITED_PACE_MS);
   }
+
+  /** Whether `origin` rate-limited a read lately (it is read at the slower pace). */
+  rateLimited(origin: string): boolean {
+    return (this.slowUntil.get(origin) ?? 0) > this.clock();
+  }
 }
 
 /**
  * How long a rate-limited answer asks to wait, in ms: its `Retry-After` (seconds or an HTTP
  * date), else `RATE_LIMIT_BASE_WAIT_MS` doubled per retry so far. Undefined when the answer is
- * no rate limit, or asks for longer than `maxWaitMs`.
+ * no rate limit, or asks for longer than `MAX_RATE_LIMIT_WAIT_MS`.
  */
 export function rateLimitWait(
   response: Pick<GuardedResponse, 'status' | 'headers'>,
   retry: number,
   now: number = Date.now(),
-  maxWaitMs: number = MAX_RATE_LIMIT_WAIT_MS,
 ): number | undefined {
   const header = response.headers['retry-after']?.trim();
   if (response.status !== 429 && !(response.status === 503 && header !== undefined)) {
@@ -123,7 +127,7 @@ export function rateLimitWait(
       waitMs = Math.max(0, seconds);
     }
   }
-  return waitMs > maxWaitMs ? undefined : waitMs;
+  return waitMs > MAX_RATE_LIMIT_WAIT_MS ? undefined : waitMs;
 }
 
 /** An origin's next slot is further off than the caller would wait. */
@@ -141,12 +145,13 @@ export class RequestBudgetError extends Error {
   }
 }
 
-/** The shop kept answering "too many requests" (HTTP 429) after every wait it was given. */
+/**
+ * The shop answered "too many requests" (HTTP 429) and the read cannot wait it out: its retries
+ * are spent, or the wait asked for is longer than the caller waits or outlasts the deadline.
+ */
 export class ShopRateLimitedError extends Error {
   constructor(readonly host: string) {
-    super(
-      `${host} kept answering "too many requests" (HTTP 429): it limits automated readers, and the sync tries again later`,
-    );
+    super(`${host} answered "too many requests" (HTTP 429), as some sites do to automated readers`);
     this.name = 'ShopRateLimitedError';
   }
 }
@@ -172,7 +177,10 @@ export interface ShopHttpDeps {
    * before it is taken as it is, so the sync reports the refusal instead of running out of time.
    */
   deadlineAt?: number;
-  /** A rate-limited answer asking for longer than this is taken as it is (`MAX_RATE_LIMIT_WAIT_MS`). */
+  /**
+   * A rate-limited answer asking for longer than this is taken as it is (a preview), and a slot
+   * behind a shop's hold-off longer than this is not waited for. Unset: `MAX_RATE_LIMIT_WAIT_MS`.
+   */
   maxRateLimitWaitMs?: number;
   clock?: () => number;
   /**
@@ -221,6 +229,14 @@ export class PageCache {
 /** Pages a PageCache keeps at most. */
 const MAX_CACHED_PAGES = 1_000;
 
+function hostOf(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
+
 function originOf(url: string): string {
   try {
     return new URL(url).origin;
@@ -260,7 +276,39 @@ export class ShopHttp {
     if (this.requests > this.maxRequests) {
       throw new RequestBudgetError();
     }
-    await this.limiter.acquire(origin, this.deps.maxSlotWaitMs, this.deps.signal);
+    // A slot further off than the caller waits is not booked (`maxSlotWaitMs`). Nor is one after
+    // the deadline, or, for a read with a rate-limit cap (a preview), one behind a shop's hold-off
+    // longer than that cap: those end now, as the rate limit or the deadline they are.
+    let maxWaitMs = this.deps.maxSlotWaitMs;
+    let bound: 'slot' | 'deadline' | 'rate_limit' = 'slot';
+    const now = (this.deps.clock ?? Date.now)();
+    if (this.deps.deadlineAt !== undefined) {
+      const left = Math.max(0, this.deps.deadlineAt - now);
+      if (maxWaitMs === undefined || left < maxWaitMs) {
+        maxWaitMs = left;
+        bound = 'deadline';
+      }
+    }
+    const cap = this.deps.maxRateLimitWaitMs;
+    if (
+      cap !== undefined &&
+      this.limiter.rateLimited(origin) &&
+      (maxWaitMs === undefined || cap < maxWaitMs)
+    ) {
+      maxWaitMs = cap;
+      bound = 'rate_limit';
+    }
+    try {
+      await this.limiter.acquire(origin, maxWaitMs, this.deps.signal);
+    } catch (error) {
+      if (!(error instanceof ShopBusyError) || bound === 'slot') {
+        throw error;
+      }
+      if (bound === 'rate_limit' || this.limiter.rateLimited(origin)) {
+        throw new ShopRateLimitedError(hostOf(origin));
+      }
+      throw new SyncDeadlineError();
+    }
   }
 
   async get(url: string, request: GuardedRequest): Promise<GuardedResponse> {
@@ -295,16 +343,19 @@ export class ShopHttp {
       const retries = this.deps.maxSlotWaitMs === undefined;
       const now = (this.deps.clock ?? Date.now)();
       const waitMs =
-        retries && retry < MAX_RATE_LIMIT_RETRIES
-          ? rateLimitWait(response, retry, now, this.deps.maxRateLimitWaitMs)
-          : undefined;
+        retries && retry < MAX_RATE_LIMIT_RETRIES ? rateLimitWait(response, retry, now) : undefined;
       if (waitMs === undefined) {
         return response;
       }
       // Every later read of the shop keeps the wait it asked for, whether or not this one waits.
       this.limiter.holdOff(originOf(response.url), waitMs);
-      // A wait that would outlast the deadline only loses the answer: report it now instead.
-      if (this.deps.deadlineAt !== undefined && now + waitMs >= this.deps.deadlineAt) {
+      // A wait longer than the caller waits (a preview), or one that would outlast the deadline,
+      // only loses the answer: report it now instead.
+      const cap = this.deps.maxRateLimitWaitMs;
+      if (
+        (cap !== undefined && waitMs > cap) ||
+        (this.deps.deadlineAt !== undefined && now + waitMs >= this.deps.deadlineAt)
+      ) {
         return response;
       }
     }

@@ -57,7 +57,7 @@ export function connectorResultSentence(result: unknown): string {
   if (status === 'error') {
     const reason = field(result, 'reason');
     if (reason === 'rate_limited') {
-      return `The shop kept answering "too many requests" (HTTP 429), so nothing was read. Some shops, Shopify among them, limit automated readers on servers this way: ${RATE_LIMIT_WAY_OUT}.`;
+      return `The shop answered "too many requests" (HTTP 429), so nothing was imported. Some shops, Shopify among them, limit automated readers on servers this way: ${RATE_LIMIT_WAY_OUT}.`;
     }
     const failed = `The sync failed: ${String(field(result, 'message') ?? 'unknown error')}.`;
     return reason === 'too_many_products'
