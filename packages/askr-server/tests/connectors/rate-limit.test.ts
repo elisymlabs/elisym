@@ -527,3 +527,26 @@ describe('rate limits, review round 3', () => {
     expect(web.requests).toHaveLength(0);
   });
 });
+
+describe('rate limits, review round 4', () => {
+  it('keeps a 503 outage on the slower pace without calling it a rate limit', async () => {
+    const { clock, limiter } = clockedLimiter(500);
+    limiter.holdOff(SHOP, 0, false);
+    expect(limiter.rateLimited(SHOP)).toBe(false);
+    await limiter.acquire(SHOP);
+    const before = clock.now;
+    await limiter.acquire(SHOP);
+    expect(clock.now - before).toBe(RATE_LIMITED_GAP_MS);
+  });
+
+  it('prunes expired slots and rate-limit marks once many shops are tracked', async () => {
+    const { clock, limiter } = clockedLimiter();
+    for (let index = 0; index <= 10_000; index += 1) {
+      limiter.holdOff(`https://shop${index}.example`, 1_000);
+    }
+    expect(limiter.trackedEntries).toBe(3 * 10_001);
+    clock.now += RATE_LIMITED_PACE_MS;
+    await limiter.acquire('https://fresh.example');
+    expect(limiter.trackedEntries).toBe(1);
+  });
+});

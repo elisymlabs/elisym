@@ -108,6 +108,11 @@ export class ShopRateLimiter {
     }
   }
 
+  /** Entries kept across all origins (slots and rate-limit marks): bounded by the pruning. */
+  get trackedEntries(): number {
+    return this.nextAt.size + this.slowUntil.size + this.tooManyUntil.size;
+  }
+
   /** Whether `origin` answered a read with 429 "too many requests" lately. */
   rateLimited(origin: string): boolean {
     return (this.tooManyUntil.get(origin) ?? 0) > this.clock();
