@@ -1,5 +1,7 @@
 const BOT_CHECK_WAY_OUT =
-  'let the AskrConnector user agent through, or import a CSV file or a product feed instead';
+  'let the AskrConnector user agent through where your host allows it, or import a CSV file or a product feed instead';
+const RATE_LIMIT_WAY_OUT =
+  'try again later (a store that is already syncing tries again on its schedule), or use a CSV file or a product feed to import now';
 /** Statuses a bot check in front of a shop answers with. */
 const REFUSED_STATUSES = new Set([401, 403, 429, 503]);
 
@@ -53,8 +55,12 @@ export function connectorResultSentence(result: unknown): string {
     return `${answered} Check that your products are public.`;
   }
   if (status === 'error') {
+    const reason = field(result, 'reason');
+    if (reason === 'rate_limited') {
+      return `The shop answered "too many requests" (HTTP 429), so nothing was imported. Some shops, Shopify among them, limit automated readers on servers this way: ${RATE_LIMIT_WAY_OUT}.`;
+    }
     const failed = `The sync failed: ${String(field(result, 'message') ?? 'unknown error')}.`;
-    return field(result, 'reason') === 'too_many_products'
+    return reason === 'too_many_products'
       ? `${failed} Move to a larger plan: open Billing.`
       : failed;
   }

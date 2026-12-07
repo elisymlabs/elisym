@@ -2,7 +2,7 @@ import { npubEncode } from 'nostr-tools/nip19';
 import { FETCH_TIMEOUT_MS, MAX_VERIFICATION_BYTES } from './constants';
 import { FetchGuardError } from './fetch-guard';
 import { metaContents } from './html';
-import type { ShopHttp } from './http';
+import { type ShopHttp, ShopRateLimitedError } from './http';
 
 export const VERIFICATION_META_NAME = 'askr-verification';
 export const WELL_KNOWN_PATH = '/.well-known/askr';
@@ -29,7 +29,8 @@ export interface VerificationFailure {
 type PageRead =
   | { kind: 'page'; body: string }
   | { kind: 'missing' }
-  | { kind: 'blocked' }
+  /** Refused; `rateLimited` when the answer was 429 "too many requests". */
+  | { kind: 'blocked'; rateLimited: boolean }
   | { kind: 'failed' };
 
 /** Statuses a bot check or a locked site answers with: the page is there, the reader is refused. */
@@ -50,7 +51,7 @@ async function readOwnPage(http: ShopHttp, origin: string, path: string): Promis
       return { kind: 'missing' };
     }
     if (REFUSED_STATUSES.has(response.status)) {
-      return { kind: 'blocked' };
+      return { kind: 'blocked', rateLimited: response.status === 429 };
     }
     if (response.status !== 200) {
       return { kind: 'missing' };
@@ -89,15 +90,30 @@ export async function verifyOrigin(
   origin: string,
   owner: string,
 ): Promise<VerificationFailureReason | undefined> {
+  return (await checkOrigin(http, origin, owner)).reason;
+}
+
+/**
+ * `verifyOrigin`, also saying whether the proof went unseen because the shop answered "too many
+ * requests": the home page was not read and a page was refused with 429.
+ */
+async function checkOrigin(
+  http: ShopHttp,
+  origin: string,
+  owner: string,
+): Promise<{ reason: VerificationFailureReason | undefined; rateLimited: boolean }> {
   const npub = npubEncode(owner);
   const wellKnown = await readOwnPage(http, origin, WELL_KNOWN_PATH);
   if (wellKnown.kind === 'page' && wellKnownNames(wellKnown.body, npub)) {
-    return undefined;
+    return { reason: undefined, rateLimited: false };
   }
   const home = await readOwnPage(http, origin, '/');
   if (home.kind === 'page' && metaContents(home.body, VERIFICATION_META_NAME).includes(npub)) {
-    return undefined;
+    return { reason: undefined, rateLimited: false };
   }
+  const rateLimited =
+    home.kind !== 'page' &&
+    [home, wellKnown].some((read) => read.kind === 'blocked' && read.rateLimited);
   // Blocked when neither proof could be read and one was refused; a readable page (missing,
   // or without the npub) is still a way in.
   const unread = (read: PageRead) => read.kind === 'blocked' || read.kind === 'failed';
@@ -106,14 +122,18 @@ export async function verifyOrigin(
     unread(home) &&
     unread(wellKnown)
   ) {
-    return 'blocked';
+    return { reason: 'blocked', rateLimited };
   }
-  return wellKnown.kind === 'failed' && home.kind === 'failed' ? 'fetch_failed' : 'not_found';
+  return {
+    reason: wellKnown.kind === 'failed' && home.kind === 'failed' ? 'fetch_failed' : 'not_found',
+    rateLimited,
+  };
 }
 
 /**
  * Verify every origin in `origins`: each must be one of the store's configured
- * `origin`/`link-origin` entries, and each must name the owner.
+ * `origin`/`link-origin` entries, and each must name the owner. A proof the shop kept from view
+ * with "too many requests" is that rate limit (`ShopRateLimitedError`), not a failed proof.
  */
 export async function verifyOrigins(
   http: ShopHttp,
@@ -127,7 +147,10 @@ export async function verifyOrigins(
       failures.push({ origin, reason: 'not_configured' });
       continue;
     }
-    const reason = await verifyOrigin(http, origin, owner);
+    const { reason, rateLimited } = await checkOrigin(http, origin, owner);
+    if (reason !== undefined && rateLimited) {
+      throw new ShopRateLimitedError(new URL(origin).host);
+    }
     if (reason !== undefined) {
       failures.push({ origin, reason });
     }

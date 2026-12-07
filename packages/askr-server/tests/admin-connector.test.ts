@@ -4,6 +4,7 @@ import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import { describe, expect, it } from 'vitest';
 import { createAdminApi } from '../src/admin/api';
 import { KIND_HTTP_AUTH, sha256Hex } from '../src/admin/nip98';
+import { PREVIEW_RATE_LIMIT_WAIT_MS, RATE_LIMITED_PACE_MS } from '../src/connectors/constants';
 import type { FetchGuardDeps } from '../src/connectors/fetch-guard';
 import { ShopRateLimiter } from '../src/connectors/http';
 import { ConnectorService } from '../src/connectors/service';
@@ -46,6 +47,8 @@ async function setup(
     linkOrigins?: string[];
     /** False: this instance's catalog cache lacks the config (it does not lease the store). */
     cached?: boolean;
+    /** The shared per-shop limiter (default one with no gap and real waits). */
+    limiter?: ShopRateLimiter;
   } = {},
 ) {
   const platform = options.platform ?? 'shopify';
@@ -105,7 +108,7 @@ async function setup(
       client: relay,
       configFor: () => (options.cached === false ? undefined : config),
       readConfig: (owner) => readStoreConfig(relayPool, RELAY, owner, NOW),
-      limiter: new ShopRateLimiter(0),
+      limiter: options.limiter ?? new ShopRateLimiter(0),
       fetch: web.deps(),
       pace: 1_000,
     });
@@ -160,6 +163,72 @@ function slowWeb(web: FakeWeb, delayMs: number): FetchGuardDeps {
 }
 
 describe('admin connector setup (7.3, 7.4)', () => {
+  it('waits out a 429 up to the preview cap, and a scheduled sync waits out a longer one', async () => {
+    const clock = { now: 5_000_000 };
+    const waits: number[] = [];
+    const limiter = new ShopRateLimiter(
+      0,
+      () => clock.now,
+      async (ms) => {
+        waits.push(ms);
+        clock.now += ms;
+      },
+    );
+    const { call, web, directory, store, connectors } = await setup({ limiter });
+    const limitedOnce = (retryAfter: string) => {
+      let calls = 0;
+      return () => {
+        calls += 1;
+        return calls === 1
+          ? { status: 429, headers: { 'retry-after': retryAfter }, body: '' }
+          : {
+              headers: { 'content-type': 'application/json' },
+              body: fixture('shopify-products.json'),
+            };
+      };
+    };
+    const PRODUCTS = `${SHOP}/products.json?limit=250&page=1`;
+    web.route(PRODUCTS, limitedOnce(String(PREVIEW_RATE_LIMIT_WAIT_MS / 1_000)));
+    await call('PUT', '/v1/admin/connector', {
+      platform: 'shopify',
+      url: SHOP,
+      importPolicies: false,
+    });
+    const preview = await call('POST', '/v1/admin/connector/preview');
+    expect(preview.body.result.status).toBe('ok');
+    expect(waits).toContain(PREVIEW_RATE_LIMIT_WAIT_MS);
+    // A scheduled sync is not held to the preview's cap: it waits out a 30 s Retry-After.
+    clock.now += RATE_LIMITED_PACE_MS;
+    web.route(PRODUCTS, limitedOnce('30'));
+    const record = await directory.store(store.owner);
+    const connector = await directory.connector(store.owner);
+    if (record === undefined || connector === undefined) {
+      throw new Error('no store or connector');
+    }
+    const synced = await connectors.sync(record, connector, { dryRun: false, maxProducts: 100 });
+    expect(synced.status).toBe('ok');
+    expect(waits).toContain(30_000);
+  });
+
+  it('reports a shop refusing reads with 429 at once in the preview, not as a timeout', async () => {
+    const { call, web, relay } = await setup();
+    web.route(`${SHOP}/products.json?limit=250&page=1`, {
+      status: 429,
+      headers: { 'retry-after': '60' },
+    });
+    await call('PUT', '/v1/admin/connector', {
+      platform: 'shopify',
+      url: SHOP,
+      importPolicies: false,
+    });
+    const started = Date.now();
+    const preview = await call('POST', '/v1/admin/connector/preview');
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(preview.status).toBe(200);
+    expect(preview.body.result).toMatchObject({ status: 'error', reason: 'rate_limited' });
+    expect(relay.published).toEqual([]);
+  });
+
   it('saves the settings, previews the first import without publishing, then enables it', async () => {
     const { call, relay, directory, state, store, connectors } = await setup();
     const saved = await call('PUT', '/v1/admin/connector', {
