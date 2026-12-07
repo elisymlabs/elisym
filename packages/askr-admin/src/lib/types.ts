@@ -223,8 +223,11 @@ export type ConnectorSyncResult =
   | {
       status: 'error';
       message: string;
-      /** Set when the catalog is larger than the plan indexes: `count` products, `max` allowed. */
-      reason?: 'too_many_products';
+      /**
+       * `too_many_products`: the catalog is larger than the plan indexes (`count` products, `max`
+       * allowed). `rate_limited`: the shop kept answering "too many requests" (HTTP 429).
+       */
+      reason?: 'too_many_products' | 'rate_limited';
       count?: number;
       max?: number;
     };

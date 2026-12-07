@@ -160,6 +160,25 @@ function slowWeb(web: FakeWeb, delayMs: number): FetchGuardDeps {
 }
 
 describe('admin connector setup (7.3, 7.4)', () => {
+  it('reports a shop refusing reads with 429 at once in the preview, not as a timeout', async () => {
+    const { call, web, relay } = await setup();
+    web.route(`${SHOP}/products.json?limit=250&page=1`, {
+      status: 429,
+      headers: { 'retry-after': '60' },
+    });
+    await call('PUT', '/v1/admin/connector', {
+      platform: 'shopify',
+      url: SHOP,
+      importPolicies: false,
+    });
+    const started = Date.now();
+    const preview = await call('POST', '/v1/admin/connector/preview');
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(preview.status).toBe(200);
+    expect(preview.body.result).toMatchObject({ status: 'error', reason: 'rate_limited' });
+    expect(relay.published).toEqual([]);
+  });
+
   it('saves the settings, previews the first import without publishing, then enables it', async () => {
     const { call, relay, directory, state, store, connectors } = await setup();
     const saved = await call('PUT', '/v1/admin/connector', {

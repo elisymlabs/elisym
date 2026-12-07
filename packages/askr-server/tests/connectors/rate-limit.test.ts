@@ -6,11 +6,13 @@ import {
 } from '../../src/connectors/constants';
 import {
   ShopHttp,
+  ShopRateLimitedError,
   ShopRateLimiter,
   SyncDeadlineError,
   getJson,
   rateLimitWait,
 } from '../../src/connectors/http';
+import { syncConnector } from '../../src/connectors/runner';
 import { fetchShopifyProducts } from '../../src/connectors/shopify';
 import { verifyOrigin } from '../../src/connectors/verification';
 import { FakeWeb, storeKeys } from './helpers';
@@ -78,8 +80,10 @@ describe('a shop that answers "too many requests" (HTTP 429)', () => {
     });
     const { limiter } = clockedLimiter();
     const http = new ShopHttp({ fetch: web.deps(), limiter });
-    await expect(getJson(http, PAGE, REQUEST, true)).rejects.toThrow(
-      'The shop is limiting how fast tea.example can be read (HTTP 429): the sync tries again later',
+    const failure = getJson(http, PAGE, REQUEST, true);
+    await expect(failure).rejects.toBeInstanceOf(ShopRateLimitedError);
+    await expect(failure).rejects.toThrow(
+      'tea.example kept answering "too many requests" (HTTP 429): it limits automated readers, and the sync tries again later',
     );
     expect(web.requests).toHaveLength(MAX_RATE_LIMIT_RETRIES + 1);
   });
@@ -181,5 +185,77 @@ describe('rate limits, review round', () => {
 
   it('honours a Retry-After of exactly the cap', () => {
     expect(rateLimitWait({ status: 429, headers: { 'retry-after': '60' } }, 0)).toBe(60_000);
+  });
+});
+
+describe('rate limits that cannot be waited out (a shop refusing automated readers)', () => {
+  it('takes at once a 429 asking for longer than the caller waits (a preview)', async () => {
+    const web = new FakeWeb().route(PAGE, { status: 429, headers: { 'retry-after': '60' } });
+    const { waits, limiter } = clockedLimiter();
+    const http = new ShopHttp({ fetch: web.deps(), limiter, maxRateLimitWaitMs: 10_000 });
+    await expect(getJson(http, PAGE, REQUEST, true)).rejects.toBeInstanceOf(ShopRateLimitedError);
+    expect(web.requests).toHaveLength(1);
+    expect(waits).toEqual([]);
+  });
+
+  it('still waits out a short 429 under that cap', async () => {
+    const web = new FakeWeb().route(
+      PAGE,
+      limitedThen(1, { status: 429, headers: { 'retry-after': '10' } }),
+    );
+    const { waits, limiter } = clockedLimiter();
+    const http = new ShopHttp({ fetch: web.deps(), limiter, maxRateLimitWaitMs: 10_000 });
+    expect(await fetchShopifyProducts(http, SHOP)).toEqual({ products: [], malformed: 0 });
+    expect(waits).toEqual([10_000]);
+  });
+
+  it('takes a 429 as it is when its wait would not end before the deadline', async () => {
+    const web = new FakeWeb().route(PAGE, { status: 429, headers: { 'retry-after': '30' } });
+    const { clock, waits, limiter } = clockedLimiter();
+    const at = (deadlineAt: number) =>
+      new ShopHttp({ fetch: web.deps(), limiter, deadlineAt, clock: () => clock.now });
+    await expect(getJson(at(clock.now + 30_000), PAGE, REQUEST, true)).rejects.toBeInstanceOf(
+      ShopRateLimitedError,
+    );
+    expect(waits).toEqual([]);
+    expect(web.requests).toHaveLength(1);
+    // The shop's wait is kept for every later read all the same.
+    const held = clock.now;
+    await limiter.acquire(SHOP);
+    expect(clock.now - held).toBe(30_000);
+    // A deadline one wait further off allows that one wait, then the refusal is reported.
+    const before = web.requests.length;
+    await expect(getJson(at(clock.now + 45_000), PAGE, REQUEST, true)).rejects.toBeInstanceOf(
+      ShopRateLimitedError,
+    );
+    expect(web.requests.length - before).toBe(2);
+  });
+
+  it('ends a sync as rate_limited, with the shop named, not as a deadline', async () => {
+    const keys = storeKeys();
+    const web = new FakeWeb()
+      .route(`${SHOP}/`, {
+        headers: { 'content-type': 'text/html' },
+        body: `<html><head><meta name="askr-verification" content="${keys.ownerNpub}"></head></html>`,
+      })
+      .route(PAGE, { status: 429, headers: { 'retry-after': '60' } });
+    const result = await syncConnector({
+      platform: 'shopify',
+      url: SHOP,
+      owner: keys.owner,
+      serverKey: keys.serverKey,
+      client: keys.relay,
+      origins: [SHOP],
+      fetch: web.deps(),
+      limiter: new ShopRateLimiter(0),
+      maxRateLimitWaitMs: 10_000,
+    });
+    expect(result).toEqual({
+      status: 'error',
+      reason: 'rate_limited',
+      message:
+        'tea.example kept answering "too many requests" (HTTP 429): it limits automated readers, and the sync tries again later',
+    });
+    expect(keys.relay.published).toEqual([]);
   });
 });

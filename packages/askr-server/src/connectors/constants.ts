@@ -44,6 +44,11 @@ export const MAX_RATE_LIMIT_WAIT_MS = 60_000;
 export const RATE_LIMITED_GAP_MS = 2_000;
 /** ...for this long. */
 export const RATE_LIMITED_PACE_MS = 10 * 60_000;
+/**
+ * A preview, which an admin request waits for, waits out a rate-limited answer only this long:
+ * a shop that asks for longer is reported at once instead of running into the preview deadline.
+ */
+export const PREVIEW_RATE_LIMIT_WAIT_MS = 10_000;
 
 /** Default gap between two requests to the same shop origin (per-shop rate limit). */
 export const DEFAULT_SHOP_GAP_MS = 500;

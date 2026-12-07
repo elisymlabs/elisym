@@ -6,6 +6,7 @@ import type { StoreRecord } from '../state/types';
 import {
   MAX_REDIRECTS,
   PREVIEW_DEADLINE_MS,
+  PREVIEW_RATE_LIMIT_WAIT_MS,
   PROOF_PAGE_CACHE_MS,
   PROOF_SLOT_WAIT_MS,
 } from './constants';
@@ -249,9 +250,12 @@ export class ConnectorService {
     });
   }
 
-  private deadline(dryRun: boolean): { deadlineMs?: number } {
+  private deadline(dryRun: boolean): { deadlineMs?: number; maxRateLimitWaitMs?: number } {
     if (dryRun) {
-      return { deadlineMs: this.deps.previewDeadlineMs ?? PREVIEW_DEADLINE_MS };
+      return {
+        deadlineMs: this.deps.previewDeadlineMs ?? PREVIEW_DEADLINE_MS,
+        maxRateLimitWaitMs: PREVIEW_RATE_LIMIT_WAIT_MS,
+      };
     }
     return this.deps.syncDeadlineMs === undefined ? {} : { deadlineMs: this.deps.syncDeadlineMs };
   }

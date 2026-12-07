@@ -28,6 +28,7 @@ export {
   type ShopHttpDeps,
   RequestBudgetError,
   ShopHttp,
+  ShopRateLimitedError,
   ShopRateLimiter,
   SourceClosedError,
   SyncDeadlineError,

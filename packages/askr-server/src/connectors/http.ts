@@ -104,12 +104,13 @@ export class ShopRateLimiter {
 /**
  * How long a rate-limited answer asks to wait, in ms: its `Retry-After` (seconds or an HTTP
  * date), else `RATE_LIMIT_BASE_WAIT_MS` doubled per retry so far. Undefined when the answer is
- * no rate limit, or asks for longer than `MAX_RATE_LIMIT_WAIT_MS`.
+ * no rate limit, or asks for longer than `maxWaitMs`.
  */
 export function rateLimitWait(
   response: Pick<GuardedResponse, 'status' | 'headers'>,
   retry: number,
   now: number = Date.now(),
+  maxWaitMs: number = MAX_RATE_LIMIT_WAIT_MS,
 ): number | undefined {
   const header = response.headers['retry-after']?.trim();
   if (response.status !== 429 && !(response.status === 503 && header !== undefined)) {
@@ -122,7 +123,7 @@ export function rateLimitWait(
       waitMs = Math.max(0, seconds);
     }
   }
-  return waitMs > MAX_RATE_LIMIT_WAIT_MS ? undefined : waitMs;
+  return waitMs > maxWaitMs ? undefined : waitMs;
 }
 
 /** An origin's next slot is further off than the caller would wait. */
@@ -137,6 +138,16 @@ export class RequestBudgetError extends Error {
   constructor() {
     super('Too many requests for one sync');
     this.name = 'RequestBudgetError';
+  }
+}
+
+/** The shop kept answering "too many requests" (HTTP 429) after every wait it was given. */
+export class ShopRateLimitedError extends Error {
+  constructor(readonly host: string) {
+    super(
+      `${host} kept answering "too many requests" (HTTP 429): it limits automated readers, and the sync tries again later`,
+    );
+    this.name = 'ShopRateLimitedError';
   }
 }
 
@@ -156,6 +167,14 @@ export interface ShopHttpDeps {
   signal?: AbortSignal;
   /** Wait at most this long for an origin's slot; a later one fails the request at once. */
   maxSlotWaitMs?: number;
+  /**
+   * When the deadline `signal` fires (epoch ms): a rate-limited answer whose wait would not end
+   * before it is taken as it is, so the sync reports the refusal instead of running out of time.
+   */
+  deadlineAt?: number;
+  /** A rate-limited answer asking for longer than this is taken as it is (`MAX_RATE_LIMIT_WAIT_MS`). */
+  maxRateLimitWaitMs?: number;
+  clock?: () => number;
   /**
    * Pages read lately, shared by every ShopHttp given the same cache: a page
    * read within `ttlMs` is answered from it, with no request and no slot.
@@ -274,12 +293,20 @@ export class ShopHttp {
       // instead of failing the whole sync on its first refusal. A read with a short slot wait
       // (an owner key proof) only needs the answer: it takes the refusal as it is.
       const retries = this.deps.maxSlotWaitMs === undefined;
+      const now = (this.deps.clock ?? Date.now)();
       const waitMs =
-        retries && retry < MAX_RATE_LIMIT_RETRIES ? rateLimitWait(response, retry) : undefined;
+        retries && retry < MAX_RATE_LIMIT_RETRIES
+          ? rateLimitWait(response, retry, now, this.deps.maxRateLimitWaitMs)
+          : undefined;
       if (waitMs === undefined) {
         return response;
       }
+      // Every later read of the shop keeps the wait it asked for, whether or not this one waits.
       this.limiter.holdOff(originOf(response.url), waitMs);
+      // A wait that would outlast the deadline only loses the answer: report it now instead.
+      if (this.deps.deadlineAt !== undefined && now + waitMs >= this.deps.deadlineAt) {
+        return response;
+      }
     }
   }
 }
@@ -316,9 +343,7 @@ export async function getJson(
   });
   if (response.status !== 200) {
     if (response.status === 429) {
-      throw new Error(
-        `The shop is limiting how fast ${new URL(url).host} can be read (HTTP 429): the sync tries again later`,
-      );
+      throw new ShopRateLimitedError(new URL(url).host);
     }
     if (firstOfSource && CLOSED_STATUSES.has(response.status)) {
       throw new SourceClosedError(url, `HTTP ${response.status}`, response.status);
