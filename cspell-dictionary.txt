@@ -12,6 +12,7 @@ bech
 behaviour
 bigserial
 Birdeye
+bitpont
 blockhash
 blockhashes
 bundler

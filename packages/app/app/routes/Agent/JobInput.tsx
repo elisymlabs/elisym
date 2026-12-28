@@ -14,6 +14,7 @@ import { formatBytes } from '~/lib/fileResult';
 import { BuyErrorNote } from './BuyErrorNote';
 import { CapabilityDropdown } from './CapabilityDropdown';
 import { OnchainPromiseNote } from './OnchainPromiseNote';
+import { SolFundingHelp } from './SolFundingHelp';
 import { SolIcon } from './SolIcon';
 import type { BuyState } from './types';
 import { useJobGating } from './useJobGating';
@@ -386,6 +387,9 @@ function JobInputInner({
           )}
         </div>
       </div>
+      {buyMode === 'per-job' && !sessionEnvelopeTooLarge && (
+        <SolFundingHelp funding={gate.solFunding} />
+      )}
       {gate.paysOffSolana && (
         // Always visible, not only on hover: the tooltip beside the button is
         // `hidden sm:inline-block` and the button is `disabled`, so on a phone
