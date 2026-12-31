@@ -31,6 +31,22 @@ export function SolFundingHelp({ funding }: { funding: JobGate['solFunding'] }) 
         >
           Bridge Polygon USDC to SOL
         </a>
+        <a
+          href="https://www.bitpont.com/bridge/base/usdc/solana/sol/#bridgeTicket"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline"
+        >
+          Bridge Base USDC to SOL
+        </a>
+        <a
+          href="https://www.bitpont.com/bridge/evm-56/usdc/solana/sol/#bridgeTicket"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline"
+        >
+          Bridge Binance-Peg USDC from BNB Smart Chain to SOL
+        </a>
       </div>
     </details>
   );

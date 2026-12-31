@@ -67,11 +67,13 @@ describe('optional SOL funding for per-job purchases', () => {
     state.balance = 100000n;
     const html = render();
     expect(html).toContain('https://www.bitpont.com/swap/usdc/sol/#swap-workspace');
-    expect(html.match(/rel="noopener noreferrer"/g)).toHaveLength(2);
+    expect(html.match(/rel="noopener noreferrer"/g)).toHaveLength(4);
     expect(html).not.toMatch(/buyer|private job|provider/);
     expect([...html.matchAll(/href="([^"]+)"/g)].map((match) => match[1])).toEqual([
       'https://www.bitpont.com/swap/usdc/sol/#swap-workspace',
       'https://www.bitpont.com/bridge/polygon/usdc/solana/sol/#bridgeTicket',
+      'https://www.bitpont.com/bridge/base/usdc/solana/sol/#bridgeTicket',
+      'https://www.bitpont.com/bridge/evm-56/usdc/solana/sol/#bridgeTicket',
     ]);
     state.balance = 105000n;
     expect(render()).toBe('');
