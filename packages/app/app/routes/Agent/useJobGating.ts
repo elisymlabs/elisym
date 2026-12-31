@@ -1,4 +1,4 @@
-import { LIMITS, utf8ByteLength, type CapabilityCard } from '@elisym/sdk';
+import { LIMITS, NATIVE_SOL, utf8ByteLength, type CapabilityCard } from '@elisym/sdk';
 import { useWallet } from '@solana/wallet-adapter-react';
 import { useElisymClient } from '~/hooks/useElisymClient';
 import { useIdentity } from '~/hooks/useIdentity';
@@ -30,6 +30,7 @@ interface Args {
 export interface JobGate {
   isDisabled: boolean;
   tip: string | null;
+  solFunding: 'bridge' | 'swap-or-bridge' | null;
   /** The card is priced on a chain this app cannot pay yet: nothing here clears it. */
   paysOffSolana: boolean;
   isFree: boolean;
@@ -164,6 +165,7 @@ export function useJobGating({
     !affordability.ok;
 
   let tip: string | null = null;
+  let solFunding: JobGate['solFunding'] = null;
   if (!buying) {
     // First, because it is the one gate nothing on this screen can clear:
     // connecting a wallet, waiting for the agent or shortening the input
@@ -186,12 +188,24 @@ export function useJobGating({
       tip = selfPayment.tooltip;
     } else if (!affordability.ok) {
       tip = affordability.tooltip;
+      // Only a SOL-priced job. Spending a token needed for an SPL purchase
+      // could leave the buyer short again. A local swap also needs SOL for gas.
+      if (
+        !isOwn &&
+        paymentAsset === NATIVE_SOL &&
+        card.payment?.network === 'mainnet' &&
+        SOLANA_CLUSTER === 'mainnet' &&
+        solLamports !== null
+      ) {
+        solFunding = solLamports > BigInt(gasFeeLamports) ? 'swap-or-bridge' : 'bridge';
+      }
     }
   }
 
   return {
     isDisabled,
     tip,
+    solFunding,
     paysOffSolana,
     isFree,
     isStatic,
