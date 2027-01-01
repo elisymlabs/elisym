@@ -69,10 +69,12 @@ RUN bun install --frozen-lockfile && bun run build --filter=@elisym/askr-server.
 FROM ${BUN_IMAGE} AS runtime
 WORKDIR /app
 
+# Connectors read shops through curl (src/connectors/curl-transport.ts), with the system CAs.
+
 # tini as PID 1: `docker stop` reaches the server's SIGTERM handler, which
 # gives its leases up before exiting.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends tini \
+  && apt-get install -y --no-install-recommends tini curl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json bun.lock turbo.json ./
