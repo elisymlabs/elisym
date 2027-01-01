@@ -188,7 +188,7 @@ describe('worker config readers with config delegation (askr-shopify 1.3, 9.1)',
     expect(ungranted === undefined ? false : isOwnerSigned(ungranted.config)).toBe(true);
   });
 
-  it("a delegate's config naming another catalog key gets no products from it", () => {
+  it("a delegate's config naming another catalog key gets no products from it: the owner catalog stays", () => {
     const store = syntheticStore();
     const other = syntheticStore();
     const delegateSecret = generateSecretKey();
@@ -198,7 +198,11 @@ describe('worker config readers with config delegation (askr-shopify 1.3, 9.1)',
       grant(store, getPublicKey(delegateSecret), NOW - 90),
       delegateConfig(store, delegateSecret, NOW - 10, { catalogKey: other.catalogKey }),
     ];
-    expect(buildStoreCatalog(events, store.owner, store.assistantSecret, NOW)?.items.size).toBe(0);
+    const items = [
+      ...(buildStoreCatalog(events, store.owner, store.assistantSecret, NOW)?.items.values() ?? []),
+    ];
+    expect(items.length).toBe(2);
+    expect(items.every((item) => item.author === store.catalogKey)).toBe(true);
   });
 
   it('config-read: one REQ without a delegate, a second for active delegates; revocation reverts', async () => {

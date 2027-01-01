@@ -1,7 +1,14 @@
+import {
+  KIND_CATALOG_AUTH,
+  buildProductEvent,
+  buildStoreAuthEvent,
+  buildStoreProfileEvent,
+} from '@elisym/commerce';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_RELAYS } from '../../src/buyer/constants';
-import { isPageOrigin, isSnapshotStale, loadOffer } from '../../src/buyer/offer';
-import { MemoryRelays, NOW, USDC_DEVNET_CAIP19, makeShop } from './fixtures';
+import { isPageOrigin, isSnapshotStale, loadOffer, loadOfferForAgent } from '../../src/buyer/offer';
+import type { RelayClient } from '../../src/buyer/relay-client';
+import { D, MemoryRelays, NOW, T0, USDC_DEVNET_CAIP19, makeShop, nostrKey, sign } from './fixtures';
 
 const PAGE = 'https://merchant.example';
 
@@ -226,5 +233,79 @@ describe('page origin and snapshot age', () => {
   it('treats a snapshot older than two minutes as stale', () => {
     expect(isSnapshotStale(NOW - 120, NOW)).toBe(false);
     expect(isSnapshotStale(NOW - 121, NOW)).toBe(true);
+  });
+});
+
+describe('loadOffer - a store that sells the owner catalog', () => {
+  function catalogShop() {
+    const shop = makeShop();
+    const catalogKey = nostrKey();
+    const events = [
+      ...shop.events,
+      sign(
+        buildStoreProfileEvent({
+          name: 'Shop',
+          ownerPubkey: shop.owner.pubkey,
+          catalog: true,
+          createdAt: T0 + 1,
+        }),
+        shop.store,
+      ),
+      sign(
+        buildStoreAuthEvent({
+          storePubkey: catalogKey.pubkey,
+          mode: 'hosted',
+          kind: KIND_CATALOG_AUTH,
+          createdAt: T0,
+        }),
+        shop.owner,
+      ),
+      sign(
+        buildProductEvent({
+          d: D,
+          title: 'Agents 101, edited in Askr',
+          price: { amount: '39', currency: 'USD' },
+          createdAt: T0 + 10,
+        }),
+        catalogKey,
+      ),
+    ];
+    return { shop, catalogKey, events };
+  }
+
+  it("names the order item after the pointer's store, whoever wrote the listing", async () => {
+    const { shop, catalogKey, events } = catalogShop();
+    const loaded = await loadOfferForAgent(shop.naddr, {
+      client: new MemoryRelays(events),
+      families: ['solana'],
+      now: NOW,
+    });
+    if (!loaded.ok) {
+      throw new Error(loaded.message);
+    }
+    expect(loaded.productAddress).toBe(`30402:${shop.store.pubkey}:${D}`);
+    expect(loaded.offer.listing.author).toBe(catalogKey.pubkey);
+    expect(loaded.payouts[0]?.amount).toBe(39_000_000n);
+  });
+
+  it('refuses as relay_unavailable with a client that reports no EOSE', async () => {
+    const { shop, events } = catalogShop();
+    const client = new MemoryRelays(events);
+    client.eoseRelays = ['wss://relay.damus.io'];
+    const loaded = await loadOfferForAgent(shop.naddr, { client, families: ['solana'], now: NOW });
+    expect(loaded.ok ? undefined : loaded.refusal).toBe('relay_unavailable');
+    // A client with no `queryEose` (an older one, a test double) fails closed too.
+    const bare: RelayClient = {
+      query: (relays, filters, options) => client.query(relays, filters, options),
+      publish: (relays, event) => client.publish(relays, event),
+      subscribe: (relays, filter, onEvent) => client.subscribe(relays, filter, onEvent),
+      close: () => undefined,
+    };
+    const fromBare = await loadOfferForAgent(shop.naddr, {
+      client: bare,
+      families: ['solana'],
+      now: NOW,
+    });
+    expect(fromBare.ok ? undefined : fromBare.refusal).toBe('relay_unavailable');
   });
 });

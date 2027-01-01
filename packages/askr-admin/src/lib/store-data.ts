@@ -2,27 +2,40 @@ import {
   D_TAG_RE,
   type CatalogItem,
   type CatalogItemInput,
+  type CatalogQuery,
   KIND_CATALOG_AUTH,
   KIND_POLICY,
+  type OwnerCatalogItems,
+  type OwnerCatalogRead,
+  type PendingForeignVersion,
   type Policy,
   type StoreConfig,
+  authorityFollowUpFilters,
   configCandidates,
   delegateConfigFilters,
+  ownerAuthorityFilters,
+  ownerCatalogItems,
   parseCatalogItem,
   parsePolicy,
   readCatalogAuthority,
   readConfigDelegates,
+  readOwnerCatalog,
   storeConfigFilters,
 } from '@elisym/askr';
 import {
+  type CatalogWriters,
   KIND_DELETION,
   KIND_PRODUCT,
-  KIND_STORE_AUTH,
   MAX_FUTURE_SKEW_SECS,
+  type OwnerListing,
+  catalogWriters,
   newestDeletion,
+  ownerCatalog,
+  tagValues,
 } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { verifyEvent } from 'nostr-tools/pure';
+import type { CatalogRead } from './catalog-writer';
 import { type PayCoreStoreAuth, payCoreStoresOf } from './paycore';
 import type { RelayReader } from './relay';
 
@@ -153,20 +166,43 @@ export interface AuthorityRead {
   newestAt: Map<string, number>;
   /** The PayCore store keys the owner signed a 30490 for, newest first (C7). */
   stores: PayCoreStoreAuth[];
+  /**
+   * The keys that write the owner catalog now (active 30497 and 30490 keys),
+   * or the refusal when the owner authorizes more than a reader reads.
+   */
+  writers: CatalogWriters;
+  /**
+   * The owner's authorizations, payout list, their deletions and the store
+   * profiles, as read: what `assertNotRevoked` checks a new 30497 against (D10).
+   */
+  events: NostrEvent[];
 }
 
-/** The owner's authorizations, signature checked (the shared reader does not check signatures). */
+/** `reader`'s reads, one filter at a time, as one query; only signature-checked events. */
+function catalogQueryOf(reader: RelayReader): CatalogQuery {
+  return async (filters) => {
+    const events: NostrEvent[] = [];
+    for (const filter of filters) {
+      events.push(...(await reader.query(filter)));
+    }
+    return events.filter((event) => verifyEvent(event));
+  };
+}
+
+/**
+ * The owner's authorizations, signature checked (the shared reader does not
+ * check signatures). Their deletions are read by chunked `#a`, never by an
+ * unfiltered kind 5 read a page cap could cut.
+ */
 export async function readAuthority(
   reader: RelayReader,
   owner: string,
   now: number = nowSecs(),
 ): Promise<AuthorityRead> {
-  const events = (
-    await reader.query({
-      kinds: [KIND_CATALOG_AUTH, KIND_STORE_AUTH, KIND_DELETION],
-      authors: [owner],
-    })
-  ).filter((event) => verifyEvent(event));
+  const query = catalogQueryOf(reader);
+  const ownerEvents = await query(ownerAuthorityFilters(owner));
+  const followUps = authorityFollowUpFilters(ownerEvents, owner);
+  const events = [...ownerEvents, ...(followUps.length === 0 ? [] : await query(followUps))];
   const newestAt = new Map<string, number>();
   for (const event of newestByD(events, KIND_CATALOG_AUTH, owner, now)) {
     const key = dOf(event);
@@ -178,7 +214,201 @@ export async function readAuthority(
     keys: readCatalogAuthority(events, owner, now),
     newestAt,
     stores: payCoreStoresOf(events, owner, now),
+    writers: catalogWriters(events, owner, now),
+    events,
   };
+}
+
+/**
+ * The owner catalog as the assistant and the widget read it (owner catalog,
+ * P1): per `d`, the newest version across every key the owner authorizes to
+ * write, payable through its selling store. `preferredStore` is the config's
+ * `catalogKey` (D1).
+ */
+export async function readOwnerCatalogItems(
+  reader: RelayReader,
+  owner: string,
+  now: number = nowSecs(),
+  preferredStore?: string,
+): Promise<OwnerCatalogItems> {
+  const read = await readOwnerCatalog(catalogQueryOf(reader), owner, { now });
+  if (!read.ok) {
+    return read;
+  }
+  return ownerCatalogItems(read.events, owner, now, preferredStore);
+}
+
+/** The owner catalog's events, read whole (authority, payout list, profiles, listings, deletions). */
+export function readOwnerCatalogEvents(
+  reader: RelayReader,
+  owner: string,
+  now: number = nowSecs(),
+): Promise<OwnerCatalogRead> {
+  return readOwnerCatalog(catalogQueryOf(reader), owner, { now });
+}
+
+/** The writers' refusal as the merchant reads it. */
+export function tooManyWritersMessage(count: number): string {
+  return `You authorize ${count} keys to write your catalog, more than a reader reads, so none of your products show. Revoke the ones you no longer use in Advanced.`;
+}
+
+/**
+ * The products tab's catalog (owner catalog, P4): every product the owner
+ * catalog has a version of, whichever writer wrote it, hidden ones included
+ * (marked `hidden`) so they can be shown again. Saving any of them publishes it
+ * as the server K, which then becomes the catalog's version.
+ */
+export interface OwnerProducts extends CatalogRead {
+  /** Products another writer's version shows: never removed by the server K's ID. */
+  foreign: string[];
+  /** The writer whose version each foreign product shows. */
+  authors: Map<string, string>;
+  /** Keys with an active 30490: PayCore stores. */
+  storeKeys: ReadonlySet<string>;
+  /**
+   * Products the server K has its own version of while another writer's shows
+   * (edited in PayCore, say): K's connector no longer updates them (D6).
+   */
+  overridden: string[];
+  /**
+   * Per product, another writer's events dated beyond the clock skew: once real
+   * time reaches one, it replaces the product's version ("a pending version by <key> dated <t> will replace this").
+   */
+  pending: Map<string, PendingForeignVersion[]>;
+}
+
+function ownerProductOf(listing: OwnerListing, now: number): CatalogItemInput | undefined {
+  if (listing.status === 'listed') {
+    const item = parseCatalogItem(listing.event, { now });
+    return item === undefined ? undefined : inputOfListing(item);
+  }
+  if (listing.reason !== 'hidden') {
+    return undefined;
+  }
+  const readable = {
+    ...listing.event,
+    tags: listing.event.tags.map((tag) =>
+      tag[0] === 'visibility' ? ['visibility', 'on-sale'] : tag,
+    ),
+  };
+  const item = parseCatalogItem(readable, { now });
+  return item === undefined ? undefined : inputOfListing(item, true);
+}
+
+/** Other writers' versions and tombstones of each `d` dated beyond the clock skew. */
+export function pendingForeignOf(
+  events: readonly NostrEvent[],
+  writers: ReadonlySet<string>,
+  serverKey: string,
+  now: number,
+): Map<string, PendingForeignVersion[]> {
+  const horizon = now + MAX_FUTURE_SKEW_SECS;
+  const pending = new Map<string, PendingForeignVersion[]>();
+  const note = (entry: PendingForeignVersion) => {
+    pending.set(entry.d, [...(pending.get(entry.d) ?? []), entry]);
+  };
+  for (const event of events) {
+    if (
+      event.pubkey === serverKey ||
+      !writers.has(event.pubkey) ||
+      event.created_at <= horizon ||
+      !verifyEvent(event)
+    ) {
+      continue;
+    }
+    if (event.kind === KIND_PRODUCT) {
+      const d = dOf(event);
+      if (d !== undefined) {
+        note({ d, key: event.pubkey, createdAt: event.created_at, kind: 'version' });
+      }
+    } else if (event.kind === KIND_DELETION) {
+      const prefix = `${KIND_PRODUCT}:${event.pubkey}:`;
+      for (const address of tagValues(event.tags, 'a')) {
+        if (address.startsWith(prefix)) {
+          note({
+            d: address.slice(prefix.length),
+            key: event.pubkey,
+            createdAt: event.created_at,
+            kind: 'deletion',
+          });
+        }
+      }
+    }
+  }
+  return pending;
+}
+
+/** {@link readOwnerProducts} from events already read. */
+export function ownerProductsOf(
+  events: readonly NostrEvent[],
+  writers: Extract<CatalogWriters, { ok: true }>,
+  serverKey: string,
+  now: number,
+): OwnerProducts {
+  const words = ownerCatalog(events, writers.writers, now);
+  const listings: CatalogItemInput[] = [];
+  const foreign: string[] = [];
+  const authors = new Map<string, string>();
+  for (const [d, word] of words) {
+    const input = ownerProductOf(word, now);
+    if (input === undefined) {
+      continue;
+    }
+    listings.push(input);
+    if (word.author !== serverKey) {
+      foreign.push(d);
+      authors.set(d, word.author);
+    }
+  }
+  // The server K's own product IDs, while its word is the catalog's (or no word counts yet):
+  // one another writer's version shows is never removed by K's ID (D6).
+  const ownIds = writers.writers.has(serverKey) ? listedIdsOf(events, serverKey, now) : [];
+  const ids = ownIds.filter((d) => {
+    const word = words.get(d);
+    return word === undefined || word.author === serverKey;
+  });
+  const others = new Set(foreign);
+  return {
+    listings,
+    ids,
+    foreign,
+    authors,
+    storeKeys: writers.storeKeys,
+    overridden: ownIds.filter((d) => others.has(d)),
+    pending: pendingForeignOf(events, writers.writers, serverKey, now),
+  };
+}
+
+/**
+ * The owner catalog as the products tab edits it (P4): see {@link OwnerProducts}.
+ * More writers than a reader reads fails: nothing is shown or changed until some are revoked.
+ */
+export async function readOwnerProducts(
+  reader: RelayReader,
+  owner: string,
+  serverKey: string,
+  now: number = nowSecs(),
+): Promise<OwnerProducts> {
+  const read = await readOwnerCatalogEvents(reader, owner, now);
+  if (!read.ok) {
+    throw new Error(tooManyWritersMessage(read.count));
+  }
+  return ownerProductsOf(read.events, read.writers, serverKey, now);
+}
+
+/**
+ * How many products in `currency` the owner catalog shows shoppers now, as
+ * the assistant counts them against the plan (hidden, deleted and other
+ * currencies left out); none when the owner authorizes too many writers.
+ */
+export async function countOwnerListed(
+  reader: RelayReader,
+  owner: string,
+  currency: string,
+  now: number = nowSecs(),
+): Promise<number> {
+  const catalog = await readOwnerCatalogItems(reader, owner, now);
+  return catalog.ok ? catalog.items.filter((item) => item.price.currency === currency).length : 0;
 }
 
 function isHidden(event: NostrEvent): boolean {
@@ -223,7 +453,7 @@ function listingsOf(events: readonly NostrEvent[], key: string, now: number): Ca
             ),
           }
         : event;
-      const item = parseCatalogItem(readable, { now, catalogKey: key });
+      const item = parseCatalogItem(readable, { now });
       return item === undefined ? [] : [inputOfListing(item, hidden)];
     });
 }
@@ -258,8 +488,9 @@ function listedIdsOf(events: readonly NostrEvent[], key: string, now: number): s
 }
 
 /**
- * How many products in `currency` a catalog key shows shoppers now (hidden and
- * deleted ones left out), read as the assistant reads them, from the Askr relay.
+ * How many products in `currency` one catalog key shows shoppers now (hidden
+ * and deleted ones left out). The assistant counts the whole owner catalog
+ * against the plan: see {@link countOwnerListed}.
  */
 export async function countListed(
   reader: RelayReader,
@@ -274,7 +505,7 @@ export async function countListed(
       return false;
     }
     // Only the store's currency counts against the plan: the assistant leaves the rest out.
-    return parseCatalogItem(event, { now, catalogKey: key })?.price.currency === currency;
+    return parseCatalogItem(event, { now })?.price.currency === currency;
   }).length;
 }
 

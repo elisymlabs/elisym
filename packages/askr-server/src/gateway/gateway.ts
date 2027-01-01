@@ -66,10 +66,11 @@ export interface GatewayDeps {
   /** An active store read in full that has nothing to serve (no config, or one naming another assistant). */
   isUnservable: (owner: string) => boolean;
   /**
-   * Whether an address is a listing in the store's cached catalog: only those
-   * clicks are counted, so the counter cannot be grown with made-up addresses.
+   * The canonical address of a listing in the store's cached catalog that a
+   * click names, or undefined: only those clicks are counted, under the
+   * catalog's own address, so the counter cannot be grown with made-up ones.
    */
-  isListed: (owner: string, address: string) => boolean;
+  listedAddress: (owner: string, address: string) => string | undefined;
   /** The widget this server serves; absent means none is served here. */
   widget?: WidgetSource;
   now?: () => number;
@@ -280,8 +281,9 @@ export function createGateway(deps: GatewayDeps): (input: GatewayRequest) => Pro
     if (check === 'invalid' || address === undefined) {
       return json({ error: 'forbidden' }, 403, origin);
     }
-    if (deps.isListed(owner, parsed.data.address)) {
-      await deps.state.countClick(owner, parsed.data.address, parsed.data.kind ?? 'link', now());
+    const listed = deps.listedAddress(owner, parsed.data.address);
+    if (listed !== undefined) {
+      await deps.state.countClick(owner, listed, parsed.data.kind ?? 'link', now());
     }
     return new Response(null, {
       status: 204,

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { KIND_PAYTO, KIND_STORE_AUTH } from '@elisym/commerce';
+import { KIND_DELETION, KIND_PAYTO, KIND_STORE_AUTH, storeAuthAddress } from '@elisym/commerce';
 import { verifyWebhook } from '@elisym/commerce/webhook';
 import { newest } from '@merchant-node/checks';
 import { OFFER_RELAYS } from '@merchant-node/constants';
@@ -80,6 +80,7 @@ const FULL_CONFIG: PaycoreConfig = {
   operator: 'paycore.example',
   requiredRelay: RELAY,
   storeMoves: false,
+  catalog: false,
   ...CONFIG,
 };
 
@@ -638,6 +639,54 @@ describe('import (step 17)', () => {
       "the owner's newest authorization of this store key is revoked: the store cannot take orders",
     );
     expect(await storeCount(db)).toBe(0);
+  });
+
+  it("is refused when the owner deleted the store's authorization, or its authorizations could not be read (D10)", async () => {
+    const db = await freshDb();
+    await withTier(db);
+    const home = await selfHostHome();
+    const options = { home: home.dir, tier: TIER, nodeStopped: true };
+    // A NIP-09 deletion of the 30490's address: the newest 30490 alone still reads active.
+    const deletion = finalizeEvent(
+      {
+        kind: KIND_DELETION,
+        created_at: NOW,
+        tags: [['a', storeAuthAddress(home.owner.pubkey, home.store.pubkey)]],
+        content: '',
+      },
+      home.owner.secretKey,
+    );
+    const read: string[] = [];
+    expect(
+      await refusal(
+        importStore(
+          options,
+          importDeps(db, home, {
+            readAuthority: async (owner) => {
+              read.push(owner);
+              return { ok: true, events: [deletion] };
+            },
+          }),
+        ),
+      ),
+    ).toMatch(/^The owner revoked /);
+    expect(read).toEqual([home.owner.pubkey]);
+    expect(
+      await refusal(
+        importStore(
+          options,
+          importDeps(db, home, {
+            readAuthority: async () => ({ ok: false, problem: 'not read in full' }),
+          }),
+        ),
+      ),
+    ).toBe('not read in full');
+    expect(await storeCount(db)).toBe(0);
+    await importStore(
+      options,
+      importDeps(db, home, { readAuthority: async () => ({ ok: true, events: [] }) }),
+    );
+    expect(await storeCount(db)).toBe(1);
   });
 
   it('is refused on inbox relays outside the allowlist, and on a webhook off port 443', async () => {

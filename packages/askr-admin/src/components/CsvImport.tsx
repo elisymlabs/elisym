@@ -40,6 +40,11 @@ interface Props {
   replaceHint?: string;
   /** Told when this panel mounts and unmounts: an import it started reports here only then. */
   onMounted?: (mounted: boolean) => void;
+  /**
+   * Products another writer's version shows (edited in PayCore): Replace all leaves them, as
+   * the server key removes only its own; a row of the file with their ID saves it as Askr's.
+   */
+  foreignIds?: ReadonlyMap<string, string>;
 }
 
 type Phase =
@@ -58,13 +63,14 @@ function productCount(count: number): string {
   return `${count} product${count === 1 ? '' : 's'}`;
 }
 
-/** Products of `current` the file does not hold: a replace removes them. */
+/** Products of `current` the file does not hold: a replace removes them, except foreign ones. */
 function removedBy(
   current: readonly CatalogItemInput[],
   items: readonly CatalogItemInput[],
+  foreign: ReadonlyMap<string, string> | undefined,
 ): number {
   const kept = new Set(items.map((item) => item.d));
-  return current.filter((item) => !kept.has(item.d)).length;
+  return current.filter((item) => !kept.has(item.d) && foreign?.has(item.d) !== true).length;
 }
 
 /** A CSV file read in the browser, every row checked before anything is published. */
@@ -79,6 +85,7 @@ export function CsvImport({
   pending,
   replaceHint,
   onMounted,
+  foreignIds,
 }: Props) {
   const [result, setResult] = useState<CsvResult>();
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
@@ -169,7 +176,7 @@ export function CsvImport({
   const startReplace = async (items: CatalogItemInput[]) => {
     setError('');
     if (prepareReplace === undefined) {
-      setPhase({ kind: 'confirming', hidden: removedBy(current, items) });
+      setPhase({ kind: 'confirming', hidden: removedBy(current, items, foreignIds) });
       return;
     }
     const pause = new Pause();
@@ -287,6 +294,9 @@ export function CsvImport({
                 <span>
                   Replace all products? {phase.hidden} product{phase.hidden === 1 ? '' : 's'} not in
                   this file will be removed from the chat.
+                  {foreignIds === undefined || foreignIds.size === 0
+                    ? ''
+                    : ` Products edited in PayCore stay: Replace all removes only the ones Askr publishes.`}
                   {result.errors.length > 0
                     ? ` ${result.errors.length} row${result.errors.length === 1 ? '' : 's'} with problems ${result.errors.length === 1 ? 'is' : 'are'} left out.`
                     : ''}

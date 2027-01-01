@@ -1,20 +1,35 @@
+import { createHash } from 'node:crypto';
+import { authorityCandidates, catalogWriters, productAddress } from '@elisym/commerce';
 import type { Eip1193Client } from '@elisym/pay-core/evm';
 import { type Rpc, type SolanaRpcApi, createSolanaRpc } from '@solana/kit';
 import { type EventTemplate, finalizeEvent } from 'nostr-tools/pure';
+import { type ForeignReprice, applyOwnerCatalog } from './catalog-terms';
 import { type MerchantConfig, hasSolanaRail } from './config';
-import { CATCH_UP_INTERVAL_MS, SOLANA_MEDIUMS, WEBHOOK_TICK_MS } from './constants';
+import {
+  CATCH_UP_INTERVAL_MS,
+  OFFER_RELAYS,
+  SOLANA_MEDIUMS,
+  WEBHOOK_DEADLINE_SECS,
+  WEBHOOK_TICK_MS,
+} from './constants';
 import { deliverOrder, publishSelfCopy } from './deliver';
 import { type Eip3009Context, storeMediums } from './eip3009';
 import type { TreasuryRefresh } from './fee';
 import { storeIdentity } from './intake';
-import type { LedgerState, WebhookOutbox } from './ledger';
-import { InboxListener, type ListenerPool } from './listener';
+import { type LedgerState, type WebhookOutbox, catalogLedger } from './ledger';
+import { CatalogListener, InboxListener, type ListenerPool } from './listener';
 import { type Product, intakeProductIds } from './products';
 import type { PublishPool } from './publish';
 import { MerchantRuntime } from './runtime';
 import { SelfCopies } from './self-copies';
 import { tempoContextFor } from './tempo';
-import { type FetchLike, WebhookSender, type WebhookTarget } from './webhook';
+import { type FetchLike, WebhookSender, type WebhookTarget, foreignRepriceBody } from './webhook';
+
+/** How often `watchedSince` is moved on while the catalog gate is live (and saved). */
+export const WATCHED_SINCE_EVERY_MS = 60_000;
+
+/** Sent or failed catalog webhooks are dropped from the ledger this long after their deadline. */
+const CATALOG_WEBHOOK_KEEP_SECS = WEBHOOK_DEADLINE_SECS;
 
 /** The default Solana RPC when the config names none. */
 const DEFAULT_SOLANA_RPC_URL = 'https://api.devnet.solana.com';
@@ -70,6 +85,28 @@ export interface StoreNodeDeps {
    * inbox relays (a wrap there is never skipped on a restart).
    */
   extraListenRelays?: readonly string[];
+  /**
+   * The owner key buyers anchor this store on (during a hosted owner move, the
+   * former owner until the switch): the catalog watcher reads that owner's
+   * catalog and records its terms (P3). Without it no watcher runs.
+   */
+  ownerPubkey?: string;
+  /**
+   * The store sells the owner catalog (`config.catalog`, D11). Off: the watcher
+   * reads the store's own listings only, as buyers then do.
+   */
+  catalogEnabled?: boolean;
+  /** Where the catalog is watched (default: every offer relay). */
+  catalogRelays?: readonly string[];
+  /** Products refused under case folding (D7): their terms are never recorded. */
+  refusedDs?: ReadonlySet<string>;
+  /** Told of every foreign reprice worth reporting (D2): a host raises its operator alert here. */
+  onForeignReprice?: (reprices: readonly ForeignReprice[]) => void;
+  /**
+   * The pool the catalog watcher subscribes with (default: `pool`): a host whose
+   * store pool talks to inbox relays only passes a public, unauthenticated one.
+   */
+  catalogPool?: ListenerPool;
   /** `RuntimeDeps.quietSweepSaveSecs`: a host whose saves rewrite the whole ledger skips quiet sweeps' saves. */
   quietSweepSaveSecs?: number;
   /**
@@ -113,6 +150,7 @@ export async function startStoreNode(deps: StoreNodeDeps): Promise<StoreNode> {
   const webhookOrigin =
     deps.webhook === undefined ? undefined : new URL(deps.webhook.target.url).origin;
   let stopped = false;
+  let catalogListener: CatalogListener | undefined;
   const timeouts = new Set<ReturnType<typeof setTimeout>>();
   const intervals = new Set<ReturnType<typeof setInterval>>();
 
@@ -178,7 +216,16 @@ export async function startStoreNode(deps: StoreNodeDeps): Promise<StoreNode> {
     log,
     later,
   });
-  const store = storeIdentity(storePubkey, intakeProductIds(deps.products), mediums);
+  const store = storeIdentity(
+    storePubkey,
+    [
+      ...intakeProductIds(deps.products),
+      // Every owner-catalog `d` the store recorded terms for (stopped kept for history).
+      ...new Set(state.terms.map((period) => period.terms.d)),
+      ...Object.keys(state.catalog?.watched ?? {}),
+    ],
+    mediums,
+  );
   const runtime = new MerchantRuntime({
     state,
     store,
@@ -278,6 +325,15 @@ export async function startStoreNode(deps: StoreNodeDeps): Promise<StoreNode> {
     startWebhooks({ ...deps, save }, deps.webhook, store, enqueue, every);
     log(`webhook to ${webhookOrigin} (order.paid)`);
   }
+  catalogListener =
+    deps.ownerPubkey === undefined
+      ? undefined
+      : startCatalogWatcher(
+          { ...deps, ownerPubkey: deps.ownerPubkey, save },
+          store.productAddresses,
+          enqueue,
+          every,
+        );
 
   return {
     runtime,
@@ -295,6 +351,7 @@ export async function startStoreNode(deps: StoreNodeDeps): Promise<StoreNode> {
     }
     stopped = true;
     listener.close();
+    catalogListener?.close();
     for (const handle of timeouts) {
       clearTimeout(handle);
     }
@@ -352,4 +409,158 @@ function startWebhooks(
   };
   tick();
   every(WEBHOOK_TICK_MS, tick);
+}
+
+/** The id of a `catalog.foreign_reprice` event: the same for every send of one reprice. */
+function repriceEventId(storePubkey: string, address: string, version: string): string {
+  return createHash('sha256')
+    .update(`catalog.foreign_reprice:${storePubkey}:${address}:${version}`, 'utf8')
+    .digest('hex');
+}
+
+/**
+ * Watch the owner catalog (P3) and keep the store's terms in step with it: a
+ * recompute on every change the relays send, once the gate's relay set is
+ * read through, and on a timer at the next moment the catalog changes by the
+ * clock alone. `watchedSince` moves on (and is saved) while the gate is live.
+ */
+function startCatalogWatcher(
+  deps: StoreNodeDeps & { ownerPubkey: string; save: () => Promise<void> },
+  liveAddresses: Set<string>,
+  enqueue: (task: () => Promise<void>) => void,
+  every: (ms: number, task: () => void) => void,
+): CatalogListener {
+  const { state, storePubkey, log, now, ownerPubkey } = deps;
+  const ledger = catalogLedger(state);
+  const watchedSince = ledger.watchedSince ?? state.resumeAt ?? now();
+  // `liveAddresses` is the intake's set: a `d` the catalog brings in becomes orderable here.
+  const optedIn = deps.config.webhook?.events?.includes('catalog.foreign_reprice') === true;
+  let queued = false;
+  let cancelWake: (() => void) | undefined;
+  const listener: CatalogListener = new CatalogListener({
+    pool: deps.catalogPool ?? deps.pool,
+    relays: deps.catalogRelays ?? OFFER_RELAYS,
+    owner: ownerPubkey,
+    storedFloor: watchedSince,
+    log,
+    now,
+    onChange: () => request(),
+  });
+  const request = () => {
+    if (queued) {
+      return;
+    }
+    queued = true;
+    enqueue(async () => {
+      queued = false;
+      await recompute();
+    });
+  };
+  const recompute = async () => {
+    if (!listener.gateLive()) {
+      return;
+    }
+    const at = now();
+    const events = listener.all();
+    const writers = catalogWriters(events, ownerPubkey, at);
+    // A new writer set reopens the subscriptions: recomputed once they are read through again.
+    if (
+      listener.watch(authorityCandidates(events, ownerPubkey), writers.ok ? writers.writers : [])
+    ) {
+      return;
+    }
+    ledger.watchedSince = at;
+    const result = applyOwnerCatalog({
+      state,
+      owner: ownerPubkey,
+      storePubkey,
+      events,
+      firstSeen: (id) => listener.firstSeen(id),
+      watchedSince,
+      catalogEnabled: deps.catalogEnabled === true,
+      ...(deps.refusedDs === undefined ? {} : { refused: deps.refusedDs }),
+      now: at,
+    });
+    for (const d of result.ds) {
+      liveAddresses.add(productAddress({ storePubkey, d }));
+    }
+    for (const warning of result.warnings) {
+      log(`warning: ${warning}`);
+    }
+    for (const d of result.changed) {
+      log(`catalog: the terms of ${d} follow its current version`);
+    }
+    if (result.reprices.length > 0) {
+      deps.onForeignReprice?.(result.reprices);
+    }
+    for (const reprice of result.reprices) {
+      log(
+        `warning: ${reprice.author} repriced ${reprice.d} from ${reprice.fromUsd} to ${reprice.toUsd} USD (${reprice.reason === 'large_change' ? 'a large change' : 'many reprices within an hour'}): every catalog key sets PayCore prices`,
+      );
+      if (optedIn) {
+        const version = state.catalog?.watched[reprice.d]?.id ?? String(at);
+        const eventId = repriceEventId(storePubkey, reprice.address, version);
+        const webhooks = (ledger.webhooks ??= []);
+        if (!webhooks.some((queuedHook) => queuedHook.entry.eventId === eventId)) {
+          webhooks.push({
+            name: 'catalog.foreign_reprice',
+            label: reprice.address,
+            entry: {
+              state: 'pending',
+              eventId,
+              createdAt: at,
+              deadline: at + WEBHOOK_DEADLINE_SECS,
+              attempts: 0,
+              nextAt: at,
+            },
+            body: foreignRepriceBody({
+              eventId,
+              storePubkey,
+              address: reprice.address,
+              author: reprice.author,
+              fromUsd: reprice.fromUsd,
+              toUsd: reprice.toUsd,
+              ...(reprice.changeBps === undefined ? {} : { changeBps: reprice.changeBps }),
+              reason: reprice.reason,
+              at,
+            }),
+          });
+        }
+      }
+    }
+    if (ledger.webhooks !== undefined) {
+      ledger.webhooks = ledger.webhooks.filter(
+        (hook) =>
+          hook.entry.state === 'pending' || hook.entry.deadline + CATALOG_WEBHOOK_KEEP_SECS > at,
+      );
+    }
+    cancelWake?.();
+    cancelWake = undefined;
+    if (result.nextWake !== undefined) {
+      const wakeAt = result.nextWake;
+      let cancelled = false;
+      cancelWake = () => {
+        cancelled = true;
+      };
+      listener.schedule(
+        () => {
+          if (!cancelled) {
+            request();
+          }
+        },
+        Math.max(0, (wakeAt - now()) * 1000 + 1000),
+      );
+    }
+    await deps.save();
+  };
+  every(WATCHED_SINCE_EVERY_MS, () => {
+    enqueue(async () => {
+      if (listener.gateLive()) {
+        ledger.watchedSince = now();
+        await deps.save();
+      }
+    });
+  });
+  listener.watch([], []);
+  return listener;
 }

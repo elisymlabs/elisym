@@ -1047,8 +1047,13 @@ describe('worker catalogs (5.1, 2.4)', () => {
       buildStoreAuthEvent({ storePubkey: store.catalogKey, mode: 'hosted', createdAt: NOW - 100 }),
       store.ownerSecret,
     );
+    // The owner's 10133: the coins a payable listing is paid in (owner catalog).
+    const payto = finalizeEvent(
+      { kind: 10133, created_at: NOW - 100, tags: [['accept', DEVNET_USDC]], content: '' },
+      store.ownerSecret,
+    );
     const setup = await harness({
-      stores: [{ ...store, events: [...store.events, paid, storeAuth] }],
+      stores: [{ ...store, events: [...store.events, paid, storeAuth, payto] }],
     });
     await setup.worker.catalogsSettled();
     expect(setup.worker.catalogs.get(store.owner)?.items.get('paid')?.payable?.network).toBe(
@@ -1063,6 +1068,44 @@ describe('worker catalogs (5.1, 2.4)', () => {
       () => setup.worker.catalogs.get(store.owner)?.items.get('paid')?.payable === undefined,
     );
     expect(setup.worker.catalogs.get(store.owner)?.items.has('paid')).toBe(true);
+  });
+});
+
+describe('worker catalogs over the owner catalog', () => {
+  it("a PayCore store's newer version arriving on the live REQ replaces the catalog key's, and a later tombstone removes it", async () => {
+    const store = syntheticStore();
+    const storeSecret = generateSecretKey();
+    const storeKey = getPublicKey(storeSecret);
+    const storeAuth = finalizeEvent(
+      buildStoreAuthEvent({ storePubkey: storeKey, mode: 'self-host', createdAt: NOW - 100 }),
+      store.ownerSecret,
+    );
+    const setup = await harness({
+      stores: [{ ...store, events: [...store.events, storeAuth] }],
+    });
+    await setup.worker.catalogsSettled();
+    expect(setup.worker.catalogs.get(store.owner)?.items.get('jacket-wool')?.author).toBe(
+      store.catalogKey,
+    );
+    setup.pool.relay(RELAY).accept(listing(storeSecret, 'jacket-wool', NOW - 10));
+    await waitUntil(
+      () => setup.worker.catalogs.get(store.owner)?.items.get('jacket-wool')?.author === storeKey,
+    );
+    setup.pool.relay(RELAY).accept(
+      finalizeEvent(
+        {
+          kind: 5,
+          created_at: NOW - 5,
+          tags: [['a', `30402:${storeKey}:jacket-wool`]],
+          content: '',
+        },
+        storeSecret,
+      ),
+    );
+    await waitUntil(
+      () => setup.worker.catalogs.get(store.owner)?.items.has('jacket-wool') === false,
+    );
+    expect(setup.worker.catalogs.get(store.owner)?.items.has('jacket-rain')).toBe(true);
   });
 });
 
@@ -1234,7 +1277,7 @@ describe('worker review round 2', () => {
     ).toBeGreaterThanOrEqual(1);
   });
 
-  it('a catalog key the owner authorized only with a 30490 gives the store no products', async () => {
+  it('a key the owner authorized only with a 30490 writes the owner catalog: its products, read from the Askr relay only', async () => {
     const store = syntheticStore();
     const storeAuth = finalizeEvent(
       buildStoreAuthEvent({
@@ -1256,7 +1299,7 @@ describe('worker review round 2', () => {
       },
     });
     await setup.worker.catalogsSettled();
-    expect(setup.worker.catalogs.get(store.owner)?.items.size).toBe(0);
+    expect(setup.worker.catalogs.get(store.owner)?.items.size).toBe(2);
     expect(setup.pool.relays.get('wss://nos.lol')?.requests).toEqual([]);
   });
 

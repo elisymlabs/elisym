@@ -2,7 +2,12 @@ import { KIND_PAYTO, KIND_STORE_AUTH } from '@elisym/commerce';
 import { emptyLedger } from '@merchant-node/ledger';
 import { finalizeEvent } from 'nostr-tools/pure';
 import { describe, expect, it } from 'vitest';
-import { ADMIN_PREFIX, NEW_STORES_PER_IP_PER_HOUR, createAdminApi } from '../src/admin/api';
+import {
+  ADMIN_PREFIX,
+  type AdminDeps,
+  NEW_STORES_PER_IP_PER_HOUR,
+  createAdminApi,
+} from '../src/admin/api';
 import {
   type AdminRequest,
   type RequestKind,
@@ -52,6 +57,8 @@ function harness(
   options: {
     waitResult?: (owner: string, id: string) => Promise<AdminRequest | undefined>;
     newestOnRelays?: number;
+    ownerAuthority?: AdminDeps['ownerAuthority'];
+    ownerCatalog?: AdminDeps['ownerCatalog'];
   } = {},
 ) {
   const directory = directoryFor(db);
@@ -63,6 +70,8 @@ function harness(
     now: () => NOW,
     waitResult: async (owner, id) => options.waitResult?.(owner, id),
     newestOnRelays: async () => options.newestOnRelays,
+    ...(options.ownerAuthority === undefined ? {} : { ownerAuthority: options.ownerAuthority }),
+    ...(options.ownerCatalog === undefined ? {} : { ownerCatalog: options.ownerCatalog }),
   });
   const call = async (secret: Uint8Array, input: Call) => {
     const body = input.body === undefined ? undefined : JSON.stringify(input.body);
@@ -338,6 +347,106 @@ describe('admin API: products', () => {
   });
 });
 
+describe('admin API: products over the owner catalog (P4, D6)', () => {
+  const VERSION = 'e'.repeat(64);
+
+  it('keeps the basedOn a PUT names on the row, and lists the drafts with the owner catalog', async () => {
+    const db = await freshDb();
+    const { owner, call } = await created(db);
+    await activate(db, owner.pubkey, 5);
+    const put = (d: string, body: unknown) =>
+      call(owner.secret, { method: 'PUT', path: `/v1/admin/products/${d}`, body });
+    expect((await put('socks', { ...PRODUCT, basedOn: VERSION })).body).toMatchObject({
+      product: { d: 'socks', basedOn: VERSION },
+    });
+    expect((await put('hats', { ...PRODUCT, basedOn: 'not-an-id' })).body).toMatchObject({
+      error: 'bad_product',
+    });
+    // A d with `:` (the owner-catalog alphabet), its URL segment encoded.
+    expect((await put(encodeURIComponent('shop:hat'), PRODUCT)).body).toMatchObject({
+      product: { d: 'shop:hat' },
+    });
+    const listed = await call(owner.secret, { method: 'GET', path: '/v1/admin/products' });
+    expect(listed.body).toMatchObject({
+      products: [{ d: 'shop:hat' }, { d: 'socks', basedOn: VERSION }],
+      // No relay reader: the catalog watcher's cache (empty before the node ran).
+      catalog: { enabled: false, source: 'watcher', entries: [] },
+    });
+    // A later PUT without basedOn clears it: setup then judges by the ledger's draft.
+    expect((await put('socks', PRODUCT)).body).toMatchObject({ product: { d: 'socks' } });
+    const one = await call(owner.secret, { method: 'GET', path: '/v1/admin/products/socks' });
+    expect(field(one.body?.product, 'basedOn')).toBeUndefined();
+    expect(one.body?.catalog).toEqual({
+      enabled: false,
+      source: 'watcher',
+      effective: null,
+      pending: [],
+    });
+  });
+
+  it("shows the relays' owner catalog: another writer's product without a row reads, with no draft", async () => {
+    const db = await freshDb();
+    const writer = 'b'.repeat(64);
+    const reads: string[] = [];
+    const { owner, call } = await created(db, {
+      ownerCatalog: async (anchor) => {
+        reads.push(anchor);
+        return {
+          ok: true,
+          entries: [
+            {
+              d: 'k-only',
+              id: VERSION,
+              author: writer,
+              createdAt: NOW,
+              own: false,
+              status: 'listed',
+              title: 'Hat',
+              description: 'A hat.',
+              price: { amount: '4', currency: 'USD' },
+              visibility: 'on-sale',
+              payable: true,
+            },
+          ],
+          pending: [
+            { d: 'k-only', author: writer, createdAt: NOW + 7200 },
+            { d: 'other', author: writer, createdAt: NOW + 7200 },
+          ],
+        };
+      },
+    });
+    const one = await call(owner.secret, { method: 'GET', path: '/v1/admin/products/k-only' });
+    expect(one.status).toBe(200);
+    expect(one.body).toMatchObject({
+      product: null,
+      catalog: {
+        source: 'relays',
+        effective: { d: 'k-only', author: writer, own: false },
+        // Only this product's pending versions.
+        pending: [{ d: 'k-only', author: writer, createdAt: NOW + 7200 }],
+      },
+    });
+    expect(reads).toEqual([owner.pubkey]);
+    expect(
+      (await call(owner.secret, { method: 'GET', path: '/v1/admin/products/none' })).status,
+    ).toBe(404);
+  });
+
+  it('refuses a 30490 prepare or commit when the owner authorizations could not be read (D10)', async () => {
+    const db = await freshDb();
+    const { owner, call } = await created(db, {
+      ownerAuthority: async () => ({ ok: false, problem: 'not read' }),
+    });
+    const prepared = await call(owner.secret, {
+      method: 'POST',
+      path: '/v1/admin/owner-events/prepare',
+      body: { kind: KIND_STORE_AUTH },
+    });
+    expect(prepared.status).toBe(503);
+    expect(prepared.body).toMatchObject({ error: 'relay_unavailable' });
+  });
+});
+
 describe('admin API: owner events', () => {
   it('prepares and commits the 10133 of a pending store, whose recording waits for activation', async () => {
     const db = await freshDb();
@@ -457,6 +566,7 @@ describe('admin API: webhook secret, orders, hand answers', () => {
       orders: [],
       answeredByHand: {},
       unresolvedPayments: [],
+      refundable: [],
     });
   });
 
@@ -1014,6 +1124,7 @@ describe('admin API: store move', () => {
     expect(Object.keys(prepared.body).sort()).toEqual([
       'auth',
       'expiresAt',
+      'grants',
       'payto',
       'revocation',
       'to',

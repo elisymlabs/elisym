@@ -492,7 +492,7 @@ describe('the gateway after a move (K21)', () => {
       state: seeded.state,
       gatewaySecretKey: generateSecretKey(),
       configFor: () => undefined,
-      isListed: () => false,
+      listedAddress: () => undefined,
       isUnservable: () => false,
       now: () => NOW,
     });

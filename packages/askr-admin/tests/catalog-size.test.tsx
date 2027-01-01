@@ -200,26 +200,36 @@ describe('the catalog size against the plan', () => {
     expect(await countListed(reader, SERVER_KEY, 'EUR', NOW)).toBe(0);
   });
 
-  it('reads 30490s beside 30497s and kind 5s, but a 30490 never authorizes a catalog key', async () => {
+  it('reads 30490s beside 30497s, their deletions by #a only and the store profiles, but a 30490 never authorizes a catalog key', async () => {
     const asked: number[] = [];
     const reader = fakeReader([STORE_AUTH, CATALOG_AUTH]);
     const authority = await readAuthority(
       {
         query: async (filter) => {
           asked.push(...(filter.kinds ?? []));
+          // Never an unfiltered kind 5 read: a page cap could cut it and fail open.
+          if (filter.kinds?.includes(5) === true) {
+            expect(filter['#a']?.length).toBeGreaterThan(0);
+          }
           return reader.query(filter);
         },
       },
       OWNER,
       NOW,
     );
-    expect(asked.sort((left, right) => left - right)).toEqual([5, 30490, 30497]);
+    expect(asked.sort((left, right) => left - right)).toEqual([0, 5, 10133, 30490, 30497]);
     expect(authority.keys).toEqual(new Set([SERVER_KEY]));
     expect(authority.stores.map((store) => store.key)).toEqual([SERVER_KEY]);
   });
 
-  it('says nothing when the owner authorized the key only with a 30490', async () => {
+  it('counts a key the owner authorized only with a 30490: a PayCore store writes the owner catalog', async () => {
     const container = await overview([STORE_AUTH, ...products(5)], 2);
+    await settle(() => (container.textContent ?? '').includes('indexes up to'));
+    expect(container.textContent).toContain('Your catalog has 5 products');
+  });
+
+  it('says nothing when no key the owner authorizes wrote the products', async () => {
+    const container = await overview(products(5), 2);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(container.textContent).not.toContain('indexes up to');
   });

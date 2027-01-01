@@ -1,4 +1,5 @@
-import { buildCatalogAuth, buildConfigDelegation } from '@elisym/askr';
+import { KIND_CATALOG_AUTH, buildCatalogAuth, buildConfigDelegation } from '@elisym/askr';
+import { assertNotRevoked } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { nsecEncode, npubEncode } from 'nostr-tools/nip19';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
@@ -40,6 +41,9 @@ export function ShopifyOnboarding({ api, shop, onDone }: Props) {
     try {
       const ownerSecret = generateSecretKey();
       const keys = await api.begin(shop, ownerSecret, await api.time());
+      // Every path that signs a 30497 goes through the one check (D10). O was made just now, so
+      // it has signed nothing yet, let alone revoked the server's catalog key.
+      assertNotRevoked([], getPublicKey(ownerSecret), keys.catalogKey, KIND_CATALOG_AUTH);
       // Dated by the server's clock, so this device's clock never matters.
       const events = [
         finalizeEvent(

@@ -7,8 +7,13 @@
  * It is the only path that publishes an owner event the first time, and the
  * only one that marks it `recorded`: a 10133 when its payout list went out
  * (the ledger's `state.payto` then holds its payouts string, P9), a 30490
- * when it went out. A store winding down (step 15) publishes every listing
- * sold out. The 10050 names the merchant's draft inbox relays; the store
+ * when it went out. A store winding down (step 15) publishes sold out every
+ * listing whose owner-catalog version is its own (D5): a product another
+ * writer's version stands for is that writer's, left as it is. The products
+ * are judged against the owner catalog (D6) when the server sells it
+ * (`catalogEnabled`, D11), with each row's `based_on`; a product that cannot
+ * be published is refused alone (its outcome's `problem`), never the pass.
+ * The 10050 names the merchant's draft inbox relays; the store
  * switches to them (`store_config.inbox_relays`, what its node listens on)
  * only in the save of a pass whose 10050 a default relay took, where buyers
  * read it - before that, orders still come to the relays buyers know.
@@ -19,19 +24,28 @@
  * new owner's 10133 and 30490 reached a default relay in this pass, else the
  * former owner's does: buyers never read a profile naming an owner whose
  * payout list they cannot find. The save of the pass whose new-owner profile
- * reached a default relay sets `switched_at` (that profile's date).
+ * reached a default relay sets `switched_at` (that profile's date). The move
+ * carries the former owner's writer grants (`catalog_grants`, O''s 30497s):
+ * the profile naming the new owner waits until each reached the required
+ * relay too, so products those writers wrote never drop out at the switch.
  */
 import {
   KIND_INBOX_RELAYS,
   KIND_PAYTO,
   KIND_STORE_AUTH,
   KIND_STORE_PROFILE,
+  REQUIRED_RELAY,
+  assertNotRevoked,
+  isCatalogD,
+  ownerListing,
 } from '@elisym/commerce';
 import type { Network } from '@elisym/pay-core';
+import { readOwnerCatalog } from '@merchant-node/catalog-reads';
 import { OFFER_RELAYS } from '@merchant-node/constants';
 import { feeDeclaration } from '@merchant-node/fee';
-import { setupPublisher } from '@merchant-node/publish';
-import { type ListingOutcome, runSetupPass } from '@merchant-node/setup-ledger';
+import type { Product } from '@merchant-node/products';
+import { publishToRelays, setupPublisher } from '@merchant-node/publish';
+import { type ListingOutcome, nodeWriters, runSetupPass } from '@merchant-node/setup-ledger';
 import { buildStoreSignedEvents } from '@merchant-node/store-events';
 import { storeAuth } from '@merchant-node/store-node';
 import type { NostrEvent } from 'nostr-tools';
@@ -48,8 +62,10 @@ import { canonicalPayouts } from '../state/stores';
 import {
   StartRefused,
   TERMS_STAND_SECS,
+  WINDING_DOWN_STATUSES,
   allowedInboxRelays,
   allowedOnly,
+  readBasedOn,
   readProducts,
 } from './load';
 
@@ -63,6 +79,14 @@ export interface SetupPassDeps {
   inboxRelayAllowlist: readonly string[];
   /** Where offers go besides the inbox relays (default: merchant-node's `OFFER_RELAYS`). */
   offerRelays?: readonly string[];
+  /**
+   * PAYCORE_CATALOG (D11): the stores sell their owner's catalog - profiles
+   * declare it and products are judged against every writer's versions.
+   * Default off: each store's own listings only.
+   */
+  catalogEnabled?: boolean;
+  /** The relay a moving store's writer grants must reach before the switch (default: commerce's `REQUIRED_RELAY`). */
+  requiredRelay?: string;
   log?: (message: string) => void;
   /** Seconds. */
   now: () => number;
@@ -93,12 +117,27 @@ export type SetupPassResult =
       inboxRelaysPending: boolean;
       /** The store's latest move still waits for a profile naming the new owner to reach a default relay. */
       moveSwitchPending: boolean;
-      outcomes: { d: string; onSale: boolean; listing: ListingOutcome['listing'] }[];
+      outcomes: SetupOutcome[];
       /** Events no default relay took: buyers may not read them yet. */
       missedDefaults: string[];
     }
   /** No payout list committed yet: nothing can be published (the ledger is untouched). */
   | { kind: 'no_payout_list' };
+
+/** One product's listing as the pass left it. */
+export interface SetupOutcome {
+  d: string;
+  onSale: boolean;
+  listing: ListingOutcome['listing'];
+  /** Why it was refused (this product only, `listing: 'refused'`). */
+  problem?: string;
+  /** Another writer's version is the effective one: the pass left it (and its terms) alone. */
+  foreign?: boolean;
+  /** The effective version the product was adopted as, without publishing (D6). */
+  adopted?: string;
+  /** A pending version by another writer will replace this one, and the like. */
+  warnings?: string[];
+}
 
 /** The pass published nothing, or was refused before publishing: the ledger is left as it was. */
 export class SetupPassFailed extends Error {
@@ -122,6 +161,51 @@ interface StoreRow extends Record<string, unknown> {
   draft_inbox_relays: string[] | null;
   previous_inbox_relays: string[] | null;
   inbox_switched_at: number | null;
+}
+
+interface GrantRow extends Record<string, unknown> {
+  id: string;
+  event: NostrEvent | string;
+}
+
+/** The writer grants a move committed for `owner` that the required relay has not taken yet. */
+async function pendingGrants(db: Queryable, owner: string): Promise<NostrEvent[]> {
+  const rows = await db.query<GrantRow>(
+    'select id, event from catalog_grants where owner = $1 and required_at is null order by id',
+    [owner],
+  );
+  return rows.map((row) =>
+    typeof row.event === 'string' ? (JSON.parse(row.event) as NostrEvent) : row.event,
+  );
+}
+
+/**
+ * The products a store winding down publishes (D5): each sold out, unless the
+ * owner catalog's effective version of its `d` is another writer's - that one
+ * stays as the row says, and the setup pass leaves it to its writer.
+ */
+async function windDownProducts(
+  pool: Parameters<typeof readOwnerCatalog>[0],
+  relays: readonly string[],
+  owner: string,
+  storePubkey: string,
+  soldOut: ReadonlyMap<string, Product>,
+  asRows: ReadonlyMap<string, Product>,
+  now: number,
+): Promise<Map<string, Product>> {
+  const ds = [...soldOut.keys()].filter((d) => isCatalogD(d));
+  const read = await readOwnerCatalog(pool, relays, owner, now, ds);
+  if (!read.ok) {
+    throw new Error(read.problem);
+  }
+  const writers = nodeWriters(read.writers, storePubkey, true);
+  return new Map(
+    [...soldOut].map(([d, product]): [string, Product] => {
+      const effective = isCatalogD(d) ? ownerListing(read.events, writers, d, now) : undefined;
+      const foreign = effective !== undefined && effective.author !== storePubkey;
+      return [d, foreign ? (asRows.get(d) ?? product) : product];
+    }),
+  );
 }
 
 interface CommittedRow extends Record<string, unknown> {
@@ -232,7 +316,12 @@ export async function runStoreSetupPass(
   const inboxSwitching = !sameRelays(inboxRelays, activeRelays, row.inbox_relays);
   const move = await latestMove(db, row.store_pubkey);
   const moving = move !== undefined && move.switchedAt === undefined ? move : undefined;
-  const products = await readProducts(db, owner, row.status);
+  const windingDown = WINDING_DOWN_STATUSES.includes(row.status);
+  const catalogEnabled = deps.catalogEnabled === true;
+  let products = await readProducts(db, owner, row.status);
+  const basedOn = await readBasedOn(db, owner);
+  const grants = await pendingGrants(db, owner);
+  const requiredRelay = deps.requiredRelay ?? REQUIRED_RELAY;
   const { state } = handle;
   let declare: boolean;
   try {
@@ -243,10 +332,14 @@ export async function runStoreSetupPass(
   }
   const offerRelays = deps.offerRelays ?? OFFER_RELAYS;
   const relays = [...new Set([...offerRelays, ...inboxRelays, ...activeRelays])];
+  const grantRelays = [...new Set([requiredRelay, ...relays])];
   const storePubkey = row.store_pubkey;
   const profile = { name: row.name, ...(row.nip05 === null ? {} : { nip05: row.nip05 }) };
   const pool = deps.pools.open(storePubkey);
   const went = new Map<string, { out: boolean; defaults: boolean }>();
+  /** The writer grants the required relay took in this pass. */
+  const grantsTaken = new Set<string>();
+  const grantIds = new Set(grants.map((grant) => grant.id));
   const reachedDefault = (id: string): boolean => {
     const entry = went.get(id);
     return entry?.out === true && entry.defaults;
@@ -257,17 +350,47 @@ export async function runStoreSetupPass(
   let outcomes: ListingOutcome[];
   let missedDefaults: string[];
   try {
-    const publisher = setupPublisher(
-      pool,
-      relays,
-      offerRelays,
-      storeAuth(storeSecretKey),
-      (message) => log(`store ${owner.slice(0, 12)}: ${message}`),
+    if (windingDown && catalogEnabled) {
+      try {
+        products = await windDownProducts(
+          pool,
+          offerRelays,
+          owner,
+          storePubkey,
+          products,
+          await readProducts(db, owner, 'active'),
+          deps.now(),
+        );
+      } catch (error) {
+        throw new SetupPassFailed(owner, errorText(error));
+      }
+    }
+    const auth = storeAuth(storeSecretKey);
+    const publisher = setupPublisher(pool, relays, offerRelays, auth, (message) =>
+      log(`store ${owner.slice(0, 12)}: ${message}`),
     );
     const newOwnerOut = (): boolean =>
       reachedDefault(payoutList.event.id) &&
-      (authorization === undefined || reachedDefault(authorization.event.id));
+      (authorization === undefined || reachedDefault(authorization.event.id)) &&
+      grants.every((grant) => grantsTaken.has(grant.id));
     const publish = async (event: NostrEvent, name: string): Promise<boolean> => {
+      if (grantIds.has(event.id)) {
+        // A writer grant counts once the required relay took it: readers are sure to ask that one.
+        const accepted = await publishToRelays(pool, grantRelays, event, auth, (message) =>
+          log(`store ${owner.slice(0, 12)}: ${message}`),
+        );
+        log(
+          `store ${owner.slice(0, 12)}: the writer grant ${event.id.slice(0, 12)}: accepted by ${accepted.length}/${grantRelays.length}`,
+        );
+        if (accepted.includes(requiredRelay)) {
+          grantsTaken.add(event.id);
+        }
+        went.set(event.id, {
+          out: accepted.length > 0,
+          defaults: accepted.includes(requiredRelay),
+        });
+        return accepted.length > 0;
+      }
       // The profile naming the new owner only after its payout list and authorization are out.
       const sent =
         profiles !== undefined && event.id === profiles.next.id && !newOwnerOut()
@@ -288,16 +411,23 @@ export async function runStoreSetupPass(
         payouts: payouts.list,
         payoutsString,
         storeSecretKey,
-        sign: ({ startedAt }) => {
+        catalogEnabled,
+        basedOn,
+        sign: ({ startedAt, authority }) => {
+          // D10: a store the owner revoked is never authorized again.
+          if (authorization !== undefined) {
+            assertNotRevoked(authority, owner, storePubkey, KIND_STORE_AUTH);
+          }
           const storeSigned = buildStoreSignedEvents(
             { ...profile, inboxRelays },
             storeSecretKey,
             owner,
             startedAt,
             declare,
+            catalogEnabled,
           );
           inboxListId = storeSigned.find((event) => event.kind === KIND_INBOX_RELAYS)?.id;
-          const owned = authorization === undefined ? [] : [authorization.event];
+          const owned = [...(authorization === undefined ? [] : [authorization.event]), ...grants];
           if (moving === undefined) {
             return { payoutList: payoutList.event, others: [...storeSigned, ...owned] };
           }
@@ -308,6 +438,7 @@ export async function runStoreSetupPass(
             moving.fromOwner,
             startedAt,
             declare,
+            catalogEnabled,
           ).find((event) => event.kind === KIND_STORE_PROFILE);
           if (next === undefined || former === undefined) {
             throw new Error('the store profiles were not built');
@@ -330,6 +461,14 @@ export async function runStoreSetupPass(
       throw new SetupPassFailed(owner, errorText(error));
     }
     missedDefaults = [...publisher.missedDefaults];
+    for (const outcome of outcomes) {
+      if (outcome.problem !== undefined) {
+        log(`store ${owner.slice(0, 12)}: warning: ${outcome.problem}`);
+      }
+      for (const warning of outcome.warnings ?? []) {
+        log(`store ${owner.slice(0, 12)}: warning: ${warning}`);
+      }
+    }
   } finally {
     deps.pools.close(storePubkey);
   }
@@ -362,6 +501,12 @@ export async function runStoreSetupPass(
     ...(applied === undefined ? {} : { appliedRequest: applied }),
     alongside: async (tx) => {
       await markWentOut(tx, owner, savedAt, outEvents);
+      if (grantsTaken.size > 0) {
+        await tx.query(
+          'update catalog_grants set required_at = $3 where owner = $1 and id = any($2::text[])',
+          [owner, [...grantsTaken], savedAt],
+        );
+      }
       if (inboxRelaysSwitched) {
         await tx.query(
           `update store_config set inbox_relays = $2, previous_inbox_relays = $3,
@@ -389,11 +534,19 @@ export async function runStoreSetupPass(
     inboxRelaysSwitched,
     inboxRelaysPending: inboxSwitching && !inboxRelaysSwitched,
     moveSwitchPending,
-    outcomes: outcomes.map((outcome) => ({
-      d: outcome.d,
-      onSale: outcome.onSale,
-      listing: outcome.listing,
-    })),
+    outcomes: outcomes.map(
+      (outcome): SetupOutcome => ({
+        d: outcome.d,
+        onSale: outcome.onSale,
+        listing: outcome.listing,
+        ...(outcome.problem === undefined ? {} : { problem: outcome.problem }),
+        ...(outcome.foreign === true ? { foreign: true } : {}),
+        ...(outcome.adopted === undefined ? {} : { adopted: outcome.adopted }),
+        ...(outcome.warnings === undefined || outcome.warnings.length === 0
+          ? {}
+          : { warnings: outcome.warnings }),
+      }),
+    ),
     missedDefaults,
   };
 }

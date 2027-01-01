@@ -24,7 +24,7 @@ import {
 } from '../../askr/tests/shared/config-event-sets';
 import { CardCache, resolveCards } from '../src/cards';
 import { loadStoreData, readStoreConfig } from '../src/store-data';
-import { MemoryStorage, localSecs, makeStore, sign, testKey } from './fixtures';
+import { MemoryStorage, localSecs, makeStore, paytoOf, sign, testKey } from './fixtures';
 
 // cspell:ignore EtWTRABZaYq6iMfeYKouRu166VU2xqa1 4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU
 const PAYMENT_TERM =
@@ -171,6 +171,7 @@ describe('widget config reader with config delegation', () => {
         delegate,
       ),
       listing,
+      paytoOf(store.owner, [PAYMENT_TERM]),
     ];
     const payableWith = async (authorizer: typeof delegate) => {
       const events = [...base, sign(authorization, authorizer)];

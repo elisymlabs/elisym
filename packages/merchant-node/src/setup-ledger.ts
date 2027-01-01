@@ -1,15 +1,33 @@
-import { MAX_FUTURE_SKEW_SECS } from '@elisym/commerce';
+import {
+  KIND_DELETION,
+  KIND_PRODUCT,
+  MAX_FUTURE_SKEW_SECS,
+  type OwnerListing,
+  isCatalogD,
+  ownerListing,
+  parseProduct,
+  tagValue,
+  tagValues,
+} from '@elisym/commerce';
+import Decimal from 'decimal.js-light';
 import type { NostrEvent } from 'nostr-tools';
+import { type EoseReadPool, readOwnerCatalog } from './catalog-reads';
 import { type QueryPool, readBeforeSetup } from './checks';
 import { TERMS_CLOCK_MARGIN_SECS } from './constants';
-import type { LedgerState, PublishedListing } from './ledger';
+import { type LedgerState, type PublishedListing, catalogLedger } from './ledger';
+import { caseFoldRefusals, dirForD } from './product-dirs';
 import {
+  type CopiedListingTags,
   type ListedProduct,
   type StoreConfig,
   buildListingEvent,
+  copiedListingTags,
+  copiesAnything,
   listingHash,
+  listingProblem,
   listingTerms,
   payoutTerms,
+  productInputHash,
 } from './store-events';
 import {
   type ListingTerms,
@@ -43,10 +61,117 @@ export function payoutListDate(
 /**
  * The date of product `d`'s next listing: strictly after its last one, so a
  * stop published in the same second as the on-sale version (a quick rerun, a
- * clock stepped back) can never lose the tie on relays.
+ * clock stepped back) can never lose the tie on relays - and strictly after
+ * `floor`, the newest word any writer of the owner catalog has on `d`
+ * (`ownerFloor`), so the new version wins.
  */
-export function listingDate(state: LedgerState, d: string, startedAt: number): number {
-  return Math.max(startedAt, (state.listings[d]?.createdAt ?? 0) + 1);
+export function listingDate(
+  state: LedgerState,
+  d: string,
+  startedAt: number,
+  floor?: number,
+): number {
+  return Math.max(startedAt, (state.listings[d]?.createdAt ?? 0) + 1, (floor ?? 0) + 1);
+}
+
+/** Whether `event` is a writer's NIP-09 deletion of its own `30402:<writer>:d`. */
+function deletesOwnListing(event: NostrEvent, d: string): boolean {
+  return (
+    event.kind === KIND_DELETION &&
+    tagValues(event.tags, 'a').includes(`${KIND_PRODUCT}:${event.pubkey}:${d}`)
+  );
+}
+
+/** Whether `event` is a version of `d` (a kind 30402 with that `d`). */
+function isVersionOf(event: NostrEvent, d: string): boolean {
+  return event.kind === KIND_PRODUCT && tagValue(event.tags, 'd') === d;
+}
+
+/**
+ * The owner floor of `d` (D6 dating): the newest `created_at` among the
+ * writers' versions of `d` and their tombstones of their own `d`, ignoring
+ * any dated beyond the skew window (a far-future tombstone counts no later
+ * than its own newest version, which is within the window). `undefined` when
+ * no writer has a word on `d`.
+ */
+export function ownerFloor(
+  events: readonly NostrEvent[],
+  writers: ReadonlySet<string>,
+  d: string,
+  now: number,
+): number | undefined {
+  const horizon = now + MAX_FUTURE_SKEW_SECS;
+  let floor: number | undefined;
+  for (const event of events) {
+    if (!writers.has(event.pubkey) || event.created_at > horizon) {
+      continue;
+    }
+    if (isVersionOf(event, d) || deletesOwnListing(event, d)) {
+      floor = Math.max(floor ?? 0, event.created_at);
+    }
+  }
+  return floor;
+}
+
+/**
+ * The warnings for a version of `d` by another writer dated beyond the skew
+ * window: once its date comes into the window it replaces the new edit.
+ */
+export function pendingForeignWarnings(
+  events: readonly NostrEvent[],
+  writers: ReadonlySet<string>,
+  self: string,
+  d: string,
+  now: number,
+): string[] {
+  const horizon = now + MAX_FUTURE_SKEW_SECS;
+  const pending = events.filter(
+    (event) =>
+      writers.has(event.pubkey) &&
+      event.pubkey !== self &&
+      event.created_at > horizon &&
+      (isVersionOf(event, d) || deletesOwnListing(event, d)),
+  );
+  return [...new Set(pending.map((event) => `${event.pubkey}:${event.created_at}`))].map((key) => {
+    const [author, date] = key.split(':');
+    return `products/${d}: a pending version by ${author ?? ''} dated ${date ?? ''} will replace this`;
+  });
+}
+
+/** The PayCore fields of an effective version, as PRODUCT.md writes them, or `undefined` for none. */
+export function effectiveFields(
+  effective: OwnerListing | undefined,
+): Omit<ListedProduct, 'd'> | undefined {
+  if (effective === undefined || effective.event.kind !== KIND_PRODUCT) {
+    return undefined;
+  }
+  const parsed = parseProduct(effective.event);
+  if (parsed === undefined || parsed.price.currency !== 'USD' || parsed.price.frequency) {
+    return undefined;
+  }
+  const [url] = parsed.links;
+  return {
+    title: parsed.title.trim(),
+    description: parsed.description.trim(),
+    ...(parsed.summary === undefined ? {} : { summary: parsed.summary }),
+    ...(url === undefined ? {} : { url }),
+    priceUsd: parsed.price.amount,
+    onSale: effective.status === 'listed' && parsed.visibility === 'on-sale',
+  };
+}
+
+/** Whether the product already says what the effective version says (D6 adoption). */
+function equalsEffective(product: ListedProduct, effective: OwnerListing | undefined): boolean {
+  const fields = effectiveFields(effective);
+  return (
+    fields !== undefined &&
+    fields.title === product.title &&
+    fields.description === product.description &&
+    fields.summary === product.summary &&
+    fields.url === product.url &&
+    fields.onSale === product.onSale &&
+    new Decimal(fields.priceUsd).equals(new Decimal(product.priceUsd))
+  );
 }
 
 /**
@@ -59,6 +184,12 @@ export function clockProblem(what: string, date: number, startedAt: number): str
     : undefined;
 }
 
+/** The literal `x-` directories the ledger recorded (D7), or `undefined` before the upgrade. */
+export function literalDirsOf(state: LedgerState): ReadonlySet<string> | undefined {
+  const literals = state.catalog?.literalDirs;
+  return literals === undefined ? undefined : new Set(literals);
+}
+
 /**
  * Why the node may not use this home with these products: a product the
  * ledger has a history for - a listing that went out, or any terms - has no
@@ -69,20 +200,26 @@ export function historyRefusal(
   state: LedgerState,
   products: ReadonlyMap<string, unknown>,
 ): string | undefined {
+  // A `d` whose only history is terms the catalog watcher recorded for another
+  // writer's version (a K-only product, D7) needs no directory: the store never
+  // published it, and its terms follow the catalog.
+  const watched = state.catalog?.watched ?? {};
   const known = new Set([
     ...Object.keys(state.listings),
-    ...state.terms.map((period) => period.terms.d),
+    ...state.terms
+      .map((period) => period.terms.d)
+      .filter((d) => state.listings[d] !== undefined || !Object.hasOwn(watched, d)),
   ]);
   for (const d of known) {
     if (!products.has(d)) {
-      return `product ${d} has a history in this store: restore products/${d}/PRODUCT.md (set "onSale: false" to stop selling it)`;
+      return `product ${d} has a history in this store: restore products/${dirForD(d, literalDirsOf(state))}/PRODUCT.md (set "onSale: false" to stop selling it)`;
     }
   }
   return undefined;
 }
 
 /** The payouts the recorded payout list held (what buyers read when a new one did not go out). */
-function recordedPayouts(state: LedgerState): PayoutTerms[] {
+export function recordedPayouts(state: LedgerState): PayoutTerms[] {
   if (state.payto === undefined) {
     return [];
   }
@@ -112,14 +249,48 @@ export interface ListingPlan {
   changed: boolean;
   /** The date it is signed with when republished (see `listingDate`). */
   createdAt: number;
+  /** The tags it copies from the owner catalog's effective version (`copiedListingTags`). */
+  copied?: CopiedListingTags;
+  /** The coin-free hash of the product's own input (`productInputHash`), recorded when it goes out. */
+  inputHash?: string;
+  /**
+   * The effective version is another writer's and the product's own input did
+   * not move past it (D6): setup neither publishes it nor touches its terms
+   * (the catalog watcher keeps them).
+   */
+  foreign?: boolean;
+  /** Not published, for this reason: this product only, never the whole setup. */
+  refused?: string;
+  /** The product already says what the effective version says: adopted (`basedOn`) without publishing. */
+  adopt?: string;
+  warnings?: string[];
+}
+
+/** The owner catalog as setup sees it: the writers and their events for the products' `d`s. */
+export interface SetupCatalog {
+  events: readonly NostrEvent[];
+  writers: ReadonlySet<string>;
+  /** The store key: its own versions are never "foreign". */
+  storePubkey: string;
+  now: number;
+  /**
+   * The version each product was saved from, where the host keeps it beside
+   * the product (the PayCore server's rows, `basedOn` of a PUT): it wins over
+   * the ledger's draft.
+   */
+  basedOn?: ReadonlyMap<string, string>;
 }
 
 /**
- * Plan each product's listing against what the ledger recorded and what the
- * default relays serve (`served`: the newest listing of each `d` there).
+ * Plan each product's listing against what the ledger recorded, what the
+ * default relays serve (`served`: the store's own newest listing of each `d`
+ * there, for the "relay lost it" check) and the owner catalog (`catalog`, D6):
+ * a product is republished only when its own input changed since the node's
+ * last write - or its listing (coins, copied tags) did while its version is
+ * the effective one; an edit made over another writer's newer version is
+ * refused for that product alone, unless the product already says the same.
  * Only what changed is republished, so a catalogue of stopped products costs
- * nothing once their sold-out listings are out; a listing the relays lost or
- * replaced is republished too.
+ * nothing once their sold-out listings are out.
  */
 export function planListings(
   state: LedgerState,
@@ -127,16 +298,113 @@ export function planListings(
   payouts: StoreConfig['payouts'],
   served: ReadonlyMap<string, { id: string }>,
   startedAt: number,
+  catalog?: SetupCatalog,
+  refusals: ReadonlyMap<string, string> = new Map(),
 ): ListingPlan[] {
-  return [...products].map((product) => {
-    const hash = listingHash(product, payouts);
-    const recorded = state.listings[product.d];
-    const changed =
-      recorded === undefined ||
-      recorded.hash !== hash ||
-      served.get(product.d)?.id !== recorded.eventId;
-    return { product, hash, changed, createdAt: listingDate(state, product.d, startedAt) };
+  const drafts = state.catalog?.drafts ?? {};
+  return [...products].map((product): ListingPlan => {
+    const { d } = product;
+    const effective =
+      catalog === undefined || !isCatalogD(d)
+        ? undefined
+        : ownerListing(catalog.events, catalog.writers, d, catalog.now);
+    const own = effective === undefined || effective.author === catalog?.storePubkey;
+    const copied = copiedListingTags(effective?.event);
+    const hash = listingHash(product, payouts, copied);
+    const inputHash = productInputHash(product);
+    const recorded = state.listings[d];
+    const draft = drafts[d];
+    const floor =
+      catalog === undefined
+        ? undefined
+        : ownerFloor(catalog.events, catalog.writers, d, catalog.now);
+    const createdAt = listingDate(state, d, startedAt, floor);
+    const warnings =
+      catalog === undefined
+        ? []
+        : pendingForeignWarnings(
+            catalog.events,
+            catalog.writers,
+            catalog.storePubkey,
+            d,
+            catalog.now,
+          );
+    const base = { product, hash, createdAt, copied, inputHash, warnings };
+    const caseFold = refusals.get(d);
+    if (caseFold !== undefined) {
+      return { ...base, changed: false, refused: caseFold };
+    }
+    // A home from before the owner catalog recorded no input hash: its last
+    // listing's hash (with nothing copied) stands for its input.
+    const recordedInput =
+      draft?.inputHash ??
+      (recorded !== undefined && recorded.hash === listingHash(product, payouts)
+        ? inputHash
+        : undefined);
+    const inputChanged = recordedInput !== inputHash;
+    const basedOn = catalog?.basedOn?.get(d) ?? draft?.basedOn ?? recorded?.eventId;
+    let changed: boolean;
+    if (!inputChanged) {
+      if (!own) {
+        return { ...base, changed: false, foreign: true };
+      }
+      changed =
+        recorded === undefined || recorded.hash !== hash || served.get(d)?.id !== recorded.eventId;
+    } else if (own || basedOn === effective?.event.id) {
+      changed = true;
+    } else if (equalsEffective(product, effective)) {
+      return { ...base, changed: false, foreign: true, adopt: effective?.event.id ?? '' };
+    } else {
+      return {
+        ...base,
+        changed: false,
+        foreign: true,
+        refused: `products/${d} is older than the version by ${effective?.author ?? ''}: run \`elisym-merchant pull ${d}\` or edit it from the current version`,
+      };
+    }
+    if (!changed) {
+      return { ...base, changed };
+    }
+    // Only what the copied tags make of it refuses this product alone: any other
+    // input the builder refuses still refuses the setup before anything goes out.
+    const problem = copiesAnything(copied) ? listingProblem(product, payouts, copied) : undefined;
+    if (problem !== undefined) {
+      return { ...base, changed: false, refused: problem };
+    }
+    // A foreign date that puts the listing too far ahead refuses this product only.
+    const ownDate = listingDate(state, d, startedAt);
+    if (
+      createdAt !== ownDate &&
+      clockProblem(`products/${d}`, createdAt, startedAt) !== undefined
+    ) {
+      return {
+        ...base,
+        changed: false,
+        refused: `products/${d}: another writer's version is dated ${floor ?? ''}, too far ahead of this clock: fix the clock or wait`,
+      };
+    }
+    return { ...base, changed };
   });
+}
+
+/** Case-fold refusals over the products, the ledger's history and the catalog's `d`s (D7). */
+export function setupCaseFoldRefusals(
+  state: LedgerState,
+  productDs: Iterable<string>,
+  catalogDs: Iterable<string>,
+): Map<string, string> {
+  const dirs = new Set(productDs);
+  const history = new Set([
+    ...Object.keys(state.listings),
+    ...state.terms.map((period) => period.terms.d),
+  ]);
+  return caseFoldRefusals(
+    [...new Set([...dirs, ...history, ...catalogDs])].map((d) => ({
+      d,
+      hasDir: dirs.has(d),
+      hasHistory: history.has(d),
+    })),
+  );
 }
 
 /** Every event setup would date too far ahead of the clock (see `clockProblem`). */
@@ -152,7 +420,13 @@ export function setupClockProblems(
       : [clockProblem('the payout list', paytoCreatedAt, startedAt)]),
     ...plans
       .filter((plan) => plan.changed)
-      .map((plan) => clockProblem(`products/${plan.product.d}`, plan.createdAt, startedAt)),
+      .map((plan) =>
+        clockProblem(
+          `products/${plan.product.d}`,
+          listingDate(state, plan.product.d, startedAt),
+          startedAt,
+        ),
+      ),
   ].filter((problem): problem is string => problem !== undefined);
 }
 
@@ -172,11 +446,22 @@ export interface ListingOutcome {
   next: readonly ListingTerms[];
   /**
    * `out`: published and taken by a relay; `unchanged`: not republished, the
-   * relays serve the recorded one; `failed`: changed, and no relay took it.
+   * relays serve the recorded one (or another writer's version stands);
+   * `failed`: changed, and no relay took it; `refused`: not published, for
+   * `problem` (this product only).
    */
-  listing: 'out' | 'unchanged' | 'failed';
+  listing: 'out' | 'unchanged' | 'failed' | 'refused';
   /** What to record when it went out. */
   record?: PublishedListing;
+  /** Another writer's version is the effective one: setup leaves its terms to the catalog watcher. */
+  foreign?: boolean;
+  /** Why it was refused. */
+  problem?: string;
+  /** The effective version adopted without publishing (D6). */
+  adopted?: string;
+  /** The product's coin-free input hash, recorded with `record` or `adopted`. */
+  inputHash?: string;
+  warnings?: string[];
 }
 
 /**
@@ -196,10 +481,26 @@ export function recordPublished(
   configuredPayouts: readonly PayoutTerms[],
   from: number,
   until: number,
+  /** The store key: the author of the terms its listings offer. */
+  author?: string,
 ): void {
   const payoutSide = payoutListOut ? configuredPayouts : recordedPayouts(state);
   for (const outcome of outcomes) {
     const { d } = outcome;
+    const basedOn =
+      outcome.adopted ??
+      outcome.record?.eventId ??
+      // An own listing left as it was: a home from before the owner catalog gets its draft here.
+      (outcome.listing === 'unchanged' && outcome.foreign !== true
+        ? state.listings[d]?.eventId
+        : undefined);
+    if (outcome.inputHash !== undefined && basedOn !== undefined) {
+      catalogLedger(state).drafts[d] = { inputHash: outcome.inputHash, basedOn };
+    }
+    // Another writer's version stands, or this product was refused: its terms are not setup's to move.
+    if (outcome.foreign === true || outcome.listing === 'refused') {
+      continue;
+    }
     const went = outcome.listing !== 'failed';
     if (!outcome.onSale && went) {
       state.terms = retireTerms(state.terms, d, [], until);
@@ -218,7 +519,7 @@ export function recordPublished(
         until,
       );
       for (const terms of visible) {
-        state.terms = publishTerms(state.terms, terms, from, until);
+        state.terms = publishTerms(state.terms, terms, from, until, author);
       }
     }
     if (outcome.listing === 'out' && outcome.record !== undefined) {
@@ -247,7 +548,7 @@ export async function publishStore(
     plan,
     next: listingTerms(plan.product, payouts),
     event: plan.changed
-      ? buildListingEvent(plan.product, payouts, storeSecretKey, plan.createdAt)
+      ? buildListingEvent(plan.product, payouts, storeSecretKey, plan.createdAt, plan.copied)
       : undefined,
   }));
   // The payout list first: a listing is payable only with it.
@@ -255,8 +556,26 @@ export async function publishStore(
   const outcomes: ListingOutcome[] = [];
   for (const { plan, next, event } of built) {
     const { d, onSale } = plan.product;
+    const extra = {
+      ...(plan.foreign === true ? { foreign: true } : {}),
+      ...(plan.warnings === undefined || plan.warnings.length === 0
+        ? {}
+        : { warnings: plan.warnings }),
+      ...(plan.inputHash === undefined ? {} : { inputHash: plan.inputHash }),
+    };
+    if (plan.refused !== undefined) {
+      outcomes.push({ d, onSale, next, listing: 'refused', problem: plan.refused, ...extra });
+      continue;
+    }
     if (event === undefined) {
-      outcomes.push({ d, onSale, next, listing: 'unchanged' });
+      outcomes.push({
+        d,
+        onSale,
+        next,
+        listing: 'unchanged',
+        ...extra,
+        ...(plan.adopt === undefined ? {} : { adopted: plan.adopt }),
+      });
       continue;
     }
     const out = await publish(event, `products/${d}`);
@@ -265,6 +584,7 @@ export async function publishStore(
       onSale,
       next,
       listing: out ? 'out' : 'failed',
+      ...extra,
       ...(out
         ? { record: { hash: plan.hash, eventId: event.id, createdAt: event.created_at } }
         : {}),
@@ -293,6 +613,8 @@ export async function publishAndRecord(
     payoutList: { createdAt: number; payouts: string };
     startedAt: number;
     now: () => number;
+    /** The store key: the author of its listings' terms. */
+    storePubkey?: string;
   },
 ): Promise<ListingOutcome[]> {
   const { payoutListOut, outcomes } = await publishStore(
@@ -318,6 +640,7 @@ export async function publishAndRecord(
     payoutTerms(setup.payouts),
     setup.startedAt - TERMS_CLOCK_MARGIN_SECS,
     finishedAt - TERMS_CLOCK_MARGIN_SECS,
+    setup.storePubkey,
   );
   return outcomes;
 }
@@ -357,7 +680,7 @@ export function signedPayoutListProblem(
 
 /** One setup pass over a store: what it reads, signs and publishes with. */
 export interface SetupPass {
-  pool: QueryPool;
+  pool: QueryPool & EoseReadPool;
   /** Every relay the store publishes to: the default relays and its inbox relays. */
   relays: readonly string[];
   /** The relays every page reads; listings are read back from these. */
@@ -374,12 +697,40 @@ export interface SetupPass {
    * `payoutListDate` picks; the payout list is recorded with the date it is
    * signed with.
    */
-  sign: (dates: { startedAt: number; paytoCreatedAt: number }) => {
+  sign: (dates: {
+    startedAt: number;
+    paytoCreatedAt: number;
+    /**
+     * The owner's authorizations and their deletions as the relays serve them:
+     * a signer that re-signs the store's 30490 refuses a revoked store (D10).
+     */
+    authority: readonly NostrEvent[];
+  }) => {
     payoutList: NostrEvent;
     others: readonly NostrEvent[];
   };
   publish: (event: NostrEvent, name: string) => Promise<boolean>;
   now: () => number;
+  /**
+   * The store sells the owner catalog (D11): its products are judged against
+   * every writer's versions. Off: against the store's own listings only, as
+   * buyers then read them.
+   */
+  catalogEnabled?: boolean;
+  /** See `SetupCatalog.basedOn`: the host's own record of what each product was saved from. */
+  basedOn?: ReadonlyMap<string, string>;
+}
+
+/** The writers a node judges its products against: every writer, or the store alone while the catalog is off. */
+export function nodeWriters(
+  writers: { writers: ReadonlySet<string>; storeKeys: ReadonlySet<string> },
+  storePubkey: string,
+  catalogEnabled: boolean,
+): ReadonlySet<string> {
+  if (catalogEnabled) {
+    return writers.writers;
+  }
+  return writers.storeKeys.has(storePubkey) ? new Set([storePubkey]) : new Set();
 }
 
 /**
@@ -391,25 +742,57 @@ export interface SetupPass {
 export async function runSetupPass(state: LedgerState, pass: SetupPass): Promise<ListingOutcome[]> {
   // New terms start before the first publish: a buyer may read them at once.
   const startedAt = pass.now();
+  const ds = [...new Set([...pass.products.keys(), ...Object.keys(state.listings)])];
   const { payoutList: newestList, listings: served } = await readBeforeSetup(
     pass.pool,
     pass.relays,
     pass.defaultRelays,
     pass.pubkeys,
-    [...new Set([...pass.products.keys(), ...Object.keys(state.listings)])],
+    ds,
   );
+  // The owner catalog of these `d`s, and the owner's authorizations with their
+  // deletions (D10): a read that fails the EOSE gate refuses the whole setup.
+  const catalogRead = await readOwnerCatalog(
+    pass.pool,
+    pass.defaultRelays,
+    pass.pubkeys.ownerPubkey,
+    startedAt,
+    ds.filter((d) => isCatalogD(d)),
+  );
+  if (!catalogRead.ok) {
+    throw new Error(catalogRead.problem);
+  }
   const paytoCreatedAt = payoutListDate(
     state,
     pass.payoutsString,
     newestList?.created_at,
     startedAt,
   );
-  const plans = planListings(state, pass.products.values(), pass.payouts, served, startedAt);
+  const catalog: SetupCatalog = {
+    events: catalogRead.events,
+    writers: nodeWriters(
+      catalogRead.writers,
+      pass.pubkeys.storePubkey,
+      pass.catalogEnabled === true,
+    ),
+    storePubkey: pass.pubkeys.storePubkey,
+    now: startedAt,
+    ...(pass.basedOn === undefined ? {} : { basedOn: pass.basedOn }),
+  };
+  const plans = planListings(
+    state,
+    pass.products.values(),
+    pass.payouts,
+    served,
+    startedAt,
+    catalog,
+    setupCaseFoldRefusals(state, pass.products.keys(), Object.keys(state.catalog?.watched ?? {})),
+  );
   const clock = setupClockProblems(state, plans, paytoCreatedAt, startedAt);
   if (clock.length > 0) {
     throw new Error(clock.join('; '));
   }
-  const wide = pass.sign({ startedAt, paytoCreatedAt });
+  const wide = pass.sign({ startedAt, paytoCreatedAt, authority: catalogRead.events });
   const signedAt = wide.payoutList.created_at;
   if (signedAt !== paytoCreatedAt) {
     const problem = signedPayoutListProblem(
@@ -431,6 +814,7 @@ export async function runSetupPass(state: LedgerState, pass: SetupPass): Promise
     payoutList: { createdAt: signedAt, payouts: pass.payoutsString },
     startedAt,
     now: pass.now,
+    storePubkey: pass.pubkeys.storePubkey,
   });
   state.resumeAt ??= startedAt;
   return outcomes;

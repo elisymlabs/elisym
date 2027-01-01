@@ -17,6 +17,11 @@ interface Props {
   editLocked?: boolean;
   /** No actions at all (the store cannot publish yet). */
   readOnly?: boolean;
+  /**
+   * Products another writer's version shows, with how to name it ("edited in PayCore"): editing
+   * one saves it as Askr's version; it is never removed from here.
+   */
+  editedElsewhere?: ReadonlyMap<string, string>;
 }
 
 const BADGES: Readonly<Record<Visibility, string>> = {
@@ -35,6 +40,7 @@ export function ProductList({
   locked = false,
   editLocked = false,
   readOnly = false,
+  editedElsewhere,
 }: Props) {
   if (items.length === 0) {
     return (
@@ -68,6 +74,9 @@ export function ProductList({
                     <div className="flex min-w-0 flex-col">
                       <span className="truncate font-medium">{item.title}</span>
                       <span className="text-12 text-text-3 truncate font-mono">{item.d}</span>
+                      {editedElsewhere?.has(item.d) === true ? (
+                        <span className="text-12 text-text-2">{editedElsewhere.get(item.d)}</span>
+                      ) : null}
                     </div>
                   </div>
                 </td>
@@ -88,6 +97,7 @@ export function ProductList({
                       editLocked={editLocked}
                       onEdit={onEdit}
                       onRemove={onRemove}
+                      canRemove={editedElsewhere?.has(item.d) !== true}
                     />
                   )}
                 </td>

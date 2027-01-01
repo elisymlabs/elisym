@@ -40,6 +40,13 @@ interface Props {
   failure?: { message: string; issues: readonly string[] };
   /** A plain line under the fields, such as a save taken back before it was sent. */
   note?: string;
+  /**
+   * Who wrote the version being edited, when another writer did ("edited in PayCore"): saving
+   * publishes it as Askr's version, which PayCore then sells too.
+   */
+  editedElsewhere?: string;
+  /** Another writer's versions dated ahead that will replace this edit once their time comes. */
+  pending?: readonly string[];
 }
 
 const VISIBILITY_OPTIONS = VISIBILITIES.map((visibility) => ({
@@ -92,6 +99,8 @@ export function ProductEditor({
   status,
   failure,
   note,
+  editedElsewhere,
+  pending = [],
 }: Props) {
   const filled = initial ?? draft;
   const root = useRef<HTMLDivElement>(null);
@@ -357,6 +366,17 @@ export function ProductEditor({
       <h2 ref={heading} tabIndex={-1} className="text-16 font-semibold outline-none">
         {initial === undefined ? 'New product' : `Edit ${initial.title}`}
       </h2>
+      {editedElsewhere === undefined ? null : (
+        <Notice tone="info">
+          {editedElsewhere}. Saving publishes your edit as Askr&apos;s version, and PayCore then
+          sells it at the price you set here.
+        </Notice>
+      )}
+      {pending.map((line) => (
+        <Notice key={line} tone="warn">
+          {line}
+        </Notice>
+      ))}
       <fieldset disabled={locked} className="contents">
         <TextField
           id="product-d"

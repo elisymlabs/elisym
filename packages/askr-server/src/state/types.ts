@@ -38,6 +38,11 @@ export interface StoreRecord {
   /** The server K, hex (1.1). */
   catalogKey: string;
   catalogSecretKey: Uint8Array;
+  /**
+   * The owner revoked K as compromised (owner catalog D5): connectors and admin catalog writes
+   * pause until a catalog key rotation swaps in a new key.
+   */
+  catalogKeyCompromised: boolean;
   /** Absent only while `pending` (K19). */
   tier: Tier | undefined;
 }

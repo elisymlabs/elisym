@@ -16,9 +16,11 @@ import {
   planHandAnswer,
 } from '@merchant-node/hand';
 import { handOutcome, publishHandAnswer } from '@merchant-node/hand-publish';
+import { hasOpenUnmatched } from '@merchant-node/ledger';
 import { storeAuth } from '@merchant-node/store-node';
 import { getPublicKey } from 'nostr-tools/pure';
 import * as z from 'zod';
+import { listingRefusalCode } from '../admin/request-results';
 import {
   type AdminRequest,
   getRequest,
@@ -57,6 +59,8 @@ const HandPayloadSchema = z.object({
   key: z.string().min(1).max(512),
   request: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('delivered') }),
+    // D11: the order's unmatched payments are no longer listed as refundable; nothing is sent.
+    z.object({ kind: z.literal('dismiss') }),
     z.object({
       kind: z.literal('refunded'),
       tx: z.string(),
@@ -77,7 +81,12 @@ function passSummary(result: SetupPassResult): Record<string, unknown> {
     setup: 'done',
     payoutListOut: result.payoutListOut,
     authorizationOut: result.authorizationOut ?? null,
-    listings: result.outcomes.map((outcome) => ({ d: outcome.d, listing: outcome.listing })),
+    listings: result.outcomes.map((outcome) => ({
+      d: outcome.d,
+      listing: outcome.listing,
+      ...(outcome.problem === undefined ? {} : { refusal: listingRefusalCode(outcome.problem) }),
+      ...(outcome.foreign === true ? { foreign: true } : {}),
+    })),
     missedDefaults: result.missedDefaults,
   };
 }
@@ -509,9 +518,13 @@ export class HolderRequests {
       return;
     }
     const { key } = parsed.data;
+    if (parsed.data.request.kind === 'dismiss') {
+      return this.applyDismiss(request, key);
+    }
+    const handRequest = parsed.data.request;
     await this.notPendingIsDone(() =>
       this.deps.supervisor.applyControl(request.owner, async (handle) => {
-        const plan = planHandAnswer(handle.state, key, this.handRequest(handle, parsed.data));
+        const plan = planHandAnswer(handle.state, key, this.handRequest(handle, handRequest));
         if (!plan.ok) {
           await markRequest(db, request.owner, request.id, 'failed', this.now(), {
             problem: plan.problem,
@@ -533,6 +546,29 @@ export class HolderRequests {
   }
 
   /**
+   * Dismiss the unmatched payments of order `key` (D11): saved with the
+   * request marked applied, then its outcome written. An order that holds
+   * none (refunded or dismissed meanwhile, or never paid to) fails the request.
+   */
+  private async applyDismiss(request: AdminRequest, key: string): Promise<void> {
+    const { db } = this.deps;
+    await this.notPendingIsDone(() =>
+      this.deps.supervisor.applyControl(request.owner, async (handle) => {
+        const order = handle.state.orders[key];
+        if (order === undefined || !hasOpenUnmatched(order)) {
+          await markRequest(db, request.owner, request.id, 'failed', this.now(), {
+            problem: `${key} holds no unmatched payment`,
+          });
+          return;
+        }
+        order.unmatchedDismissed = true;
+        await handle.save(handle.state, { appliedRequest: request.id });
+        await setRequestResult(db, request.owner, request.id, { done: true });
+      }),
+    );
+  }
+
+  /**
    * Send a saved hand answer whose outcome was never written, as stored; true
    * when it was sent. One send only: a send that throws writes
    * `{ done: false, problem }` (the admin offers to send it again), so it
@@ -545,12 +581,18 @@ export class HolderRequests {
       await setRequestResult(db, request.owner, request.id, { problem: 'not a hand answer' });
       return false;
     }
+    // A dismissal sends nothing: its save already holds it, only the outcome is left to write.
+    if (parsed.data.request.kind === 'dismiss') {
+      await setRequestResult(db, request.owner, request.id, { done: true });
+      return true;
+    }
+    const handRequest = parsed.data.request;
     try {
       await this.deps.supervisor.applyControl(request.owner, async (handle) => {
         const plan = planHandAnswer(
           handle.state,
           parsed.data.key,
-          this.handRequest(handle, parsed.data),
+          this.handRequest(handle, handRequest),
         );
         const outcome = plan.ok
           ? await this.publishHand(request.owner, plan)
@@ -575,16 +617,16 @@ export class HolderRequests {
 
   private handRequest(
     handle: LedgerHandle,
-    payload: z.infer<typeof HandPayloadSchema>,
+    request: Exclude<z.infer<typeof HandPayloadSchema>['request'], { kind: 'dismiss' }>,
   ): HandRequest {
-    if (payload.request.kind === 'delivered') {
+    if (request.kind === 'delivered') {
       return { kind: 'delivered' };
     }
     return {
       kind: 'refunded',
-      tx: payload.request.tx,
-      amount: payload.request.amount,
-      ...(payload.request.asset === undefined ? {} : { asset: payload.request.asset }),
+      tx: request.tx,
+      amount: request.amount,
+      ...(request.asset === undefined ? {} : { asset: request.asset }),
       payoutAssets: activePayouts(handle.state, handle.owner).map((payout) => payout.caip19),
     };
   }

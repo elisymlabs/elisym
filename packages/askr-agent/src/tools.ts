@@ -1,4 +1,4 @@
-import { type CatalogItem, type Component, LIMITS, catalogAddress } from '@elisym/askr';
+import { type CatalogItem, type Component, LIMITS } from '@elisym/askr';
 import Decimal from 'decimal.js-light';
 import * as z from 'zod';
 import {
@@ -527,7 +527,11 @@ function resolveIds(catalog: StoreCatalog, state: TurnState, ids: string[]) {
   return { kept, dropped };
 }
 
-const addressOf = (item: CatalogItem) => catalogAddress(item.author, item.d);
+/**
+ * The address the answer names: the item's own (`30402:<selling store or author>:<d>`, owner
+ * catalog), the one the widget resolves by the owner and `d` into the same card.
+ */
+const addressOf = (item: CatalogItem) => item.address;
 
 const KNOWN_IDS = new WeakMap<StoreCatalog, IdsToStrip>();
 

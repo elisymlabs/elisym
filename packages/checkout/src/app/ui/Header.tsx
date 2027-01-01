@@ -1,5 +1,5 @@
 import type { StoreInfo } from '../session';
-import { shownText } from './text';
+import { shortTx, shownText } from './text';
 import { TrustChip } from './TrustChip';
 
 interface Props {
@@ -12,7 +12,8 @@ interface Props {
 /**
  * The product first, then who sells it and how far the store is verified - no
  * chip when the level is not known now (an order's old snapshot). Store text is
- * untrusted: rendered as text, clamped by CSS, the full value in `title`.
+ * untrusted: rendered as text, clamped by CSS, the full value in `title`. A
+ * listing written by another key of the store's owner names that key.
  */
 export function Header({ product, store, testNetwork }: Props) {
   const storeName = store === undefined ? undefined : (store.name ?? 'Unnamed store');
@@ -37,6 +38,11 @@ export function Header({ product, store, testNetwork }: Props) {
           )}
           {testNetwork ? <span class="badge">Test network</span> : null}
           {chip}
+        </p>
+      )}
+      {store?.listedBy === undefined ? null : (
+        <p class="listed-by" title={store.listedBy}>
+          Listed by another key of this store’s owner: {shortTx(store.listedBy)}
         </p>
       )}
     </header>

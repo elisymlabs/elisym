@@ -2,7 +2,7 @@ import type { Network } from '@elisym/pay-core';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Screen } from './controller';
-import type { Banner, StoreInfo, View } from './session';
+import { type Banner, type StoreInfo, storeInfoOf, type View } from './session';
 import { BannerNote } from './ui/BannerNote';
 import { ChainGlyph } from './ui/ChainGlyph';
 import { isPhone } from './ui/device';
@@ -151,10 +151,8 @@ function storeOf(view: View | undefined): StoreInfo | undefined {
     return undefined;
   }
   switch (view.kind) {
-    case 'offer': {
-      const { profile, level, domain } = view.offer.offer;
-      return { name: profile.name, level, ...(domain === undefined ? {} : { domain }) };
-    }
+    case 'offer':
+      return storeInfoOf(view.offer.offer);
     case 'working':
     case 'waiting_payment':
     case 'waiting_store':

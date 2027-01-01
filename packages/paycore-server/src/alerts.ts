@@ -28,7 +28,67 @@ export const ALERT_KINDS = {
   inboxRelaysRefused: 'inbox_relays_refused',
   /** The store moved to a new owner key (one row per move, on the former owner). */
   moved: 'moved',
+  /**
+   * Another writer of the owner catalog repriced a product the store sells
+   * by more than `FOREIGN_REPRICE_ALERT_BPS`, or more than
+   * `FOREIGN_REPRICE_ALERT_COUNT` such reprices came within an hour (D2):
+   * every catalog key sets PayCore prices.
+   */
+  foreignReprice: 'foreign_reprice',
 } as const;
+
+/** One foreign reprice the catalog watcher reported (merchant-node `ForeignReprice`, D2). */
+export interface ForeignRepriceNotice {
+  d: string;
+  author: string;
+  fromUsd: string;
+  toUsd: string;
+  reason: 'large_change' | 'many_reprices';
+}
+
+/**
+ * The watcher's log line of a foreign reprice (merchant-node `startCatalogWatcher`):
+ * `warning: <author> repriced <d> from <old> to <new> USD (<why>): ...`.
+ */
+const FOREIGN_REPRICE_LINE_RE =
+  /^warning: ([0-9a-f]{64}) repriced ([A-Za-z0-9._:-]{1,128}) from ([0-9.]+) to ([0-9.]+) USD \((a large change|many reprices within an hour)\)/u;
+
+/** A foreign reprice read back from the watcher's log line, or undefined for any other line. */
+export function foreignRepriceFromLog(line: string): ForeignRepriceNotice | undefined {
+  const match = FOREIGN_REPRICE_LINE_RE.exec(line);
+  if (match === null) {
+    return undefined;
+  }
+  const [, author, d, fromUsd, toUsd, why] = match;
+  if (author === undefined || d === undefined || fromUsd === undefined || toUsd === undefined) {
+    return undefined;
+  }
+  return {
+    d,
+    author,
+    fromUsd,
+    toUsd,
+    reason: why === 'a large change' ? 'large_change' : 'many_reprices',
+  };
+}
+
+/** Raise the D2 operator alert for a foreign reprice of `owner`'s store (one open row, refreshed per reprice). */
+export async function raiseForeignRepriceAlert(
+  db: Queryable,
+  owner: string,
+  reprice: ForeignRepriceNotice,
+  options: AlertOptions = {},
+): Promise<void> {
+  const why =
+    reprice.reason === 'large_change' ? 'a large change' : 'many foreign reprices within an hour';
+  await raiseAlert(
+    db,
+    owner,
+    ALERT_KINDS.foreignReprice,
+    `${reprice.author} repriced ${reprice.d} from ${reprice.fromUsd} to ${reprice.toUsd} USD (${why}): every catalog key sets PayCore prices`,
+    options,
+  );
+}
 
 export interface AlertOptions {
   /** Seconds. */

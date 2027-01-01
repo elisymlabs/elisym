@@ -1,3 +1,4 @@
+import { ASKR_RELAYS, MIRROR_RELAYS } from '@elisym/askr';
 import {
   DEFAULT_MAX_TOKENS,
   EFFORTS,
@@ -605,4 +606,28 @@ export function workerSettings(
     maxTokens: config.maxTokens,
     messagesPerIpPerDay: config.messagesPerIpPerDay,
   };
+}
+
+/**
+ * The offer relays catalog events (catalog keys' listings, the owner's 30497
+ * and 30490 and their deletions) are copied to beside the Askr relay (owner
+ * catalog): `ASKR_MIRROR_RELAYS` (comma separated, empty for none), else the
+ * public offer relays, but only while the server writes to the production
+ * Askr relay: a test or staging relay never copies to public ones.
+ */
+export function mirrorRelaysFromEnv(rawEnv: Env, relayUrl: string): string[] {
+  const configured = rawEnv.ASKR_MIRROR_RELAYS;
+  if (configured !== undefined) {
+    const relays = configured
+      .split(',')
+      .map((relay) => relay.trim())
+      .filter((relay) => relay !== '');
+    for (const relay of relays) {
+      if (!/^wss:\/\/[^\s/]+/.test(relay)) {
+        throw new Error(`ASKR_MIRROR_RELAYS: ${relay} is not a wss:// relay`);
+      }
+    }
+    return [...new Set(relays)].filter((relay) => relay !== relayUrl);
+  }
+  return relayUrl === ASKR_RELAYS[0] ? [...MIRROR_RELAYS] : [];
 }

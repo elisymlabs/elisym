@@ -46,17 +46,25 @@ export interface StoreProfile {
    * for a store that declares it - an older node refuses any other memo.
    */
   memoMarker: boolean;
+  /**
+   * The store sells its owner's catalog (tag `['catalog', '1']`): a buyer
+   * resolves a listing `d` across every key the owner authorizes to write the
+   * catalog, not only the store's own listings.
+   */
+  catalog: boolean;
 }
 
 export interface StoreProfileInput extends Omit<
   StoreProfile,
-  'ownerPubkey' | 'feeSupport' | 'memoMarker'
+  'ownerPubkey' | 'feeSupport' | 'memoMarker' | 'catalog'
 > {
   ownerPubkey: string;
   /** Declare protocol-fee v1 support: the `['fee', '1']` tag. */
   fee?: boolean;
   /** Declare that the node accepts marked Tempo memos: the `['memo-marker', '1']` tag. */
   memoMarker?: boolean;
+  /** Declare that the store sells the owner catalog: the `['catalog', '1']` tag. */
+  catalog?: boolean;
   createdAt?: number;
 }
 
@@ -66,6 +74,9 @@ const FEE_VERSION = '1';
 /** The tag a store's node declares that it accepts marked Tempo memos with. */
 export const MEMO_MARKER_TAG = 'memo-marker';
 export const MEMO_MARKER_VERSION = '1';
+/** The tag a store declares that it sells its owner's catalog with. */
+export const CATALOG_TAG = 'catalog';
+export const CATALOG_VERSION = '1';
 
 /** Build the store's kind 0. The caller signs it with the STORE key. */
 export function buildStoreProfileEvent(input: StoreProfileInput): EventTemplate {
@@ -90,6 +101,7 @@ export function buildStoreProfileEvent(input: StoreProfileInput): EventTemplate 
       ['owner', input.ownerPubkey],
       ...(input.fee === true ? [[FEE_TAG, FEE_VERSION]] : []),
       ...(input.memoMarker === true ? [[MEMO_MARKER_TAG, MEMO_MARKER_VERSION]] : []),
+      ...(input.catalog === true ? [[CATALOG_TAG, CATALOG_VERSION]] : []),
     ],
     content: JSON.stringify(content),
   };
@@ -117,6 +129,7 @@ export function parseStoreProfile(
   const profile: StoreProfile = {
     feeSupport: tagValues(event.tags, FEE_TAG).includes(FEE_VERSION),
     memoMarker: tagValues(event.tags, MEMO_MARKER_TAG).includes(MEMO_MARKER_VERSION),
+    catalog: tagValues(event.tags, CATALOG_TAG).includes(CATALOG_VERSION),
   };
   for (const key of PROFILE_FIELDS) {
     const value = Object.hasOwn(fields, key) ? fields[key] : undefined;

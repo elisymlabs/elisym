@@ -31,6 +31,17 @@
  *    `MIRROR_SEND_CAP` sends per store per sweep; a refusal is logged and
  *    tried again next period, never within this one.
  *
+ * The owner catalog (P3): the owner's authorizations - catalog keys (30497)
+ * and its other stores (30490, every `d` but S, whose own is swept above) -
+ * and their deletions (chunked `#a` naming each key they name, never an
+ * unfiltered kind 5 read), and each writer's listings and deletions of the
+ * `d`s the store knows (its products, its ledger's listings and every `d` its
+ * catalog watcher recorded; chunked `#d` / `#a`) are mirrored like the
+ * store's own: a K version, or one by another store S2 of the owner (a
+ * self-hosted node, which no sweep here covers), that buyers resolve through
+ * S must be on the required relay too, and so must the revocation that takes
+ * a writer out. The send cap grows by `MIRROR_SEND_CAP` per such writer.
+ *
  * A store that moved to a new owner key: until its latest move switched,
  * buyers still anchor on the former owner, so the former owner's payout
  * list, authorization and their deletions are swept as the owner's are;
@@ -43,6 +54,7 @@
  * Nothing is signed here and nothing but `mirror_swept_at` is stored.
  */
 import {
+  KIND_CATALOG_AUTH,
   KIND_DELETION,
   KIND_INBOX_RELAYS,
   KIND_PAYTO,
@@ -50,10 +62,16 @@ import {
   KIND_STORE_AUTH,
   KIND_STORE_PROFILE,
   NO_FUTURE_LIMIT,
+  authorityCandidates,
+  authorityDeletionFilters,
+  catalogWriters,
   newestDeletion,
   newestSigned,
   productAddress,
   storeAuthAddress,
+  tagValue,
+  tagValues,
+  writerListingFilters,
 } from '@elisym/commerce';
 import type { QueryPool } from '@merchant-node/checks';
 import { OFFER_RELAYS, PUBLISH_DEADLINE_MS } from '@merchant-node/constants';
@@ -75,7 +93,10 @@ import { storeMoves } from '../state/move-rows';
 export const MIRROR_SWEEP_SECS = 15 * 60;
 /** How often the server looks for stores whose sweep is due. */
 export const MIRROR_TICK_MS = 60_000;
-/** How many events one store's sweep sends at most. */
+/**
+ * How many events one store's sweep sends at most, and as much again per
+ * other writer of its owner catalog (each writer's listings are mirrored too).
+ */
 export const MIRROR_SEND_CAP = 50;
 /** How many due stores one tick takes at most (the rest wait for the next tick). */
 export const MIRROR_STORES_PER_TICK = 100;
@@ -179,8 +200,16 @@ export function payoutListAddress(owner: string): string {
   return `${KIND_PAYTO}:${owner}:`;
 }
 
-/** The store's listing ids: its products and every listing its ledger ever published (retired and sold-out too). */
-async function listingDs(db: Db, owner: string, signal: AbortSignal): Promise<string[]> {
+/**
+ * The store's listing ids (its products and every listing its ledger ever
+ * published, retired and sold-out too), and every owner-catalog `d` its
+ * catalog watcher recorded (other writers' products the store sells).
+ */
+async function listingDs(
+  db: Db,
+  owner: string,
+  signal: AbortSignal,
+): Promise<{ ds: string[]; catalogDs: string[] }> {
   const products = await db.query<{ d: string }>('select d from products where owner = $1', [
     owner,
   ]);
@@ -190,10 +219,120 @@ async function listingDs(db: Db, owner: string, signal: AbortSignal): Promise<st
   const [ledger] = await db.query<{ state: string }>('select state from ledgers where owner = $1', [
     owner,
   ]);
-  const listings: unknown =
-    ledger === undefined ? undefined : parseLedger(ledger.state, owner).listings;
+  const state = ledger === undefined ? undefined : parseLedger(ledger.state, owner);
+  const listings: unknown = state?.listings;
   const published = typeof listings === 'object' && listings !== null ? Object.keys(listings) : [];
-  return [...new Set([...products.map((product) => product.d), ...published])].sort();
+  const watched: unknown = state?.catalog?.watched;
+  const catalog = typeof watched === 'object' && watched !== null ? Object.keys(watched) : [];
+  const ds = [...new Set([...products.map((product) => product.d), ...published])].sort();
+  return { ds, catalogDs: [...new Set([...ds, ...catalog])].sort() };
+}
+
+/** What one side serves of the owner catalog besides the store's own events. */
+interface CatalogSide {
+  events: NostrEvent[];
+}
+
+/**
+ * The owner catalog's other writers as the default relays serve them: every
+ * key the catalog owners' active 30497s and 30490s authorize (`W`), the store
+ * key aside (its own listings are swept as the store's). More than a reader
+ * reads: none.
+ */
+export function catalogWritersOf(
+  events: readonly NostrEvent[],
+  owners: readonly string[],
+  storePubkey: string,
+  now: number,
+): string[] {
+  const writers = new Set<string>();
+  for (const owner of owners) {
+    const counted = catalogWriters(events, owner, now);
+    if (counted.ok) {
+      for (const key of counted.writers) {
+        writers.add(key);
+      }
+    }
+  }
+  writers.delete(storePubkey);
+  return [...writers].sort();
+}
+
+/** The `d`s a writer has a listing or a deletion of its own listing for, in `events`. */
+function writerDs(events: readonly NostrEvent[], writer: string): string[] {
+  const prefix = `${KIND_PRODUCT}:${writer}:`;
+  const ds = new Set<string>();
+  for (const event of events) {
+    if (event.pubkey !== writer) {
+      continue;
+    }
+    if (event.kind === KIND_PRODUCT) {
+      const d = tagValue(event.tags, 'd');
+      if (d !== undefined) {
+        ds.add(d);
+      }
+    } else if (event.kind === KIND_DELETION) {
+      for (const address of tagValues(event.tags, 'a')) {
+        if (address.startsWith(prefix)) {
+          ds.add(address.slice(prefix.length));
+        }
+      }
+    }
+  }
+  return [...ds].sort();
+}
+
+/**
+ * The addresses of the owner catalog a reader resolves through the store: the
+ * 30497s, the other stores' 30490s (S's own is a store address), the writers'
+ * listings.
+ */
+export function catalogAddresses(
+  owners: readonly string[],
+  events: readonly NostrEvent[],
+  writers: readonly string[],
+  storePubkey: string,
+): MirrorAddress[] {
+  const authorizations = (owner: string, kind: number): MirrorAddress[] =>
+    authorityCandidates(
+      events.filter((event) => event.kind === kind),
+      owner,
+    )
+      .filter((key) => kind !== KIND_STORE_AUTH || key !== storePubkey)
+      .map((key) => ({
+        kind,
+        author: owner,
+        d: key,
+        deletion: storeAuthAddress(owner, key, kind),
+        deletionCovers: true,
+      }));
+  return [
+    ...owners.flatMap((owner) => [
+      ...authorizations(owner, KIND_CATALOG_AUTH),
+      ...authorizations(owner, KIND_STORE_AUTH),
+    ]),
+    ...writers.flatMap((writer) =>
+      writerDs(events, writer).map((d) => ({
+        kind: KIND_PRODUCT,
+        author: writer,
+        d,
+        deletion: productAddress({ storePubkey: writer, d }),
+        deletionCovers: true,
+      })),
+    ),
+  ];
+}
+
+/** Read `filters` one after another (a relay limits the subscriptions open at once). */
+async function readAll(
+  read: (filter: Filter) => Promise<NostrEvent[]>,
+  filters: readonly Filter[],
+): Promise<NostrEvent[]> {
+  const events: NostrEvent[] = [];
+  for (const filter of filters) {
+    events.push(...(await read(filter)));
+  }
+  return events;
 }
 
 /**
@@ -544,7 +683,7 @@ export class MirrorSweeper {
     }
     const label = `mirror ${owner.slice(0, 12)}`;
     const timeoutMs = deps.readTimeoutMs ?? MIRROR_READ_TIMEOUT_MS;
-    const ds = await listingDs(deps.db, owner, signal);
+    const { ds, catalogDs } = await listingDs(deps.db, owner, signal);
     // A stop during the last ledger read: read nothing more.
     if (signal.aborted) {
       throw new SweepStopped();
@@ -588,18 +727,71 @@ export class MirrorSweeper {
         this.log(`${label}: ${deps.requiredRelay} not read (${reason}): skipped this round`);
         return { owner, outcome: 'skipped', reason };
       }
+      const readSource = (filter: Filter) =>
+        untilStopped(
+          pool
+            .querySync([...(deps.defaultRelays ?? OFFER_RELAYS)], filter, { maxWait: timeoutMs })
+            .catch(() => []),
+          signal,
+        );
+      // The owner catalog: the owners buyers anchor on (the former owner too, while switching).
+      const owners = [owner, ...former.anchored];
+      const catalog: { source: CatalogSide; required: CatalogSide } = {
+        source: { events: [] },
+        required: { events: [] },
+      };
+      let writers: string[] = [];
+      try {
+        const relay = await untilStopped(pool.ensureRelay(deps.requiredRelay), signal);
+        const readRequiredOne = (filter: Filter) =>
+          readRequired(relay, filter, auth, timeoutMs, signal);
+        const grantFilters = owners.map(
+          (author): Filter => ({ kinds: [KIND_CATALOG_AUTH, KIND_STORE_AUTH], authors: [author] }),
+        );
+        catalog.source.events.push(...(await readAll(readSource, grantFilters)));
+        catalog.required.events.push(...(await readAll(readRequiredOne, grantFilters)));
+        const both = [...catalog.source.events, ...catalog.required.events];
+        const deletionFilters = owners.flatMap((author) => {
+          const keys = authorityCandidates(both, author);
+          return keys.length === 0 ? [] : authorityDeletionFilters(author, keys);
+        });
+        catalog.source.events.push(...(await readAll(readSource, deletionFilters)));
+        catalog.required.events.push(...(await readAll(readRequiredOne, deletionFilters)));
+        writers = catalogWritersOf(catalog.source.events, owners, storePubkey, deps.now());
+        if (writers.length > 0 && catalogDs.length > 0) {
+          const listingFilters = writerListingFilters(writers, catalogDs);
+          catalog.source.events.push(...(await readAll(readSource, listingFilters)));
+          catalog.required.events.push(...(await readAll(readRequiredOne, listingFilters)));
+        }
+      } catch (error) {
+        if (error instanceof SweepStopped) {
+          throw error;
+        }
+        const reason = error instanceof RequiredNotRead ? error.message : errorText(error);
+        this.log(`${label}: ${deps.requiredRelay} not read (${reason}): skipped this round`);
+        return { owner, outcome: 'skipped', reason };
+      }
       const plan = mirrorPlan(
-        source,
-        required,
-        storeAddresses(owner, storePubkey, ds, former),
+        [...source, ...catalog.source.events],
+        [...required, ...catalog.required.events],
+        [
+          ...storeAddresses(owner, storePubkey, ds, former),
+          ...catalogAddresses(
+            owners,
+            [...catalog.source.events, ...catalog.required.events],
+            writers,
+            storePubkey,
+          ),
+        ],
         deps.now(),
       );
-      if (plan.length > MIRROR_SEND_CAP) {
-        this.log(`${label}: ${plan.length} events missing, ${MIRROR_SEND_CAP} sent this round`);
+      const sendCap = MIRROR_SEND_CAP * (1 + writers.length);
+      if (plan.length > sendCap) {
+        this.log(`${label}: ${plan.length} events missing, ${sendCap} sent this round`);
       }
       let sent = 0;
       let refused = 0;
-      for (const event of plan.slice(0, MIRROR_SEND_CAP)) {
+      for (const event of plan.slice(0, sendCap)) {
         const accepted = await untilStopped(
           publishToRelays(
             pool,

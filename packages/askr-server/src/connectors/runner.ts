@@ -1,7 +1,7 @@
 import {
   type CatalogItemInput,
   type ConnectorPlatform,
-  type SyncDiff,
+  type SyncOutcome,
   type SyncRelayClient,
   syncCatalog,
 } from '@elisym/askr';
@@ -30,7 +30,12 @@ export interface SkippedProduct {
 export type ConnectorSyncResult =
   | {
       status: 'ok';
-      diff: SyncDiff;
+      /**
+       * With the owner catalog's notes when there are any: products another
+       * writer edited since (left as they are), pending foreign versions, and
+       * offer relays that missed copies. Saved with the status, for the admin.
+       */
+      diff: SyncOutcome;
       /** `d` of every listing cut to the 2.1 caps: flagged "truncated" in the admin. */
       truncated: string[];
       skipped: SkippedProduct[];

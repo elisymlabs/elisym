@@ -207,6 +207,7 @@ export class AdminSession {
         addresses,
         this.listings,
         this.deps.now(),
+        opened.loaded.catalogOwner,
       );
     }
   }

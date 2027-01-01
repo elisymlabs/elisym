@@ -180,6 +180,20 @@ export interface StoreView {
    * delegate manages the store. Absent from a server before the Shopify app.
    */
   delegation?: { linked: boolean; active: boolean };
+  /** The server catalog key rotation (owner catalog D5); absent from a server before it. */
+  catalogRotation?: CatalogRotationView;
+}
+
+/**
+ * A server catalog key rotation: `next` is K' (null with none under way), `from` the key it
+ * replaces, `step` the last step done (0 to 4). `compromised`: the owner revoked the server K as
+ * compromised, so connectors and admin writes pause until the swap.
+ */
+export interface CatalogRotationView {
+  next: string | null;
+  from: string | null;
+  step: number;
+  compromised: boolean;
 }
 
 /** `GET /v1/admin/store/moved-settings`: what the previous owner key signed (K21). */

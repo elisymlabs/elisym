@@ -5,6 +5,7 @@ import {
   GENERIC_ERROR,
   GENERIC_REQUEST_FAILURE,
   MOVED_KEY,
+  REVOKED_KEY,
   alertMessage,
   errorMessage,
   requestFailureMessage,
@@ -57,6 +58,18 @@ describe('what the merchant reads', () => {
     expect(sentences.get('busy')).toContain('earlier change');
   });
 
+  it('says the owner catalog refusals in their own sentences (D10)', () => {
+    const sentences = ['revoked', 'too_many_writers', 'relay_unavailable'].map((code) =>
+      errorMessage(new ApiError(409, code)),
+    );
+    expect(new Set(sentences).size).toBe(3);
+    for (const sentence of sentences) {
+      expect(sentence).not.toBe(GENERIC_ERROR);
+    }
+    expect(sentences[0]).toBe(REVOKED_KEY);
+    expect(REVOKED_KEY).toContain('never authorized again');
+  });
+
   it('never carries a text the server or an exception sent', () => {
     for (const error of [
       new ApiError(500, 'internal', { message: LEAK }),
@@ -95,6 +108,7 @@ describe('what the merchant reads', () => {
       'drift',
       'setup_failed',
       'inbox_relays_refused',
+      'foreign_reprice',
     ]) {
       expect(alertMessage(kind), kind).not.toBe(GENERIC_ALERT);
     }

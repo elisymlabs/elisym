@@ -1,4 +1,4 @@
-import { KIND_PAYTO, KIND_STORE_AUTH } from '@elisym/commerce';
+import { KIND_PAYTO, KIND_STORE_AUTH, MAX_CATALOG_WRITERS } from '@elisym/commerce';
 import * as z from 'zod';
 import { publicBaseOf } from '../config';
 import type { Db } from '../db/db';
@@ -11,7 +11,9 @@ import {
   committedOwnerEvents,
   prepareOwnerEvent,
 } from '../owner-events';
-import { StoreMovedError, isSwitching, movedAway } from '../state/move-rows';
+import type { AuthorityRead } from '../relay/authority';
+import type { StoreCatalogRead } from '../relay/catalog';
+import { StoreMovedError, anchorOwner, isSwitching, movedAway } from '../state/move-rows';
 import {
   type MoveRefusal,
   type MoveRelayFacts,
@@ -24,10 +26,11 @@ import {
   canonicalPayouts,
   CreateStoreInputSchema,
   HandInputSchema,
-  ProductInputSchema,
+  HostedProductInputSchema,
   type Refusal,
   type StoreDirectory,
   type StoreRecord,
+  watchedCatalog,
 } from '../state/stores';
 import { authIdExpiry, recordAuthId } from './auth-ids';
 import { checkNip98 } from './nip98';
@@ -64,6 +67,8 @@ const MoveSchema = z
     payto: z.unknown(),
     auth: z.unknown(),
     revocation: z.unknown().optional(),
+    // O''s writer grants (30497), in the order prepare gave their templates.
+    grants: z.array(z.unknown()).max(MAX_CATALOG_WRITERS).optional(),
   })
   .strict();
 const CommitSchema = z
@@ -92,6 +97,17 @@ export interface AdminDeps {
   newestOnRelays?: (owner: string, kind: OwnerEventKind) => Promise<number | undefined>;
   /** PAYCORE_STORE_MOVES: the move routes answer 404 unless true. */
   storeMoves?: boolean;
+  /** PAYCORE_CATALOG (D11): the stores sell their owner's catalog. */
+  catalogEnabled?: boolean;
+  /**
+   * O's 30497 and 30490 and their deletions, read in full through the EOSE
+   * gate (`readOwnerAuthority`): read before a 30490 is prepared or committed
+   * and before a move (D10, the move's writer grants); a read that fails
+   * refuses the route. Unset: not read (tests).
+   */
+  ownerAuthority?: (owner: string) => Promise<AuthorityRead>;
+  /** The owner catalog the store sells (`readStoreCatalog`); unset or failed: the watcher's cache only. */
+  ownerCatalog?: (owner: string, storePubkey: string) => Promise<StoreCatalogRead>;
   /** Where a move's `moved` alert line goes (default: stderr). */
   log?: (line: string) => void;
 }
@@ -147,9 +163,21 @@ const REFUSAL_STATUS: Record<string, number> = {
   busy: 409,
   switching: 409,
   payouts_differ: 409,
+  revoked: 409,
+  too_many_writers: 409,
+  relay_unavailable: 503,
 };
 
-function refused(refusal: Refusal | OwnerEventRefusal | MoveRefusal): Response {
+/** O's authorizations could not be read in full: nothing that writes a 30490 or 30497 goes ahead (D10). */
+const RELAY_UNAVAILABLE = {
+  ok: false as const,
+  error: 'relay_unavailable',
+  message: "the owner's authorizations could not be read in full from the offer relays: try again",
+};
+
+function refused(
+  refusal: Refusal | OwnerEventRefusal | MoveRefusal | typeof RELAY_UNAVAILABLE,
+): Response {
   const { ok: _ok, ...body } = refusal;
   return json(body, REFUSAL_STATUS[refusal.error] ?? 400);
 }
@@ -267,20 +295,74 @@ export function createAdminApi(
     return json({ ...extra, request: requestView(done) }, done.state === 'applied' ? 200 : 422);
   };
 
+  /** O's authorizations in full, `undefined` when not read (no reader), `false` when the read failed. */
+  const authorityOf = async (owner: string) => {
+    if (deps.ownerAuthority === undefined) {
+      return undefined;
+    }
+    const read = await deps.ownerAuthority(owner);
+    return read.ok ? read.events : false;
+  };
+
   const newest = async (owner: string, kind: OwnerEventKind) => {
     const read = await deps.newestOnRelays?.(owner, kind);
-    return read === undefined ? {} : { newestOnRelays: read };
+    const base = read === undefined ? {} : { newestOnRelays: read };
+    if (kind !== KIND_STORE_AUTH) {
+      return base;
+    }
+    // D10: a 30490 only over a full read of O's authorizations and their deletions.
+    const authority = await authorityOf(owner);
+    if (authority === false) {
+      return RELAY_UNAVAILABLE;
+    }
+    return authority === undefined ? base : { ...base, authority };
   };
 
   /** What the relays serve for a move, read before any transaction (a read may take seconds). */
-  const moveFacts = async (owner: string, to: string): Promise<MoveRelayFacts> => {
-    const [paytoByTo, authByOwner] = await Promise.all([
+  const moveFacts = async (
+    owner: string,
+    to: string,
+  ): Promise<MoveRelayFacts | typeof RELAY_UNAVAILABLE> => {
+    const [paytoByTo, authByOwner, ownerAuthority, toAuthority] = await Promise.all([
       deps.newestOnRelays?.(to, KIND_PAYTO),
       deps.newestOnRelays?.(owner, KIND_STORE_AUTH),
+      authorityOf(owner),
+      authorityOf(to),
     ]);
+    if (ownerAuthority === false || toAuthority === false) {
+      return RELAY_UNAVAILABLE;
+    }
     return {
       ...(paytoByTo === undefined ? {} : { newestPaytoByTo: paytoByTo }),
       ...(authByOwner === undefined ? {} : { newestAuthByOwner: authByOwner }),
+      ...(ownerAuthority === undefined ? {} : { ownerAuthority }),
+      ...(toAuthority === undefined ? {} : { toAuthority }),
+    };
+  };
+
+  /**
+   * The owner catalog the store sells (P4: admin views = owner catalog): read
+   * from the relays when a reader is set and the read passes, else the
+   * catalog watcher's cache in the ledger. Anchored on the owner buyers
+   * anchor on (the former owner while a move switches).
+   */
+  const catalogView = async (store: StoreRecord) => {
+    const anchor = await anchorOwner(deps.db, store.storePubkey, store.owner);
+    const read = await deps.ownerCatalog?.(anchor, store.storePubkey);
+    if (read?.ok === true) {
+      return {
+        enabled: deps.catalogEnabled === true,
+        source: 'relays',
+        entries: read.entries,
+        pending: read.pending,
+      };
+    }
+    const state = await directory.ledgerState(store.owner);
+    return {
+      enabled: deps.catalogEnabled === true,
+      source: 'watcher',
+      entries: state === undefined ? [] : watchedCatalog(state, store.storePubkey),
+      pending: [],
     };
   };
 
@@ -336,7 +418,11 @@ export function createAdminApi(
       throw error;
     }
     const owner = first.pubkey;
-    const result = await moveStore(moves, owner, input.data, await moveFacts(owner, input.data.to));
+    const facts = await moveFacts(owner, input.data.to);
+    if ('ok' in facts) {
+      return refused(facts);
+    }
+    const result = await moveStore(moves, owner, input.data, facts);
     if (!result.ok) {
       return refused(result);
     }
@@ -395,11 +481,15 @@ export function createAdminApi(
       if (!input.success) {
         return json({ error: 'bad_request' }, 400);
       }
+      const facts = await moveFacts(owner, input.data.to);
+      if ('ok' in facts) {
+        return refused(facts);
+      }
       const result = await prepareMove(
         moves,
         owner,
         { to: input.data.to, payouts: input.data.payouts },
-        await moveFacts(owner, input.data.to),
+        facts,
       );
       if (!result.ok) {
         return refused(result);
@@ -462,20 +552,41 @@ export function createAdminApi(
         : refused(result);
     }
     if (route === 'GET /v1/admin/products') {
-      return json({ products: await directory.products(owner) }, 200);
+      // The store's drafts (with `basedOn`) and the owner catalog they sit in.
+      return json(
+        { products: await directory.products(owner), catalog: await catalogView(store) },
+        200,
+      );
     }
     const productPath = PRODUCT_PATH_RE.exec(url.pathname);
     if (productPath?.[1] !== undefined) {
       const d = decodeSegment(productPath[1]);
-      if (d === undefined) {
+      // D7: `.` and `..` are never a product id (nor a path segment).
+      if (d === undefined || d === '.' || d === '..') {
         return json({ error: 'bad_request' }, 400);
       }
       if (request.method === 'GET') {
         const product = await directory.product(owner, d);
-        return product === undefined ? json({ error: 'not_found' }, 404) : json({ product }, 200);
+        const catalog = await catalogView(store);
+        const effective = catalog.entries.find((entry) => entry.d === d);
+        if (product === undefined && effective === undefined) {
+          return json({ error: 'not_found' }, 404);
+        }
+        return json(
+          {
+            product: product ?? null,
+            catalog: {
+              enabled: catalog.enabled,
+              source: catalog.source,
+              effective: effective ?? null,
+              pending: catalog.pending.filter((version) => version.d === d),
+            },
+          },
+          200,
+        );
       }
       if (request.method === 'PUT') {
-        const input = ProductInputSchema.safeParse(parseJson(body));
+        const input = HostedProductInputSchema.safeParse(parseJson(body));
         if (!input.success) {
           return json(
             {
@@ -505,12 +616,11 @@ export function createAdminApi(
       if (!input.success) {
         return json({ error: 'bad_request' }, 400);
       }
-      const result = await prepareOwnerEvent(
-        ownerEvents,
-        owner,
-        input.data.kind,
-        await newest(owner, input.data.kind),
-      );
+      const relays = await newest(owner, input.data.kind);
+      if ('ok' in relays) {
+        return refused(relays);
+      }
+      const result = await prepareOwnerEvent(ownerEvents, owner, input.data.kind, relays);
       return result.ok
         ? json({ template: result.template, expiresAt: result.expiresAt }, 200)
         : refused(result);
@@ -521,12 +631,11 @@ export function createAdminApi(
         return json({ error: 'malformed' }, 400);
       }
       const kind = input.data.event.kind;
-      const result = await commitOwnerEvent(
-        ownerEvents,
-        owner,
-        input.data.event,
-        await newest(owner, kind),
-      );
+      const relays = await newest(owner, kind);
+      if ('ok' in relays) {
+        return refused(relays);
+      }
+      const result = await commitOwnerEvent(ownerEvents, owner, input.data.event, relays);
       if (!result.ok) {
         return refused(result);
       }

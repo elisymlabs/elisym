@@ -41,13 +41,15 @@ import {
   claimPayment,
   clearFeeUnresolved,
   isTempoReport,
+  noteUnmatchedPayment,
   openOrders,
   recordPayment,
 } from './ledger';
 import { TEMPO_HASH_RE } from './order-rules';
 import { orderProductD } from './products';
+import { scanTerms } from './scan-terms';
 import { type CatchUpResult, type PaymentCheck, contextNow, noteUnresolved } from './solana';
-import { type OfferTerms, termsAt, termsSince, termsSinceAll } from './terms';
+import { type OfferTerms, termsAt, termsSince } from './terms';
 
 export interface TempoContext {
   client: Eip1193Client;
@@ -701,10 +703,8 @@ export async function catchUpTempo(
   }
   const oldest = Math.min(...open.map((order) => order.createdAt));
   // Every product's terms: the scan only finds legs, each judged for its order's product.
-  const candidates = tempoTerms(
-    termsSinceAll(state.terms, oldest - ORDER_SCAN_MARGIN_SECS),
-    context,
-  );
+  // Every payout-list coin too: a payment matching no terms is found and kept as refundable (D11).
+  const candidates = tempoTerms(scanTerms(state, oldest - ORDER_SCAN_MARGIN_SECS), context);
   if (candidates.length === 0) {
     return result;
   }
@@ -723,7 +723,13 @@ export async function catchUpTempo(
   // Grouped by (order, hash): one check sees every leg the scans found for it.
   const matches = new Map<
     string,
-    { order: MerchantOrder; hash: string; legs: TempoTransferLog[]; checkedAt: number }
+    {
+      order: MerchantOrder;
+      hash: string;
+      legs: TempoTransferLog[];
+      checkedAt: number;
+      caip19: string;
+    }
   >();
   const pairs = new Map<string, TempoTerms[]>();
   for (const candidate of candidates) {
@@ -768,6 +774,7 @@ export async function catchUpTempo(
           hash,
           legs: [leg],
           checkedAt: order.recheckedAt?.[hash] ?? 0,
+          caip19: terms[0]?.terms.caip19 ?? '',
         });
       } else {
         match.legs.push(leg);
@@ -775,7 +782,7 @@ export async function catchUpTempo(
     }
   }
   const sorted = [...matches.values()].sort((left, right) => left.checkedAt - right.checkedAt);
-  for (const { order, hash, legs } of sorted.slice(0, MAX_RECHECKS_PER_SWEEP)) {
+  for (const { order, hash, legs, caip19 } of sorted.slice(0, MAX_RECHECKS_PER_SWEEP)) {
     if (order.paid !== undefined) {
       continue;
     }
@@ -794,6 +801,16 @@ export async function catchUpTempo(
         order.refusedTxs = [...(order.refusedTxs ?? []), hash];
       }
       clearFeeUnresolved(order, hash);
+      // A transfer to the owner under this order's memo that matched no terms (D11).
+      if (
+        caip19 !== '' &&
+        check.reason === 'not_a_payment_for_this_order' &&
+        noteUnmatchedPayment(order, hash, caip19, now)
+      ) {
+        (result.warnings ??= []).push(
+          `${order.key} ${hash}: a payment to the owner that matched no terms; refund it (see orders)`,
+        );
+      }
     } else if (check.kind === 'no_leg') {
       if (order.tempoNoLeg?.includes(hash) !== true) {
         order.tempoNoLeg = [...(order.tempoNoLeg ?? []), hash];

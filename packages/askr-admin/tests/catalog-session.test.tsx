@@ -11,6 +11,7 @@ import {
   OWNER,
   SERVER_KEY,
   OWNER_KEY,
+  authorizedReader,
   catalogSyncOf,
   fakeApi,
   fakeReader,
@@ -92,7 +93,7 @@ const RELAY = () =>
   fakeReader([signedConfig(OWNER_KEY, 'Tea', NOW - 10), listing(MUG), listing(TEAPOT)]);
 
 async function mountSession(api: AdminClient, strict = false) {
-  const deps = sessionDeps(api, RELAY());
+  const deps = sessionDeps(api, authorizedReader(RELAY()));
   const session = (
     <Session deps={deps} onSignOut={() => undefined} onReplaceKey={() => undefined} />
   );
@@ -440,7 +441,7 @@ describe('the session catalog queue, round 13', () => {
     });
     mounted = await mount(
       <Session
-        deps={sessionDeps(api, fakeReader([shopConfig]))}
+        deps={sessionDeps(api, authorizedReader(fakeReader([shopConfig])))}
         onSignOut={() => undefined}
         onReplaceKey={() => undefined}
       />,

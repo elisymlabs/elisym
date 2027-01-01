@@ -20,6 +20,7 @@ import {
   type SessionDeps,
   type View,
 } from '../src/app/session';
+import { REFUSALS } from '../src/app/ui/text';
 import { IndexedDbOrderBackend, openOrderDatabase } from '../src/core/order-store-idb';
 import type { CheckoutParams, CheckoutState } from '../src/embed/protocol';
 /**
@@ -587,6 +588,24 @@ describe('a refused page and the orders this browser has', () => {
     expect(await openPage(params(world), PAGE, refusing(world))).toMatchObject({
       kind: 'offer',
       followOnly: { orderId: plain.orderId },
+    });
+  });
+
+  it('an owner-catalog refusal follows an order of the product in its own words', async () => {
+    const world = await browser();
+    const plain = await paidOrder(world, undefined);
+    const opened = await openPage(params(world), PAGE, {
+      ...refusing(world),
+      loadOffer: async () => ({ ok: false, refusal: 'relay_unavailable', message: 'partial' }),
+    });
+    expect(opened).toMatchObject({
+      kind: 'offer',
+      followOnly: {
+        reason: 'offer_refused',
+        message: REFUSALS.store_unreachable,
+        orderId: plain.orderId,
+      },
+      refusal: { kind: 'refused', reason: 'store_unreachable' },
     });
   });
 

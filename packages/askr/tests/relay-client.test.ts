@@ -1,9 +1,10 @@
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { matchFilter } from 'nostr-tools/filter';
 import { describe, expect, it } from 'vitest';
+import { ASKR_RELAYS } from '../src/constants';
 import { buildCatalogAuth } from '../src/events/catalog-auth';
 import { type SyncRelayConnection, connectSyncClient, relaySyncClient } from '../src/relay-client';
-import { MAX_EVENTS_PER_SECOND, syncCatalog } from '../src/sync';
+import { MAX_EVENTS_PER_SECOND, MIRROR_RELAYS, syncCatalog } from '../src/sync';
 import { NOW, sign, testKey } from './fixtures';
 
 const AUTHOR = 'a'.repeat(64);
@@ -276,5 +277,44 @@ describe('relaySyncClient', () => {
       /timed out/,
     );
     expect(closed).toBe(2);
+  });
+
+  it('connectSyncClient copies to the offer relays only from the Askr relay, over lazily opened connections it closes', async () => {
+    const opened = new Map<string, FakeConnection & { closed: number }>();
+    const open = (url: string) => {
+      const connection = Object.assign(new FakeConnection([]), {
+        closed: 0,
+        connect: async () => undefined,
+        close() {
+          connection.closed += 1;
+        },
+      });
+      opened.set(url, connection);
+      return connection;
+    };
+    const askrRelay = ASKR_RELAYS[0] ?? '';
+    const client = await connectSyncClient(askrRelay, open);
+    expect(client.mirror?.relays).toEqual(MIRROR_RELAYS);
+    // Reads never open a mirror connection.
+    await client.query([], FILTER);
+    expect([...opened.keys()]).toEqual([askrRelay]);
+    const published = event(1, 1_000);
+    for (const relay of MIRROR_RELAYS) {
+      await client.mirror?.publish(relay, published);
+      await client.mirror?.publish(relay, published);
+    }
+    for (const relay of MIRROR_RELAYS) {
+      expect(opened.get(relay)?.published).toEqual([published, published]);
+    }
+    expect(opened.size).toBe(1 + MIRROR_RELAYS.length);
+    client.close();
+    expect([...opened.values()].every((connection) => connection.closed === 1)).toBe(true);
+
+    const local = await connectSyncClient('ws://localhost:7777', open);
+    expect(local.mirror).toBeUndefined();
+    const chosen = await connectSyncClient('ws://localhost:7777', open, {
+      mirrorRelays: ['ws://localhost:7778', 'ws://localhost:7777'],
+    });
+    expect(chosen.mirror?.relays).toEqual(['ws://localhost:7778']);
   });
 });

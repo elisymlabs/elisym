@@ -1,7 +1,8 @@
 import type { Filter, NostrEvent } from 'nostr-tools';
 import { matchFilter } from 'nostr-tools/filter';
 import { Relay } from 'nostr-tools/relay';
-import type { SyncRelayClient } from './sync';
+import { ASKR_RELAYS } from './constants';
+import { MIRROR_RELAYS, type SyncRelayClient } from './sync';
 
 /**
  * One page of a history read. A shorter page ends the read, which holds only
@@ -149,13 +150,72 @@ export interface ConnectableRelay extends SyncRelayConnection {
   close(): void;
 }
 
+export interface ConnectSyncClientOptions {
+  /**
+   * Offer relays catalog events are copied to after `url` took them (owner
+   * catalog). Default: the other offer relays when `url` is the Askr relay,
+   * none for any other (a test or local relay never reaches public ones).
+   */
+  mirrorRelays?: readonly string[];
+}
+
+/** Lazily opened connections to the mirror relays, one per relay, reused for the run. */
+function mirrorOf(
+  relays: readonly string[],
+  open: (url: string) => ConnectableRelay,
+): { mirror: NonNullable<SyncRelayClient['mirror']>; close: () => void } {
+  const connections = new Map<string, Promise<ConnectableRelay>>();
+  const connected = new Set<ConnectableRelay>();
+  const connectionTo = (url: string): Promise<ConnectableRelay> => {
+    let connection = connections.get(url);
+    if (connection === undefined) {
+      const relay = open(url);
+      connected.add(relay);
+      connection = relay.connect({ timeout: CONNECTION_TIMEOUT_MS }).then(
+        () => relay,
+        (error: unknown) => {
+          connections.delete(url);
+          connected.delete(relay);
+          relay.close();
+          throw error;
+        },
+      );
+      connections.set(url, connection);
+    }
+    return connection;
+  };
+  return {
+    mirror: {
+      relays,
+      async publish(url, event) {
+        const relay = await connectionTo(url);
+        if (!relay.connected) {
+          connections.delete(url);
+          connected.delete(relay);
+          throw new Error(DISCONNECTED);
+        }
+        await relay.publish(event);
+      },
+    },
+    close: () => {
+      for (const relay of connected) {
+        relay.close();
+      }
+      connected.clear();
+      connections.clear();
+    },
+  };
+}
+
 /**
- * A client on its own connection to `url`; `close` ends it. A connection that
- * fails or times out is closed too, so a socket that opens late is not left behind.
+ * A client on its own connection to `url`; `close` ends it, and the mirror
+ * connections it opened. A connection that fails or times out is closed too,
+ * so a socket that opens late is not left behind.
  */
 export async function connectSyncClient(
   url: string,
   open: (url: string) => ConnectableRelay = (relayUrl) => new Relay(relayUrl),
+  options: ConnectSyncClientOptions = {},
 ): Promise<SyncRelayClient & { close: () => void }> {
   const relay = open(url);
   try {
@@ -164,5 +224,19 @@ export async function connectSyncClient(
     relay.close();
     throw error;
   }
-  return { ...relaySyncClient(relay), close: () => relay.close() };
+  const mirrorRelays = (
+    options.mirrorRelays ?? (ASKR_RELAYS.includes(url) ? MIRROR_RELAYS : [])
+  ).filter((mirrorUrl) => mirrorUrl !== url);
+  if (mirrorRelays.length === 0) {
+    return { ...relaySyncClient(relay), close: () => relay.close() };
+  }
+  const { mirror, close } = mirrorOf(mirrorRelays, open);
+  return {
+    ...relaySyncClient(relay),
+    mirror,
+    close: () => {
+      relay.close();
+      close();
+    },
+  };
 }

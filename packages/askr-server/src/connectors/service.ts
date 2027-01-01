@@ -214,6 +214,13 @@ export class ConnectorService {
     if (store.status !== 'active') {
       return { status: 'error', message: 'The store is not active' };
     }
+    // The owner revoked K as compromised: nothing is written as it until a rotation swaps in K'.
+    if (store.catalogKeyCompromised) {
+      return {
+        status: 'error',
+        message: 'The catalog key was revoked as compromised: finish the catalog key rotation',
+      };
+    }
     const config = this.deps.configFor(store.owner) ?? (await this.deps.readConfig?.(store.owner));
     const refusal = configRefusal(config, store, connector);
     if (refusal !== undefined || config === undefined) {

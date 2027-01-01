@@ -90,6 +90,8 @@ describe('hosted admin client against the real admin API', () => {
       inboxRelays: [RELAY],
       pendingMaxProducts: 20,
       storeMoves: false,
+      catalog: false,
+      storeRemovalModes: ['compromised'],
     });
   });
 

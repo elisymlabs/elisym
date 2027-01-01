@@ -62,12 +62,26 @@ export interface MerchantConfig extends StoreConfig {
   evm?: Partial<Record<Eip3009Slug, EvmChainConfig>>;
   /** Where the node tells the merchant's backend about each payment it verified. */
   webhook?: WebhookConfig;
+  /**
+   * Declare that the store sells its owner's catalog (`['catalog', '1']` in
+   * the store profile): buyers then take a listing by any key the owner
+   * authorizes. Off by default until the rollout (D11): older checkouts and
+   * clients pick the store's own listings only.
+   */
+  catalog?: boolean;
 }
+
+/** Webhook events a receiver opts into besides `order.paid` (D2). */
+export const OPT_IN_WEBHOOK_EVENTS = ['catalog.foreign_reprice'] as const;
+
+export type OptInWebhookEvent = (typeof OPT_IN_WEBHOOK_EVENTS)[number];
 
 export interface WebhookConfig {
   url: string;
   /** Allows `http:`, and a host that is not a public DNS name (local tests). */
   allowInsecure?: boolean;
+  /** Events sent besides `order.paid`: only those listed (a receiver may class an unknown one as a failure). */
+  events?: OptInWebhookEvent[];
 }
 
 /** At most this many inbox relays: each is read and written for every order. */
@@ -184,11 +198,16 @@ const configSchema = z
       .min(1)
       .max(MAX_INBOX_RELAYS),
     payouts: payoutsSchema,
-    // Only `order.paid` for now: an `events` list can come later without a break.
+    // `order.paid` always; other events only when listed.
     webhook: z
-      .object({ url: z.string(), allowInsecure: z.boolean().optional() })
+      .object({
+        url: z.string(),
+        allowInsecure: z.boolean().optional(),
+        events: z.array(z.enum(OPT_IN_WEBHOOK_EVENTS)).optional(),
+      })
       .strict()
       .optional(),
+    catalog: z.boolean().optional(),
   })
   .strict()
   .superRefine((config, context) => {

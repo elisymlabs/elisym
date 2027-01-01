@@ -4,7 +4,7 @@ import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StoreShell } from '../../src/hosted/components/StoreShell';
 import { ApiError } from '../../src/hosted/lib/api';
-import { GENERIC_REQUEST_FAILURE } from '../../src/hosted/lib/errors';
+import { GENERIC_REQUEST_FAILURE, REVOKED_KEY } from '../../src/hosted/lib/errors';
 import {
   DONE,
   FOLLOW_ATTEMPTS,
@@ -505,6 +505,42 @@ describe('authorizing PayCore', () => {
     });
     await click(buttonNamed(container, 'Authorize PayCore'));
     await settle(() => text(container).includes(TEMPLATE_PROBLEMS[problem]));
+    expect(signEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('re-authorizing a revoked key (D10)', () => {
+  it.each(['prepareOwnerEvent', 'commitOwnerEvent'] as const)(
+    'says the store key was revoked for good when %s is refused, never the server text',
+    async (step) => {
+      const refuse = async () => {
+        throw new ApiError(409, 'revoked', { message: LEAK });
+      };
+      const { container } = await open(storeView({ status: 'active' }), {
+        prepareOwnerEvent:
+          step === 'prepareOwnerEvent'
+            ? refuse
+            : async () => ({ template: authorizationTemplate(), expiresAt: NOW + 900 }),
+        commitOwnerEvent: refuse,
+      });
+      await click(buttonNamed(container, 'Authorize PayCore'));
+      if (step === 'commitOwnerEvent') {
+        await settle(() => container.querySelector('#confirm-owner-event') !== null);
+        await click(signButton(container));
+      }
+      await settle(() => text(container).includes(REVOKED_KEY));
+      expect(text(container)).not.toContain(LEAK);
+    },
+  );
+
+  it('says the relays could not be read in full, so nothing was signed', async () => {
+    const { container, signEvent } = await open(storeView({ status: 'active' }), {
+      prepareOwnerEvent: async () => {
+        throw new ApiError(503, 'relay_unavailable');
+      },
+    });
+    await click(buttonNamed(container, 'Authorize PayCore'));
+    await settle(() => text(container).includes('could not be read in full'));
     expect(signEvent).not.toHaveBeenCalled();
   });
 });

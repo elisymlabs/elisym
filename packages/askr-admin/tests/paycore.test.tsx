@@ -6,6 +6,7 @@ import {
   KIND_CONFIG,
   type StoreConfig,
   buildCatalogAuth,
+  buildCatalogRevocation,
   buildConfigEvent,
   parseConfig,
 } from '@elisym/askr';
@@ -359,7 +360,14 @@ describe('discovery and detection', () => {
       NOW,
     );
     expect(noNames).toEqual([
-      { key: STORE, active: true, mode: 'hosted', operator: 'elisym.network', newestAt: NOW - 100 },
+      {
+        key: STORE,
+        active: true,
+        mode: 'hosted',
+        operator: 'elisym.network',
+        newestAt: NOW - 100,
+        catalog: false,
+      },
     ]);
   });
 });
@@ -372,46 +380,70 @@ describe('a PayCore form', () => {
       keys: KEYS,
       signer,
       now: NOW,
+      authorityEvents: [],
       ...(authorized === undefined ? {} : { authorized }),
     });
 
-  it('saves as a catalog of the store key with the policies on the server key, and authorizes both', async () => {
-    const [config, storeAuth, serverAuth, ...rest] = await sign(PAYCORE_FORM);
+  it('saves as a catalog of the store key with the policies on the server key, and authorizes the server key only', async () => {
+    // An active 30490 already makes the store a writer of the owner catalog: no 30497 for it.
+    const [config, serverAuth, ...rest] = await sign(PAYCORE_FORM);
     expect(rest).toEqual([]);
-    if (config === undefined || storeAuth === undefined || serverAuth === undefined) {
-      throw new Error('three events expected');
+    if (config === undefined || serverAuth === undefined) {
+      throw new Error('two events expected');
     }
     const parsed = configOf(config);
     expect(parsed.source).toEqual({ kind: 'catalog' });
     expect(parsed.catalogKey).toBe(STORE);
     expect(parsed.policyKey).toBe(SERVER_KEY);
-    expect(storeAuth.kind).toBe(KIND_CATALOG_AUTH);
-    expect(dOf(storeAuth)).toBe(STORE);
-    expect(modeOf(storeAuth)).toEqual(['mode', 'hosted', 'elisym.network']);
+    expect(serverAuth.kind).toBe(KIND_CATALOG_AUTH);
     expect(dOf(serverAuth)).toBe(SERVER_KEY);
     expect(modeOf(serverAuth)).toEqual(['mode', 'hosted']);
   });
 
-  it("mirrors the store's 30490: a self-host store's 30497 carries no operator", async () => {
+  it('a store with an active 30490 needs no 30497, whatever its mode or operator', () => {
     const link: PayCoreLink = { key: STORE, active: true, mode: 'self-host' };
-    const [, storeAuth] = await sign({ ...PAYCORE_FORM, payCore: link });
-    expect(storeAuth === undefined ? undefined : modeOf(storeAuth)).toEqual(['mode', 'self-host']);
-    // An operator on a self-host link is never written.
     expect(
       authorizationsOf(
         { ...PAYCORE_FORM, payCore: { ...link, operator: 'x.example' } },
         SERVER_KEY,
       ),
+    ).toEqual([{ key: SERVER_KEY, mode: 'hosted' }]);
+    // One whose 30490 is not active cannot be linked: listed with no mode, refused on signing.
+    expect(
+      authorizationsOf({ ...PAYCORE_FORM, payCore: { ...link, active: false } }, SERVER_KEY),
     ).toEqual([
-      { key: STORE, mode: 'self-host' },
+      { key: STORE, mode: undefined },
       { key: SERVER_KEY, mode: 'hosted' },
     ]);
   });
 
   it('signs no 30497 a key already has: a save of an authorized PayCore store signs the config only', async () => {
-    expect(await sign(PAYCORE_FORM, new Set([STORE, SERVER_KEY]))).toHaveLength(1);
+    expect(await sign(PAYCORE_FORM, new Set([SERVER_KEY]))).toHaveLength(1);
     const [, only] = await sign(PAYCORE_FORM, new Set([STORE]));
     expect(only === undefined ? undefined : dOf(only)).toBe(SERVER_KEY);
+  });
+
+  it('refuses to authorize again a key the owner revoked (D10)', async () => {
+    const revocation = finalizeEvent(buildCatalogRevocation(SERVER_KEY, NOW - 10), OWNER_KEY);
+    await expect(
+      signStoreEvents({
+        form: PAYCORE_FORM,
+        keys: KEYS,
+        signer,
+        now: NOW,
+        authorityEvents: [revocation],
+      }),
+    ).rejects.toThrow(/you revoked it/);
+    // Without the revocation it signs.
+    expect(
+      await signStoreEvents({
+        form: PAYCORE_FORM,
+        keys: KEYS,
+        signer,
+        now: NOW,
+        authorityEvents: [],
+      }),
+    ).toHaveLength(2);
   });
 
   it('locks the currency to USD', () => {
@@ -743,7 +775,7 @@ describe('the embed code of a PayCore store', () => {
 });
 
 describe('the catalog keys list', () => {
-  it('names a store key with a 30490 as the PayCore store, inactive or not', async () => {
+  it('names a store key with an active 30490 as a PayCore store writing through PayCore, and an inactive one as no writer', async () => {
     const config = configOf(payCoreConfigEvent());
     mounted = await mount(
       <CatalogKeys
@@ -753,8 +785,11 @@ describe('the catalog keys list', () => {
       />,
     );
     const { container } = mounted;
-    await settle(() => (container.textContent ?? '').includes('your PayCore store'));
-    expect(container.textContent).not.toContain('authorization inactive');
+    await settle(() =>
+      (container.textContent ?? '').includes('writes your catalog through PayCore'),
+    );
+    // Its 30497 does not take it out either: no Revoke is offered for it.
+    expect(container.textContent).toContain('revoking its catalog key here would not take it out');
     await mounted.unmount();
     mounted = await mount(
       <CatalogKeys
@@ -764,9 +799,10 @@ describe('the catalog keys list', () => {
       />,
     );
     const inactive = mounted.container;
-    await settle(() =>
-      (inactive.textContent ?? '').includes('your PayCore store (authorization inactive)'),
-    );
+    // Revoked as a store, it writes only through its catalog key now, which can be revoked.
+    await settle(() => (inactive.textContent ?? '').includes(npubOf(STORE)));
+    expect(inactive.textContent).not.toContain('writes your catalog through PayCore');
+    expect(buttonNamed(inactive, 'Revoke')).toBeDefined();
   });
 });
 
@@ -862,15 +898,16 @@ describe('linking and leaving a PayCore store', () => {
       }
       expect(store.mode).toBe('hosted');
       const form = { ...PAYCORE_FORM, payCore: { ...store } };
-      await expect(signStoreEvents({ form, keys: KEYS, signer, now: NOW })).rejects.toThrow(
-        /^PayCore store: its authorization is not active/u,
-      );
+      await expect(
+        signStoreEvents({ form, keys: KEYS, signer, now: NOW, authorityEvents: [] }),
+      ).rejects.toThrow(/^PayCore store: its authorization is not active/u);
       // With its 30497 in force, the settings still save.
       const saved = await signStoreEvents({
         form,
         keys: KEYS,
         signer,
         now: NOW,
+        authorityEvents: [],
         authorized: new Set([STORE, SERVER_KEY]),
       });
       expect(saved).toHaveLength(1);
@@ -885,22 +922,34 @@ describe('linking and leaving a PayCore store', () => {
       merchantKey: npubOf(merchant),
     };
     expect(authorizationsOf(form, SERVER_KEY)).toEqual([{ key: merchant, mode: 'self-host' }]);
-    const [, auth, ...rest] = await signStoreEvents({ form, keys: KEYS, signer, now: NOW });
+    const [, auth, ...rest] = await signStoreEvents({
+      form,
+      keys: KEYS,
+      signer,
+      now: NOW,
+      authorityEvents: [],
+    });
     expect(rest).toEqual([]);
     expect(auth === undefined ? undefined : modeOf(auth)).toEqual(['mode', 'self-host']);
     expect(auth === undefined ? undefined : dOf(auth)).toBe(merchant);
   });
 
   it('dates each 30497 for its own key', async () => {
-    const [, storeAuth, serverAuth] = await signStoreEvents({
-      form: PAYCORE_FORM,
+    const merchant = getPublicKey(generateSecretKey());
+    const form: StoreForm = { ...PAYCORE_FORM, source: 'catalog', merchantKey: npubOf(merchant) };
+    const [, merchantAuth, ...rest] = await signStoreEvents({
+      form: {
+        ...form,
+        keptPolicy: { source: 'catalog', catalogKey: merchant, policyKey: SERVER_KEY },
+      },
       keys: KEYS,
       signer,
       now: NOW,
-      authCreatedAt: (key) => (key === STORE ? NOW + 5 : NOW + 9),
+      authorityEvents: [],
+      authCreatedAt: (key) => (key === merchant ? NOW + 5 : NOW + 9),
     });
-    expect(storeAuth?.created_at).toBe(NOW + 5);
-    expect(serverAuth?.created_at).toBe(NOW + 9);
+    expect(merchantAuth?.created_at).toBe(NOW + 5);
+    expect(rest.map((event) => event.created_at)).toEqual([NOW + 9]);
   });
 });
 

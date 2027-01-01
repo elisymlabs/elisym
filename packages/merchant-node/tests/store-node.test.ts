@@ -1,5 +1,16 @@
-import { buildOrderMessage, wrapOrderMessage } from '@elisym/commerce';
+import {
+  KIND_CATALOG_AUTH,
+  KIND_PAYTO,
+  KIND_STORE_AUTH,
+  OFFER_RELAYS,
+  buildOrderMessage,
+  buildProductEvent,
+  buildStoreAuthEvent,
+  wrapOrderMessage,
+} from '@elisym/commerce';
 import type { Filter, NostrEvent } from 'nostr-tools';
+import { matchFilter } from 'nostr-tools/filter';
+import { finalizeEvent } from 'nostr-tools/pure';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MerchantConfig } from '../src/config';
 import { CATCH_UP_INTERVAL_MS, WEBHOOK_TICK_MS } from '../src/constants';
@@ -628,6 +639,7 @@ const ORDER_ID = 'b3a7c2d4-0000-4000-8000-00000000c001';
 const SIG = signatureOf(7);
 const PRODUCT: Product = {
   d: D,
+  dir: D,
   title: 'Course',
   description: 'A course.',
   priceUsd: '1',
@@ -823,5 +835,82 @@ describe('a store node end to end', () => {
     await stopping;
     await settle();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('the catalog watcher in a running store (P3)', () => {
+  it('records the terms of another writer version once the gate relay set is read through, and saves', async () => {
+    const owner = key();
+    const catalogKey = key();
+    const usdc =
+      'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1/token:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
+    const payout = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+    const auth = (kind: number, of: string) =>
+      finalizeEvent(
+        {
+          ...buildStoreAuthEvent({ storePubkey: of, mode: 'self-host', createdAt: T0 - 900 }),
+          kind,
+        },
+        owner.secretKey,
+      );
+    const stored = [
+      auth(KIND_STORE_AUTH, STORE.pubkey),
+      auth(KIND_CATALOG_AUTH, catalogKey.pubkey),
+      finalizeEvent(
+        { kind: KIND_PAYTO, created_at: T0 - 900, tags: [['accept', usdc, payout]], content: '' },
+        owner.secretKey,
+      ),
+      finalizeEvent(
+        buildProductEvent({
+          d: 'k-mug',
+          title: 'Mug',
+          price: { amount: '7', currency: 'USD' },
+          createdAt: T0 - 60,
+        }),
+        catalogKey.secretKey,
+      ),
+    ];
+    const ledger = emptyLedger();
+    ledger.payto = {
+      createdAt: T0 - 900,
+      payouts: JSON.stringify([{ caip19: usdc, address: payout }]),
+    };
+    const { pool, events, node } = await setup(undefined, {
+      state: ledger,
+      ownerPubkey: owner.pubkey,
+      catalogEnabled: true,
+    });
+    // The paged reads of each relay's stored history find nothing more than the subscriptions served.
+    for (const relay of OFFER_RELAYS) {
+      pool.readsThrough.add(relay);
+    }
+    const answer = () => {
+      for (const subscription of pool.live) {
+        if (subscription.closed || !OFFER_RELAYS.includes(subscription.relays[0] ?? '')) {
+          continue;
+        }
+        for (const event of stored) {
+          if (matchFilter(subscription.filter, event)) {
+            subscription.params.onevent(event);
+          }
+        }
+        subscription.params.oneose?.();
+      }
+    };
+    // The first read names the writers; the second, with their listings, records terms.
+    for (let round = 0; round < 3; round += 1) {
+      answer();
+      await settle();
+    }
+    expect(ledger.terms).toEqual([
+      expect.objectContaining({
+        terms: { d: 'k-mug', caip19: usdc, payout, amount: '7000000' },
+        author: catalogKey.pubkey,
+      }),
+    ]);
+    expect(ledger.catalog?.watchedSince).toBe(T0);
+    expect(events.filter((event) => event === 'save').length).toBeGreaterThan(1);
+    expect(node.runtime).toBeDefined();
+    await node.stop();
   });
 });

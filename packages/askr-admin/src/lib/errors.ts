@@ -27,6 +27,10 @@ const BAD_EVENT_REASONS: Readonly<Record<string, string>> = {
   kind: 'The server does not store this kind of event.',
   stale_config:
     'Newer store settings are already saved. Press Refresh at the top to see them, then make your change again.',
+  not_a_revocation: 'The signed event does not revoke the key this step revokes. Retry the step.',
+  not_the_new_key: 'The signed authorization does not name the new catalog key. Retry the step.',
+  config_names_old_key:
+    'The signed settings still name the old catalog key. Read the page again and retry the step.',
 };
 
 const CODES: Readonly<Record<string, string>> = {
@@ -74,6 +78,13 @@ const CODES: Readonly<Record<string, string>> = {
   too_many_events:
     'Too many changes are waiting to be published. Wait until your store is active and the waiting changes are published, then retry.',
   invalid_items: 'Some products are not valid. Fix the rows shown and retry.',
+  catalog_key_compromised:
+    'Your server catalog key is revoked as compromised, so nothing is published for your store until the catalog key rotation in Advanced switches to a new key.',
+  wrong_step:
+    'The catalog key rotation is at another step than this one (another tab may have moved it on). Read the page again and continue.',
+  no_rotation: 'No catalog key rotation is under way. Read the page again.',
+  publish_failed:
+    'The relay did not take the signed change yet. It is kept and retried; continue the rotation in a moment.',
   sync_running:
     'A product sync or connector preview is already running for this store. Wait for it to finish, then retry.',
   inactive:

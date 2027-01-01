@@ -1,3 +1,4 @@
+import { buildProductEvent } from '@elisym/commerce';
 import { describe, expect, it } from 'vitest';
 import {
   buildCatalogItemEvent,
@@ -196,5 +197,52 @@ describe('determinedVariant', () => {
       { now: NOW },
     );
     expect(single && determinedVariant(single, {})?.id).toBe('only');
+  });
+});
+
+describe('the owner catalog listing schema', () => {
+  it("buildCatalogItemEvent is commerce's buildProductEvent within Askr's caps", () => {
+    const input = {
+      d: 'tee:blue',
+      title: 'Tee',
+      summary: 'A tee',
+      description: 'Soft.',
+      price: { amount: '12', currency: 'USD' },
+      images: ['https://shop.example/tee.png'],
+      topics: ['tees'],
+      url: 'https://shop.example/tee',
+      sku: 'T-1',
+      sourceId: 'gid://1',
+      attrs: [{ name: 'material', value: 'cotton' }],
+      options: [{ name: 'size', values: ['S', 'M'] }],
+      variants: [
+        { id: 's', price: '12', available: true, values: ['S'] },
+        { id: 'm', price: '14', available: true, values: ['M'] },
+      ],
+      createdAt: NOW,
+    };
+    expect(buildCatalogItemEvent(input)).toEqual(buildProductEvent(input));
+  });
+
+  it('refuses a d the owner catalog never takes, and a reader drops one', () => {
+    for (const d of ['.', '..']) {
+      expect(() =>
+        buildCatalogItemEvent({ d, title: 'X', price: { amount: '1', currency: 'USD' } }),
+      ).toThrow(/cannot be \. or \.\./);
+      const listing = sign(
+        {
+          kind: 30402,
+          created_at: NOW - 1,
+          content: '',
+          tags: [
+            ['d', d],
+            ['title', 'X'],
+            ['price', '1', 'USD'],
+          ],
+        },
+        testKey(),
+      );
+      expect(parseCatalogItem(listing, { now: NOW })).toBeUndefined();
+    }
   });
 });

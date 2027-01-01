@@ -76,6 +76,8 @@ import { RequestPump } from './node/request-pump';
 import type { SetupPassDeps } from './node/setup-pass';
 import { StoreSupervisor } from './node/supervisor';
 import { OwnerEventPublisher } from './publisher';
+import { readOwnerAuthority } from './relay/authority';
+import { readStoreCatalog } from './relay/catalog';
 import { MIRROR_TICK_MS, type MirrorPool, MirrorSweeper } from './relay/mirror';
 import { newestOwnerEventDate } from './relay/newest';
 import { StorePools } from './relay/pools';
@@ -450,6 +452,8 @@ class PaycoreServer implements ServerHandle {
       pools,
       treasuries,
       inboxRelayAllowlist: config.inboxRelays,
+      catalogEnabled: config.catalog,
+      requiredRelay: config.requiredRelay,
       log,
       now,
     };
@@ -468,8 +472,10 @@ class PaycoreServer implements ServerHandle {
       rpcs: config.rpcs,
       inboxRelayAllowlist: config.inboxRelays,
       userAgent: USER_AGENT,
+      catalogEnabled: config.catalog,
       heal: healPass(setup),
       publicReads: this.makePool,
+      catalogPools: this.makePool,
       ...(deps.firstSweepDelayMs === undefined
         ? {}
         : { firstSweepDelayMs: deps.firstSweepDelayMs }),
@@ -549,7 +555,14 @@ class PaycoreServer implements ServerHandle {
       operator: config.operator,
       now,
       storeMoves: config.storeMoves,
+      catalogEnabled: config.catalog,
       log,
+      ownerAuthority: (owner) => readOwnerAuthority(owner, { makePool: this.makePool }),
+      ownerCatalog: (owner, storePubkey) =>
+        readStoreCatalog(owner, storePubkey, {
+          makePool: this.makePool,
+          catalogEnabled: config.catalog,
+        }),
       newestOnRelays: (owner, kind) =>
         newestOwnerEventDate(owner, kind, {
           store: (storeOwner) => directory.store(storeOwner),

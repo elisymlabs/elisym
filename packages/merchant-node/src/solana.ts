@@ -33,12 +33,14 @@ import {
   claimPayment,
   clearFeeUnresolved,
   markFeeUnresolved,
+  noteUnmatchedPayment,
   openOrders,
   recordPayment,
 } from './ledger';
 import { orderProductD } from './products';
+import { scanTerms } from './scan-terms';
 import { isSolanaSignature } from './signature';
-import { type OfferTerms, termsAt, termsSince, termsSinceAll } from './terms';
+import { type OfferTerms, termsAt, termsSince } from './terms';
 
 export interface SolanaContext {
   rpc: Rpc<SolanaRpcApi>;
@@ -409,7 +411,7 @@ export async function catchUp(
   const byReference = new Map(open.map((order) => [order.reference, order]));
   // A transaction finally refused for an order is remembered and never checked
   // for it again, whether it came from a receipt or from the account scan.
-  const credit = async (order: MerchantOrder, signature: string) => {
+  const credit = async (order: MerchantOrder, signature: string, scannedCaip19?: string) => {
     if (
       order.paid !== undefined ||
       order.refusedTxs?.includes(signature) === true ||
@@ -423,6 +425,16 @@ export async function catchUp(
     } else if (check.kind === 'refused') {
       order.refusedTxs = [...(order.refusedTxs ?? []), signature];
       clearFeeUnresolved(order, signature);
+      // A transfer to the owner bound to this order's reference that matched no terms (D11).
+      if (
+        scannedCaip19 !== undefined &&
+        check.reason === 'not_a_payment_for_this_order' &&
+        noteUnmatchedPayment(order, signature, scannedCaip19, now)
+      ) {
+        (result.warnings ??= []).push(
+          `${order.key} ${signature}: a payment to the owner that matched no terms; refund it (see orders)`,
+        );
+      }
     }
     noteUnresolved(order, signature, check, now, result);
   };
@@ -453,7 +465,7 @@ export async function catchUp(
   oldest -= ORDER_SCAN_MARGIN_SECS;
   const scannedAccounts = new Set<string>();
   // Every product's terms: the scan only finds candidates, each checked for its order's product.
-  for (const terms of termsSinceAll(state.terms, oldest)) {
+  for (const terms of scanTerms(state, oldest)) {
     const asset = solanaAsset(terms, context.network);
     if (asset === undefined) {
       continue;
@@ -495,7 +507,7 @@ export async function catchUp(
           continue;
         }
         if (order.feeUnresolved?.[entry.signature] === undefined) {
-          await credit(order, entry.signature);
+          await credit(order, entry.signature, terms.caip19);
         } else if (
           !pending.some((queued) => queued.order === order && queued.signature === entry.signature)
         ) {

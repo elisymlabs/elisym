@@ -10,6 +10,12 @@ import {
   KIND_PRODUCT,
   KIND_STORE_PROFILE,
   type UnwrappedOrderMessage,
+  authorityCandidates,
+  authorityDeletionFilters,
+  authorityFilters,
+  catalogWriters,
+  ownerListing,
+  writerListingFilters,
   isPurchasable,
   parseCaip19,
   parsePayto,
@@ -39,6 +45,12 @@ export interface StoreView {
   noInboxList: boolean;
   /** The mediums of the owner's payout list. */
   payoutMediums: string[];
+  /**
+   * The owner, when the store's profile declares that it sells the owner
+   * catalog (`['catalog', '1']`): its listings are then read as buyers read
+   * them, across every key the owner authorizes. Absent: the store's own only.
+   */
+  catalogOwner?: string;
 }
 
 /** The newest listing read of each product, by product address: never dropped once read. */
@@ -81,6 +93,7 @@ export async function readStore(
     relays,
     noInboxList: inbox === undefined,
     payoutMediums: [...payoutMediums],
+    ...(owner === undefined || profile?.catalog !== true ? {} : { catalogOwner: owner }),
   };
 }
 
@@ -133,15 +146,76 @@ export async function readListings(
   addresses: readonly string[],
   kept: KeptListings,
   now: number,
+  /** The owner: each `d` is then the owner catalog's current version, whoever wrote it. */
+  ownerPubkey?: string,
 ): Promise<Map<string, NostrEvent>> {
   const ds = addresses.flatMap((address) => {
     const d = dOf(address, storePubkey);
     return d === undefined ? [] : [d];
   });
+  if (ownerPubkey !== undefined) {
+    return mergeCatalogListings(
+      kept,
+      await readCatalogListings(client, relays, ownerPubkey, storePubkey, ds, now),
+    );
+  }
   const events = await readListingChunks(ds, (chunk) =>
     client.query(relays, [{ kinds: [KIND_PRODUCT], authors: [storePubkey], '#d': chunk }]),
   );
   return mergeNewestListings(kept, events, storePubkey, now);
+}
+
+/**
+ * The owner catalog's current version of each of `ds` (`ownerListing`), by
+ * the store's product address `30402:<store>:<d>` - an order always names the
+ * store, whoever wrote the listing. A removed `d` has none.
+ */
+export async function readCatalogListings(
+  client: RelayClient,
+  relays: readonly string[],
+  ownerPubkey: string,
+  storePubkey: string,
+  ds: readonly string[],
+  now: number,
+): Promise<Map<string, NostrEvent>> {
+  const authority = await client.query(relays, authorityFilters(ownerPubkey));
+  const deletions = await client.query(
+    relays,
+    authorityDeletionFilters(ownerPubkey, authorityCandidates(authority, ownerPubkey)),
+  );
+  const authorityEvents = [...authority, ...deletions];
+  const writers = catalogWriters(authorityEvents, ownerPubkey, now);
+  const found = new Map<string, NostrEvent>();
+  if (!writers.ok || ds.length === 0) {
+    return found;
+  }
+  const listings = await client.query(
+    relays,
+    writerListingFilters([...writers.writers].sort(), ds),
+  );
+  const events = [...authorityEvents, ...listings];
+  for (const d of ds) {
+    const current = ownerListing(events, writers.writers, d, now);
+    if (current?.status === 'listed') {
+      found.set(productAddress({ storePubkey, d }), current.event);
+    }
+  }
+  return found;
+}
+
+/** Merge owner-catalog versions into `kept` by the newest rule; nothing kept is dropped. */
+function mergeCatalogListings(
+  kept: KeptListings,
+  current: ReadonlyMap<string, NostrEvent>,
+): Map<string, NostrEvent> {
+  const merged = new Map(kept);
+  for (const [address, event] of current) {
+    const before = kept.get(address);
+    if (before === undefined || isNewer(event, before)) {
+      merged.set(address, event);
+    }
+  }
+  return merged;
 }
 
 /** Whether `event` wins over `other` by the newest rule: the newest `created_at`, then the lowest id. */

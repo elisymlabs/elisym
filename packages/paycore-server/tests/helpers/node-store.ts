@@ -48,6 +48,7 @@ export { D, PAYOUT, PRICE, USDC_DEVNET_CAIP19, key, type Key };
 
 export const PRODUCT: Product = {
   d: D,
+  dir: D,
   title: 'Course',
   description: 'A course.',
   priceUsd: '1',

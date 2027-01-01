@@ -13,7 +13,7 @@ import { widgetBundle } from '../src/gateway/widget';
 import { Backoff } from '../src/relay/backoff';
 import { passesWrapPreCheck } from '../src/relay/pool';
 import type { LeasedStore } from '../src/state/types';
-import { buildStoreCatalog, isListed } from '../src/worker/catalog';
+import { buildStoreCatalog, listedAddress } from '../src/worker/catalog';
 import { intakeWrap } from '../src/worker/intake';
 import {
   HOLDER,
@@ -273,7 +273,7 @@ describe('deletions dated ahead (one rule for the server, the admin and the widg
     );
   }
 
-  it('a listing deletion within the clock skew counts; one further ahead is ignored', () => {
+  it('a listing deletion by its own writer counts however far ahead it is dated (owner catalog)', () => {
     const store = syntheticStore();
     const address = `30402:${store.catalogKey}:jacket-wool`;
     const ids = (createdAt: number) =>
@@ -286,7 +286,7 @@ describe('deletions dated ahead (one rule for the server, the admin and the widg
         )?.items.keys() ?? []),
       ].sort();
     expect(ids(NOW + SKEW - 60)).toEqual(['jacket-rain']);
-    expect(ids(NOW + SKEW + 60)).toEqual(['jacket-rain', 'jacket-wool']);
+    expect(ids(NOW + SKEW + 60)).toEqual(['jacket-rain']);
   });
 
   it('a config deletion within the clock skew counts; one further ahead is ignored', () => {
@@ -344,7 +344,8 @@ describe('gateway (3)', () => {
       state,
       gatewaySecretKey: gatewaySecret,
       configFor: (owner) => (owner === store.owner ? catalog?.config : undefined),
-      isListed: (owner, address) => owner === store.owner && isListed(catalog, address),
+      listedAddress: (owner, address) =>
+        owner === store.owner ? listedAddress(catalog, address) : undefined,
       isUnservable: () => false,
       now: () => NOW,
     });
@@ -385,7 +386,7 @@ describe('gateway (3)', () => {
       state,
       gatewaySecretKey: generateSecretKey(),
       configFor: () => undefined,
-      isListed: () => false,
+      listedAddress: () => undefined,
       isUnservable: () => false,
     };
     const get = () => ({
@@ -459,6 +460,19 @@ describe('gateway (3)', () => {
       generateSecretKey(),
     );
     expect((await post('/v1/click', { ticket: forged, address })).status).toBe(403);
+  });
+
+  it('never counts a click under a key that writes nothing for the store', async () => {
+    const { store, state, post } = await setup();
+    const visitor = getPublicKey(generateSecretKey());
+    const session = (await (await post('/v1/session', { store: store.owner, visitor })).json()) as {
+      ticket: unknown;
+    };
+    const stranger = getPublicKey(generateSecretKey());
+    const made = `30402:${stranger}:jacket-wool`;
+    expect((await post('/v1/click', { ticket: session.ticket, address: made })).status).toBe(204);
+    expect(await state.clicksFor(store.owner, made)).toBe(0);
+    expect(await state.clicksFor(store.owner, `30402:${store.catalogKey}:jacket-wool`)).toBe(0);
   });
 
   it('counts an add to cart press apart from a link open, and a click with no kind as a link', async () => {

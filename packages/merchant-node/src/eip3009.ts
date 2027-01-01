@@ -50,13 +50,15 @@ import {
   type MerchantOrder,
   type WebhookOutbox,
   claimPayment,
+  noteUnmatchedPayment,
   openOrders,
   recordPayment,
 } from './ledger';
 import { orderProductD } from './products';
+import { scanTerms } from './scan-terms';
 import type { CatchUpResult, PaymentCheck } from './solana';
 import { FLOOR_MARGIN_SECS, blockAtTime, blockTime, orderFloor } from './tempo';
-import { type OfferTerms, termsAt, termsSince, termsSinceAll } from './terms';
+import { type OfferTerms, termsAt, termsSince } from './terms';
 
 /** Whether this chain's RPC passed the start check: only then is it scanned. */
 export type Eip3009Gate =
@@ -412,10 +414,8 @@ function bindingKey(context: Eip3009Context, hit: Eip3009TransferLog): string {
 /** Each payout of this chain in reach of the open orders, with the smallest value that can pay it. */
 function payoutThresholds(state: LedgerState, context: Eip3009Context, oldest: number) {
   const thresholds = new Map<string, bigint>();
-  for (const terms of chainTerms(
-    termsSinceAll(state.terms, oldest - ORDER_SCAN_MARGIN_SECS),
-    context,
-  )) {
+  // Every payout-list coin too: a payment matching no terms is found and kept as refundable (D11).
+  for (const terms of chainTerms(scanTerms(state, oldest - ORDER_SCAN_MARGIN_SECS), context)) {
     const amount = BigInt(terms.amount);
     const known = thresholds.get(terms.payout);
     thresholds.set(terms.payout, known === undefined || amount < known ? amount : known);
@@ -731,7 +731,10 @@ export async function catchUpEip3009(
     return result;
   }
   const checked = new Set<string>();
-  const judge = async (queue: { order: MerchantOrder; hash: string; checkedAt: number }[]) => {
+  const judge = async (
+    queue: { order: MerchantOrder; hash: string; checkedAt: number }[],
+    scanned = false,
+  ) => {
     queue.sort((left, right) => left.checkedAt - right.checkedAt);
     for (const { order, hash } of queue.slice(0, MAX_RECHECKS_PER_SWEEP)) {
       if (order.paid !== undefined) {
@@ -743,6 +746,23 @@ export async function catchUpEip3009(
       recordEip3009Check(order, hash, check);
       if (check.kind === 'paid') {
         result.paid.push(order);
+      }
+      // A transfer to the owner bound to this order's nonce that matched no terms (D11).
+      if (
+        scanned &&
+        check.kind === 'refused' &&
+        check.reason === 'not_a_payment_for_this_order' &&
+        noteUnmatchedPayment(
+          order,
+          hash,
+          `${context.chain.caip2}/erc20:${context.asset.mint?.toLowerCase() ?? ''}`,
+          now,
+        )
+      ) {
+        warn(
+          result,
+          `${order.key} ${hash}: a payment to the owner that matched no terms; refund it (see orders)`,
+        );
       }
     }
   };
@@ -779,7 +799,7 @@ export async function catchUpEip3009(
       checkedAt: order.recheckedAt?.[binding.txHash] ?? 0,
     });
   }
-  await judge([...bound.values()]);
+  await judge([...bound.values()], true);
   return result;
 }
 

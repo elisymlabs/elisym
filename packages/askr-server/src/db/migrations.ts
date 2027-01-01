@@ -441,6 +441,23 @@ alter table activity_days add column buys integer not null default 0;
 alter table activity_days add column paid integer not null default 0;
 `,
   },
+  {
+    id: '0015_catalog_key_rotation',
+    sql: `
+-- The server catalog key rotation (owner catalog D5): the pending K' sealed beside
+-- catalog_key_secret, the key it replaces and the last step done, so a retry resumes with the
+-- same K'. After the swap (step 4) catalog_key is K' and next_catalog_key still names it until
+-- the old key is revoked (step 5), which ends the rotation.
+alter table stores add column next_catalog_key text;
+alter table stores add column next_catalog_key_secret bytea;
+alter table stores add column rotating_catalog_key text;
+alter table stores add column catalog_rotation_step smallint not null default 0
+  check (catalog_rotation_step between 0 and 4);
+-- The owner revoked the server K as compromised: connectors and admin catalog writes pause
+-- until a rotation swaps in a new key.
+alter table stores add column catalog_key_compromised boolean not null default false;
+`,
+  },
 ];
 
 const LOCK_ID = 7_301_995;

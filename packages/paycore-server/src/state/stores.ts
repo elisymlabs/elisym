@@ -10,7 +10,7 @@ import {
   priceProblems,
   webhookUrlProblem,
 } from '@merchant-node/config';
-import { type LedgerState, emptyLedger } from '@merchant-node/ledger';
+import { type LedgerState, emptyLedger, unmatchedOrders } from '@merchant-node/ledger';
 import {
   PRODUCT_D_RE,
   ProductInputSchema,
@@ -18,6 +18,7 @@ import {
 } from '@merchant-node/product-rules';
 import { orderProductD } from '@merchant-node/products';
 import { checkoutRelaySpelling } from '@merchant-node/relays';
+import { standingTerms } from '@merchant-node/terms';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import * as z from 'zod';
 import { recordAuthId } from '../admin/auth-ids';
@@ -81,7 +82,24 @@ export interface ProductRecord {
   url: string | undefined;
   priceUsd: string;
   onSale: boolean;
+  /** The owner catalog's effective version this draft was saved from (D6), if the admin named one. */
+  basedOn: string | undefined;
   updatedAt: number;
+}
+
+/** What the catalog watcher last made of one owner-catalog `d` (the node's cached catalog, P3). */
+export interface WatchedCatalogEntry {
+  d: string;
+  /** The effective event (a version or a tombstone); absent once no writer has a word on it. */
+  id: string | undefined;
+  author: string | undefined;
+  createdAt: number | undefined;
+  /** Its USD price when it was last payable. */
+  priceUsd: string | undefined;
+  /** The store's own version. */
+  own: boolean;
+  /** The node offers terms for it now (payable through this store). */
+  onSale: boolean;
 }
 
 export interface CreateStoreInput {
@@ -106,12 +124,67 @@ export interface ProductInput {
   url?: string;
   priceUsd: string;
   onSale?: boolean;
+  /** D6: the owner catalog's effective version id the edit was made from. */
+  basedOn?: string;
 }
 
-/** A hand answer as the admin asks it (step 14 applies it). */
+/**
+ * The catalog watcher's cached catalog in `state` (P3): every `d` it recorded,
+ * whose version it is and whether the store offers terms for it now.
+ */
+export function watchedCatalog(state: LedgerState, storePubkey: string): WatchedCatalogEntry[] {
+  const offered = new Set(standingTerms(state.terms).map((terms) => terms.d));
+  return Object.entries(state.catalog?.watched ?? {})
+    .map(([d, watched]) => ({
+      d,
+      id: watched.id,
+      author: watched.author,
+      createdAt: watched.createdAt,
+      priceUsd: watched.priceUsd,
+      own: watched.author === storePubkey,
+      onSale: watched.id !== undefined && offered.has(d),
+    }))
+    .sort((left, right) => (left.d < right.d ? -1 : 1));
+}
+
+/**
+ * The owner-catalog products on sale through the store besides `except` (D8
+ * \`product_cap\`): its own rows on sale whose version is not another writer's,
+ * and every other writer's product the watcher offers terms for. Distinct `d`s.
+ */
+export function onSaleCatalogDs(
+  rows: readonly { d: string; on_sale: boolean }[],
+  state: LedgerState,
+  storePubkey: string,
+  except: string,
+): Set<string> {
+  const watched = new Map(watchedCatalog(state, storePubkey).map((entry) => [entry.d, entry]));
+  const ds = new Set<string>();
+  for (const row of rows) {
+    const entry = watched.get(row.d);
+    const foreign = entry?.id !== undefined && !entry.own;
+    if (row.on_sale && !foreign) {
+      ds.add(row.d);
+    }
+  }
+  for (const entry of watched.values()) {
+    if (!entry.own && entry.onSale) {
+      ds.add(entry.d);
+    }
+  }
+  ds.delete(except);
+  return ds;
+}
+
+/**
+ * A hand answer as the admin asks it (step 14 applies it). `dismiss` stops
+ * listing an order's unmatched payments as refundable (D11: refunded some
+ * other way); it sends nothing to the buyer.
+ */
 export type HandInput =
   | { kind: 'complete' }
-  | { kind: 'refunded'; tx: string; amount: string; asset?: string };
+  | { kind: 'refunded'; tx: string; amount: string; asset?: string }
+  | { kind: 'dismiss' };
 
 export interface Refusal {
   ok: false;
@@ -145,10 +218,50 @@ export interface OrderView {
   deliveredAt: number | undefined;
 }
 
+/** The hand request the holder applies for an admin's hand answer. */
+function handRequestOf(
+  input: HandInput,
+):
+  | { kind: 'delivered' }
+  | { kind: 'dismiss' }
+  | { kind: 'refunded'; tx: string; amount: string; asset?: string } {
+  if (input.kind === 'complete') {
+    return { kind: 'delivered' };
+  }
+  if (input.kind === 'dismiss') {
+    return { kind: 'dismiss' };
+  }
+  return {
+    kind: 'refunded',
+    tx: input.tx,
+    amount: input.amount,
+    ...(input.asset === undefined ? {} : { asset: input.asset }),
+  };
+}
+
+/**
+ * An order a payment to the owner reached that matched no terms (D11: a
+ * client that read a retired price): refundable by hand (`refunded`), or
+ * dismissed once refunded some other way. The amount is the transaction's
+ * (the admin links it).
+ */
+export interface RefundableView {
+  key: string;
+  buyerPubkey: string;
+  orderId: string;
+  product: string;
+  /** The order's derived payment reference the payment carried. */
+  reference: string;
+  createdAt: number;
+  payments: { tx: string; caip19: string; at: number }[];
+}
+
 export interface OrdersView {
   orders: OrderView[];
   answeredByHand: Record<string, { kind: string; tx?: string; amount?: string; caip19?: string }>;
   unresolvedPayments: { key: string; tx: string; at: number }[];
+  /** D11: payments to the owner with no matching terms, not yet refunded or dismissed. */
+  refundable: RefundableView[];
 }
 
 export interface StoreDirectoryOptions {
@@ -163,6 +276,13 @@ export interface StoreDirectoryOptions {
 }
 
 export { ProductInputSchema };
+
+const EVENT_ID_RE = /^[0-9a-f]{64}$/;
+
+/** A hosted product edit: merchant-node's fields and the version it was made from (D6 `basedOn`). */
+export const HostedProductInputSchema = ProductInputSchema.extend({
+  basedOn: z.string().regex(EVENT_ID_RE, { message: 'is not an event id' }).optional(),
+});
 
 export const ConfigInputSchema = z
   .object({
@@ -206,6 +326,7 @@ export const HandInputSchema = z.discriminatedUnion('kind', [
         .optional(),
     })
     .strict(),
+  z.object({ kind: z.literal('dismiss') }).strict(),
 ]);
 
 /**
@@ -271,6 +392,7 @@ interface ProductRow extends Record<string, unknown> {
   url: string | null;
   price_usd: string;
   on_sale: boolean;
+  based_on: string | null;
   updated_at: number;
 }
 
@@ -315,6 +437,7 @@ function toProduct(row: ProductRow): ProductRecord {
     url: row.url ?? undefined,
     priceUsd: row.price_usd,
     onSale: row.on_sale,
+    basedOn: row.based_on ?? undefined,
     updatedAt: row.updated_at,
   };
 }
@@ -723,7 +846,7 @@ export class StoreDirectory {
 
   async products(owner: string, tx: Queryable = this.db): Promise<ProductRecord[]> {
     const rows = await tx.query<ProductRow>(
-      `select d, title, description, summary, url, price_usd, on_sale, updated_at
+      `select d, title, description, summary, url, price_usd, on_sale, based_on, updated_at
        from products where owner = $1 order by d`,
       [owner],
     );
@@ -732,7 +855,7 @@ export class StoreDirectory {
 
   async product(owner: string, d: string): Promise<ProductRecord | undefined> {
     const [row] = await this.db.query<ProductRow>(
-      `select d, title, description, summary, url, price_usd, on_sale, updated_at
+      `select d, title, description, summary, url, price_usd, on_sale, based_on, updated_at
        from products where owner = $1 and d = $2`,
       [owner, d],
     );
@@ -769,12 +892,13 @@ export class StoreDirectory {
         [owner, d],
       );
       if (onSale && existing?.on_sale !== true) {
+        // D8: on-sale distinct `d`s of the owner catalog, other writers' included (the watcher's cache).
         const max = store.tier?.maxProducts ?? this.pendingMaxProducts;
-        const [count] = await tx.query<{ count: number }>(
-          'select count(*)::int as count from products where owner = $1 and on_sale and d <> $2',
-          [owner, d],
+        const rows = await tx.query<{ d: string; on_sale: boolean }>(
+          'select d, on_sale from products where owner = $1',
+          [owner],
         );
-        if ((count?.count ?? 0) >= max) {
+        if (onSaleCatalogDs(rows, state, store.storePubkey, d).size >= max) {
           return { ok: false, error: 'product_cap', problems: [`at most ${max} products on sale`] };
         }
       }
@@ -784,10 +908,11 @@ export class StoreDirectory {
         return { ok: false, error: 'bad_price', problems };
       }
       await tx.query(
-        `insert into products (owner, d, title, description, summary, url, price_usd, on_sale, updated_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        `insert into products (owner, d, title, description, summary, url, price_usd, on_sale, updated_at,
+           based_on)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          on conflict (owner, d) do update set title = $3, description = $4, summary = $5, url = $6,
-           price_usd = $7, on_sale = $8, updated_at = $9`,
+           price_usd = $7, on_sale = $8, updated_at = $9, based_on = $10`,
         [
           owner,
           d,
@@ -798,11 +923,12 @@ export class StoreDirectory {
           input.priceUsd,
           onSale,
           now,
+          input.basedOn ?? null,
         ],
       );
       const requestId = await this.queueFor(tx, store, 'setup', now);
       const [row] = await tx.query<ProductRow>(
-        `select d, title, description, summary, url, price_usd, on_sale, updated_at
+        `select d, title, description, summary, url, price_usd, on_sale, based_on, updated_at
          from products where owner = $1 and d = $2`,
         [owner, d],
       );
@@ -941,7 +1067,29 @@ export class StoreDirectory {
         ...(answer.caip19 === undefined ? {} : { caip19: answer.caip19 }),
       };
     }
-    return { orders, answeredByHand, unresolvedPayments: state.unresolvedPayments };
+    const refundable = unmatchedOrders(state)
+      .map(
+        (order): RefundableView => ({
+          key: order.key,
+          buyerPubkey: order.buyerPubkey,
+          orderId: order.orderId,
+          product: order.product,
+          reference: order.reference,
+          createdAt: order.createdAt,
+          payments: (order.unmatchedPayments ?? []).map((payment) => ({
+            tx: payment.tx,
+            caip19: payment.caip19,
+            at: payment.at,
+          })),
+        }),
+      )
+      .sort((left, right) => right.createdAt - left.createdAt);
+    return {
+      orders,
+      answeredByHand,
+      unresolvedPayments: state.unresolvedPayments,
+      refundable,
+    };
   }
 
   /** Queue a hand answer for order `key` (step 14 applies it on the holder). */
@@ -962,15 +1110,7 @@ export class StoreDirectory {
       if (store.status === 'suspended') {
         return SUSPENDED_REFUSAL;
       }
-      const request =
-        input.kind === 'complete'
-          ? { kind: 'delivered' as const }
-          : {
-              kind: 'refunded' as const,
-              tx: input.tx,
-              amount: input.amount,
-              ...(input.asset === undefined ? {} : { asset: input.asset }),
-            };
+      const request = handRequestOf(input);
       return {
         ok: true,
         requestId: await insertRequest(tx, owner, 'hand_answer', { key, request }, now),

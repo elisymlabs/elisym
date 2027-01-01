@@ -5,6 +5,7 @@ import { CatalogKeys } from './CatalogKeys';
 import { ForgetOnDevice } from './ForgetOnDevice';
 import { ReplaceKey } from './ReplaceKey';
 import { RotateAssistant } from './RotateAssistant';
+import { RotateCatalogKey } from './RotateCatalogKey';
 
 interface Props {
   deps: SessionDeps;
@@ -35,6 +36,7 @@ export function KeysSection({
         <ForgetOnDevice store={deps.signer.pubkey} onForgotten={onForgotten} />
       </ReplaceKey>
       <CatalogKeys deps={deps} view={view} config={config} />
+      <RotateCatalogKey deps={deps} view={view} config={config} onChanged={onChanged} />
       <RotateAssistant
         deps={deps}
         view={view}

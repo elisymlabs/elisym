@@ -74,6 +74,21 @@ export async function isSwitching(db: Queryable, storePubkey: string): Promise<b
   return move !== undefined && move.switchedAt === undefined;
 }
 
+/**
+ * The owner key buyers anchor store S on: the former owner while S's latest
+ * move has not switched (its profile still names that owner), else `owner`
+ * (the store's row). The catalog watcher, W and the admin's owner catalog
+ * follow the same owner (P3 anchoring).
+ */
+export async function anchorOwner(
+  db: Queryable,
+  storePubkey: string,
+  owner: string,
+): Promise<string> {
+  const move = await latestMove(db, storePubkey);
+  return move !== undefined && move.switchedAt === undefined ? move.fromOwner : owner;
+}
+
 /** Store S's former owners, oldest first, each with its move's switch. */
 export async function formerOwners(db: Queryable, storePubkey: string): Promise<FormerOwner[]> {
   return (await storeMoves(db, storePubkey)).map((move) => ({

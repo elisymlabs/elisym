@@ -140,6 +140,34 @@ export interface StoreEventStatus {
   failing: { id: string; kind: number; failures: number; attempts: number; stopped: boolean }[];
 }
 
+/**
+ * A server catalog key rotation (owner catalog D5): `next` is K' (null with none under way),
+ * `from` the key it replaces, `step` the last step done (0 to 4; the fifth ends it).
+ * `compromised`: the owner revoked the current K as compromised, so it writes nothing.
+ */
+export interface CatalogRotation {
+  next: string | null;
+  from: string | null;
+  step: number;
+  compromised: boolean;
+}
+
+interface CatalogRotationRow extends Record<string, unknown> {
+  next_catalog_key: string | null;
+  rotating_catalog_key: string | null;
+  catalog_rotation_step: number;
+  catalog_key_compromised: boolean;
+}
+
+function rotationOf(row: CatalogRotationRow | undefined): CatalogRotation {
+  return {
+    next: row?.next_catalog_key ?? null,
+    from: row?.rotating_catalog_key ?? null,
+    step: row?.catalog_rotation_step ?? 0,
+    compromised: row?.catalog_key_compromised ?? false,
+  };
+}
+
 /** How a catalog sync the admin started stands or ended, as recorded on release (7.3). */
 export type CatalogSyncEnd =
   | { state: 'running'; diff: SyncDiff }
@@ -863,8 +891,10 @@ export class StoreDirectory {
         assistant_key: Uint8Array;
         catalog_key_secret: Uint8Array;
         next_assistant_key: Uint8Array | null;
+        next_catalog_key_secret: Uint8Array | null;
       }>(
-        'select assistant_key, catalog_key_secret, next_assistant_key from stores where owner = $1 for update',
+        `select assistant_key, catalog_key_secret, next_assistant_key, next_catalog_key_secret
+         from stores where owner = $1 for update`,
         [from],
       );
       if (row === undefined) {
@@ -901,7 +931,8 @@ export class StoreDirectory {
       await tx.query(
         `update stores set owner = $2, assistant_key = $3, catalog_key_secret = $4,
            next_assistant_key = $5, config_delegate = null, config_delegate_secret = null,
-           pending_delegate = null, pending_delegate_secret = null, delegate_active = false
+           pending_delegate = null, pending_delegate_secret = null, delegate_active = false,
+           next_catalog_key_secret = $6
          where owner = $1`,
         [
           from,
@@ -909,6 +940,9 @@ export class StoreDirectory {
           reseal(row.assistant_key, 'assistant'),
           reseal(row.catalog_key_secret, 'catalog'),
           row.next_assistant_key === null ? null : reseal(row.next_assistant_key, 'assistant'),
+          row.next_catalog_key_secret === null
+            ? null
+            : reseal(row.next_catalog_key_secret, 'catalog'),
         ],
       );
       for (const table of OWNER_TABLES) {
@@ -938,6 +972,131 @@ export class StoreDirectory {
       [owner],
     );
     return row?.next_assistant ?? undefined;
+  }
+
+  /** The server catalog key rotation under way (owner catalog D5), and whether K is compromised. */
+  async catalogRotation(owner: string): Promise<CatalogRotation> {
+    const [row] = await this.db.query<CatalogRotationRow>(
+      `select next_catalog_key, rotating_catalog_key, catalog_rotation_step, catalog_key_compromised
+       from stores where owner = $1`,
+      [owner],
+    );
+    return rotationOf(row);
+  }
+
+  /**
+   * Start a catalog key rotation, or answer the one under way (its K' kept, so a retry resumes
+   * with the same key). `compromised` marks the current K revoked as compromised: connectors
+   * and admin catalog writes pause until the swap (step 4). A mark is never taken back here.
+   */
+  async beginCatalogRotation(owner: string, compromised: boolean): Promise<CatalogRotation> {
+    const next = generateSecretKey();
+    await this.db.query(
+      `update stores set next_catalog_key = $2, next_catalog_key_secret = $3,
+         rotating_catalog_key = catalog_key, catalog_rotation_step = 0
+       where owner = $1 and next_catalog_key is null`,
+      [owner, getPublicKey(next), this.vault.seal(next, owner, 'catalog')],
+    );
+    if (compromised) {
+      await this.db.query(
+        `update stores set catalog_key_compromised = true
+         where owner = $1 and catalog_rotation_step < 4`,
+        [owner],
+      );
+      await this.db.query('select pg_notify($1, $2)', [STORES_CHANNEL, owner]);
+    }
+    return this.catalogRotation(owner);
+  }
+
+  /** The pending K''s secret key, before the swap. */
+  async nextCatalogSecret(owner: string, next: string): Promise<Uint8Array | undefined> {
+    const [row] = await this.db.query<{ next_catalog_key_secret: Uint8Array | null }>(
+      'select next_catalog_key_secret from stores where owner = $1 and next_catalog_key = $2',
+      [owner, next],
+    );
+    const sealed = row?.next_catalog_key_secret ?? null;
+    return sealed === null ? undefined : this.vault.open(sealed, owner, 'catalog');
+  }
+
+  /**
+   * Record step `step` (1 to 3) of the rotation to `next` as done, when the last one done is
+   * `step - 1` or `step` (a retry). False when the rotation is another or further along.
+   */
+  async completeCatalogRotationStep(
+    owner: string,
+    next: string,
+    step: 1 | 2 | 3,
+  ): Promise<boolean> {
+    const rows = await this.db.query(
+      `update stores set catalog_rotation_step = $3::int
+       where owner = $1 and next_catalog_key = $2
+         and catalog_rotation_step in ($3::int - 1, $3::int)
+       returning 1`,
+      [owner, next, step],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Step 4: the pending K' becomes the store's catalog key, its secret moved into
+   * `catalog_key_secret`; the compromised mark is cleared, so connectors, admin writes and the
+   * Shopify app resume on K'. Only right after step 3 (or again, a retry): false otherwise.
+   */
+  async swapCatalogKey(owner: string, next: string): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.query<{ catalog_key: string; catalog_rotation_step: number }>(
+        `select catalog_key, catalog_rotation_step from stores
+         where owner = $1 and next_catalog_key = $2 for update`,
+        [owner, next],
+      );
+      if (row === undefined) {
+        return false;
+      }
+      if (row.catalog_rotation_step === 4 && row.catalog_key === next) {
+        return true;
+      }
+      if (row.catalog_rotation_step !== 3) {
+        return false;
+      }
+      await tx.query(
+        `update stores set catalog_key = next_catalog_key,
+           catalog_key_secret = next_catalog_key_secret, next_catalog_key_secret = null,
+           catalog_rotation_step = 4, catalog_key_compromised = false
+         where owner = $1`,
+        [owner],
+      );
+      // A sync running under the old key ends; the next one runs on K'.
+      await tx.query('update catalog_syncs set holder = null, expires_at = 0 where owner = $1', [
+        owner,
+      ]);
+      await tx.query('select pg_notify($1, $2)', [STORES_CHANNEL, owner]);
+      return true;
+    });
+  }
+
+  /** Step 5 done (the old key revoked): the rotation to `next` ends. */
+  async finishCatalogRotation(owner: string, next: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `update stores set next_catalog_key = null, rotating_catalog_key = null,
+         catalog_rotation_step = 0
+       where owner = $1 and next_catalog_key = $2 and catalog_rotation_step = 4 returning 1`,
+      [owner, next],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * An abort before the swap (the owner revoked K'): K' is dropped and K stays the store's key.
+   * A compromised mark stays: connectors stay paused until another rotation completes.
+   */
+  async abortCatalogRotation(owner: string, next: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `update stores set next_catalog_key = null, next_catalog_key_secret = null,
+         rotating_catalog_key = null, catalog_rotation_step = 0
+       where owner = $1 and next_catalog_key = $2 and catalog_rotation_step < 4 returning 1`,
+      [owner, next],
+    );
+    return rows.length > 0;
   }
 
   async nextAssistant(owner: string): Promise<string | undefined> {

@@ -180,13 +180,15 @@ describe('Askr catalog tools', () => {
     expect(run.relay.published.at(-1)?.pubkey).toBe(getPublicKey(run.catalog));
   });
 
-  it('warns when the store config reads from another key, or there is no config', async () => {
+  it('warns when the store config reads its policies from another key, or there is no config', async () => {
     const other = world({ config: 'other-key' });
     const result = await tools(other.relay)('askr_upsert_products').handler(other.ctx, {
       products: [SOCKS],
       dry_run: false,
     });
-    expect(JSON.parse(text(result)).warning).toMatch(/another key/);
+    // Products: every key the owner authorizes writes the one owner catalog, whichever key the
+    // config names, so there is nothing to warn about.
+    expect(JSON.parse(text(result)).warning).toBeUndefined();
     const policy = await tools(other.relay)('askr_set_policy').handler(other.ctx, {
       slug: 'returns',
       title: 'Returns',

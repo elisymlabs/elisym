@@ -1,66 +1,75 @@
 import { type Asset, parseAssetAmount } from '@elisym/pay-core';
 import Decimal from 'decimal.js-light';
-import type { EventTemplate, NostrEvent } from 'nostr-tools';
+import type { EventTemplate } from 'nostr-tools';
 import * as nip19 from 'nostr-tools/nip19';
 import * as z from 'zod';
 import { parseCaip19 } from '../caip';
+import { DELIVERY_METHODS, ELISYM_NETWORK_TAG, KIND_PRODUCT, LIMITS } from '../constants';
+import { HEX_PUBKEY_RE, nowSecs } from '../tags';
 import {
-  DELIVERY_METHODS,
-  type DeliveryMethod,
-  ELISYM_NETWORK_TAG,
-  KIND_PRODUCT,
-  LIMITS,
-  PURCHASABLE_VISIBILITIES,
-} from '../constants';
-import { HEX_PUBKEY_RE, type Tags, nowSecs, tagValue, tagValues, tagsNamed } from '../tags';
+  ANY_OPTION_VALUE,
+  CURRENCY_RE,
+  D_TAG_RE,
+  ENDPOINT_TYPES,
+  FREQUENCIES,
+  LISTING_LIMITS,
+  PRICE_AMOUNT_RE,
+  RESERVED_ATTRS,
+  type Product,
+  type ProductPrice,
+} from './listing';
 
-const PRICE_AMOUNT_RE = /^(0|[1-9]\d{0,11})(\.\d{1,18})?$/;
-const CURRENCY_RE = /^[A-Z]{3}$/;
-const D_TAG_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const FREQUENCIES = ['hour', 'day', 'week', 'month', 'year'] as const;
-const ENDPOINT_TYPES = ['x402', 'mpp'] as const;
+export {
+  ANY_OPTION_VALUE,
+  D_TAG_RE,
+  LISTING_LIMITS,
+  PRICE_AMOUNT_RE,
+  RESERVED_ATTRS,
+  type EndpointType,
+  type ListingAttr,
+  type ListingOption,
+  type ListingVariant,
+  type PriceFrequency,
+  type Product,
+  type ProductPrice,
+  isCatalogD,
+  isPurchasable,
+  parseProduct,
+  productAddress,
+} from './listing';
 
 /** USD-pegged coins a `USD` price is paid in at 1:1. */
 const USD_STABLE_TOKENS: readonly string[] = ['usdc', 'usdce', 'pathusd'];
 
-export type PriceFrequency = (typeof FREQUENCIES)[number];
-export type EndpointType = (typeof ENDPOINT_TYPES)[number];
+const attrSchema = z.object({
+  name: z
+    .string()
+    .min(1)
+    .max(LISTING_LIMITS.ATTR_NAME_CHARS)
+    .refine((name) => !RESERVED_ATTRS.includes(name), 'reserved attr name'),
+  value: z.string().min(1).max(LISTING_LIMITS.ATTR_VALUE_CHARS),
+});
 
-export interface ProductPrice {
-  /** Decimal string, exactly as published: never a float. */
-  amount: string;
-  /** ISO 4217, e.g. `USD`. */
-  currency: string;
-  /** Subscriptions only (NIP-99). */
-  frequency?: PriceFrequency;
-}
+const optionSchema = z.object({
+  name: z.string().min(1).max(LISTING_LIMITS.ATTR_NAME_CHARS),
+  values: z
+    .array(z.string().min(1).max(LISTING_LIMITS.ATTR_VALUE_CHARS))
+    .min(1)
+    .max(LISTING_LIMITS.MAX_OPTION_VALUES),
+});
 
-export interface Product {
-  storePubkey: string;
-  d: string;
-  title: string;
-  summary?: string;
-  description: string;
-  price: ProductPrice;
-  images: string[];
-  topics: string[];
-  /** Gamma Markets visibility; absent means on sale. */
-  visibility: string;
-  delivery?: DeliveryMethod;
-  /** Opted into the elisym aggregator (`["network", "elisym"]`). */
-  listedOnElisym: boolean;
-  /** HTTP 402 entry points for agents. Never trusted on their own: a challenge must pay a 10133 address. */
-  endpoints: { type: EndpointType; url: string }[];
-  /** CAIP-19 ids of the assets the store accepts. Addresses come from the owner's 10133 only. */
-  accept: string[];
-  createdAt: number;
-}
+const variantSchema = z.object({
+  id: z.string().min(1).max(LISTING_LIMITS.ATTR_VALUE_CHARS),
+  price: z.string().regex(PRICE_AMOUNT_RE),
+  available: z.boolean(),
+  values: z.array(z.string().min(1).max(LISTING_LIMITS.ATTR_VALUE_CHARS)),
+});
 
-const ProductInputSchema = z.object({
+const ProductFieldsSchema = z.object({
   d: z.string().regex(D_TAG_RE),
   title: z.string().min(1).max(LIMITS.MAX_TAG_VALUE_LENGTH),
   summary: z.string().max(LIMITS.MAX_TAG_VALUE_LENGTH).optional(),
-  description: z.string().max(LIMITS.MAX_CONTENT_LENGTH),
+  description: z.string().max(LIMITS.MAX_CONTENT_LENGTH).default(''),
   price: z.object({
     amount: z.string().regex(PRICE_AMOUNT_RE),
     currency: z.string().regex(CURRENCY_RE),
@@ -69,20 +78,102 @@ const ProductInputSchema = z.object({
   images: z
     .array(z.string().url().startsWith('https://').max(LIMITS.MAX_TAG_VALUE_LENGTH))
     .default([]),
-  topics: z.array(z.string().min(1).max(64)).default([]),
+  topics: z.array(z.string().min(1).max(LISTING_LIMITS.TOPIC_CHARS)).default([]),
+  /** The product page (`r`). */
+  url: z.string().startsWith('https://').url().max(LIMITS.MAX_TAG_VALUE_LENGTH).optional(),
+  sku: z.string().min(1).max(LISTING_LIMITS.ATTR_VALUE_CHARS).optional(),
+  sourceId: z.string().min(1).max(LISTING_LIMITS.ATTR_VALUE_CHARS).optional(),
+  attrs: z.array(attrSchema).max(LISTING_LIMITS.MAX_ATTRS).default([]),
+  options: z.array(optionSchema).max(LISTING_LIMITS.MAX_OPTIONS).default([]),
+  variants: z.array(variantSchema).max(LISTING_LIMITS.MAX_VARIANTS).default([]),
+  /**
+   * Prices differ over all the product's variants, not only the ones listed.
+   * Only `true` adds anything: `price-from` is set anyway when the listed
+   * variants differ in price.
+   */
+  priceFrom: z.boolean().optional(),
   visibility: z.string().min(1).max(32).default('on-sale'),
   delivery: z.enum(DELIVERY_METHODS).optional(),
   listedOnElisym: z.boolean().default(false),
   endpoints: z
     .array(z.object({ type: z.enum(ENDPOINT_TYPES), url: z.string().url().startsWith('https://') }))
     .default([]),
-  accept: z.array(z.string()).min(1),
+  /** Absent: the listing accepts every coin of the owner's 10133 on one network. */
+  accept: z.array(z.string()).default([]),
   createdAt: z.number().int().positive().optional(),
+});
+
+/** Whether every price is a plain decimal: a malformed one is already reported, and Decimal would throw. */
+function pricesAreNumbers(amount: string, variants: readonly { price: string }[]): boolean {
+  return (
+    PRICE_AMOUNT_RE.test(amount) && variants.every((variant) => PRICE_AMOUNT_RE.test(variant.price))
+  );
+}
+
+const ProductInputSchema = ProductFieldsSchema.superRefine((input, context) => {
+  const optionNames = input.options.map((option) => option.name);
+  if (new Set(optionNames).size !== optionNames.length) {
+    context.addIssue({ code: 'custom', path: ['options'], message: 'option names must be unique' });
+  }
+  const variantIds = input.variants.map((variant) => variant.id);
+  if (new Set(variantIds).size !== variantIds.length) {
+    context.addIssue({ code: 'custom', path: ['variants'], message: 'variant ids must be unique' });
+  }
+  // With variants the listing price is the lowest available variant's, or the
+  // lowest overall when none is available (then not on sale).
+  if (input.variants.length > 0) {
+    const available = input.variants.filter((variant) => variant.available);
+    const pool = available.length > 0 ? available : input.variants;
+    if (pricesAreNumbers(input.price.amount, pool)) {
+      const lowest = pool
+        .map((variant) => new Decimal(variant.price))
+        .reduce((min, price) => (price.lessThan(min) ? price : min));
+      if (!new Decimal(input.price.amount).equals(lowest)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['price', 'amount'],
+          message: 'the price must be the lowest available variant price',
+        });
+      }
+    }
+    if (available.length === 0 && input.visibility === 'on-sale') {
+      context.addIssue({
+        code: 'custom',
+        path: ['visibility'],
+        message: 'a listing with no available variant is sold-out',
+      });
+    }
+  }
+  input.variants.forEach((variant, variantIndex) => {
+    if (variant.values.length !== input.options.length) {
+      context.addIssue({
+        code: 'custom',
+        path: ['variants', variantIndex, 'values'],
+        message: 'a variant needs exactly one value per option',
+      });
+      return;
+    }
+    variant.values.forEach((value, optionIndex) => {
+      const option = input.options[optionIndex];
+      if (value !== ANY_OPTION_VALUE && !option?.values.includes(value)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['variants', variantIndex, 'values', optionIndex],
+          message: 'a variant value must be one of its option values, or *',
+        });
+      }
+    });
+  });
 });
 
 export type ProductInput = z.input<typeof ProductInputSchema>;
 
-/** Build a kind 30402 listing. The caller signs it with the STORE key. */
+/**
+ * Build a kind 30402 listing, the one schema every writer of an owner catalog
+ * emits: a store key S (with `accept`, `delivery`, `endpoint`) and a catalog
+ * key K (with `option`, `variant`, `attr`, `r`) alike. The caller signs it with
+ * the writer's key.
+ */
 export function buildProductEvent(input: ProductInput): EventTemplate {
   const product = ProductInputSchema.parse(input);
   for (const caip19 of product.accept) {
@@ -102,11 +193,41 @@ export function buildProductEvent(input: ProductInput): EventTemplate {
       ? ['price', product.price.amount, product.price.currency]
       : ['price', product.price.amount, product.price.currency, product.price.frequency],
   );
+  const variantPrices = new Set(
+    product.variants.map((variant) => new Decimal(variant.price).toString()),
+  );
+  if (variantPrices.size > 1 || product.priceFrom === true) {
+    tags.push(['price-from', '1']);
+  }
   for (const image of product.images) {
     tags.push(['image', image]);
   }
   for (const topic of product.topics) {
     tags.push(['t', topic]);
+  }
+  if (product.url !== undefined) {
+    tags.push(['r', product.url]);
+  }
+  if (product.sku !== undefined) {
+    tags.push(['attr', 'sku', product.sku]);
+  }
+  if (product.sourceId !== undefined) {
+    tags.push(['attr', 'source-id', product.sourceId]);
+  }
+  for (const attr of product.attrs) {
+    tags.push(['attr', attr.name, attr.value]);
+  }
+  for (const option of product.options) {
+    tags.push(['option', option.name, ...option.values]);
+  }
+  for (const variant of product.variants) {
+    tags.push([
+      'variant',
+      variant.id,
+      variant.price,
+      variant.available ? '1' : '0',
+      ...variant.values,
+    ]);
   }
   tags.push(['visibility', product.visibility]);
   if (product.delivery !== undefined) {
@@ -127,84 +248,6 @@ export function buildProductEvent(input: ProductInput): EventTemplate {
     tags,
     content: product.description,
   };
-}
-
-function parsePrice(tags: Tags): ProductPrice | undefined {
-  const tag = tagsNamed(tags, 'price')[0];
-  const amount = tag?.[1];
-  const currency = tag?.[2];
-  const frequency = tag?.[3];
-  if (!amount || !PRICE_AMOUNT_RE.test(amount) || !currency || !CURRENCY_RE.test(currency)) {
-    return undefined;
-  }
-  if (frequency === undefined || frequency === '') {
-    return { amount, currency };
-  }
-  const known = FREQUENCIES.find((candidate) => candidate === frequency);
-  return known ? { amount, currency, frequency: known } : undefined;
-}
-
-/**
- * Read a kind 30402 listing, or `undefined` when it lacks what a sale needs (a
- * `d`, a title, a price). Unknown extras are ignored, so a plain NIP-99 listing
- * from another client still reads - it just accepts nothing elisym can pay.
- * The caller has checked the signature.
- */
-export function parseProduct(
-  event: Pick<NostrEvent, 'kind' | 'pubkey' | 'tags' | 'content' | 'created_at'>,
-): Product | undefined {
-  if (event.kind !== KIND_PRODUCT || event.content.length > LIMITS.MAX_CONTENT_LENGTH) {
-    return undefined;
-  }
-  const tags = event.tags;
-  const d = tagValue(tags, 'd');
-  const title = tagValue(tags, 'title');
-  const price = parsePrice(tags);
-  if (d === undefined || !D_TAG_RE.test(d) || !title || !price) {
-    return undefined;
-  }
-  const deliveryValue = tagValue(tags, 'delivery');
-  const delivery = DELIVERY_METHODS.find((method) => method === deliveryValue);
-  const endpoints: Product['endpoints'] = [];
-  for (const tag of tagsNamed(tags, 'endpoint')) {
-    const type = ENDPOINT_TYPES.find((candidate) => candidate === tag[1]);
-    const url = tag[2];
-    if (type && url?.startsWith('https://')) {
-      endpoints.push({ type, url });
-    }
-  }
-  const summary = tagValue(tags, 'summary');
-  const product: Product = {
-    storePubkey: event.pubkey,
-    d,
-    title,
-    description: event.content,
-    price,
-    // Only `https:` images, as the builder writes: never a `javascript:` or `data:` URL to render.
-    images: tagValues(tags, 'image').filter((image) => image.startsWith('https://')),
-    topics: tagValues(tags, 't'),
-    visibility: tagValue(tags, 'visibility') ?? 'on-sale',
-    listedOnElisym: tagValues(tags, 'network').includes(ELISYM_NETWORK_TAG),
-    endpoints,
-    accept: tagValues(tags, 'accept'),
-    createdAt: event.created_at,
-  };
-  if (summary !== undefined) {
-    product.summary = summary;
-  }
-  if (delivery !== undefined) {
-    product.delivery = delivery;
-  }
-  return product;
-}
-
-export function isPurchasable(product: Pick<Product, 'visibility'>): boolean {
-  return PURCHASABLE_VISIBILITIES.some((visibility) => visibility === product.visibility);
-}
-
-/** `30402:<store>:<d>`, the address an order's `item` tag names. */
-export function productAddress(product: Pick<Product, 'storePubkey' | 'd'>): string {
-  return `${KIND_PRODUCT}:${product.storePubkey}:${product.d}`;
 }
 
 export function encodeProductNaddr(

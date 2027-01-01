@@ -46,6 +46,11 @@ a {
   color: var(--muted);
 }
 
+pre {
+  overflow-x: auto;
+  font-family: ui-monospace, monospace;
+}
+
 .warn {
   color: var(--warn);
 }

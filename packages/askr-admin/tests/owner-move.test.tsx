@@ -344,7 +344,7 @@ describe('finishing a move to a new secret key (K21)', () => {
     );
   });
 
-  it("a PayCore store already moved to the new key reads as that store, and its 30497 mirrors the new key's 30490", async () => {
+  it("a PayCore store already moved to the new key reads as that store, and only the server key gets a 30497 (the new key's 30490 makes the store a writer)", async () => {
     const newStoreAuth = finalizeEvent(
       {
         ...buildStoreAuthEvent({
@@ -381,10 +381,7 @@ describe('finishing a move to a new secret key (K21)', () => {
         event.tags.find((tag) => tag[0] === 'd')?.[1],
         event.tags.find((tag) => tag[0] === 'mode'),
       ]);
-    expect(authorized).toEqual([
-      [BACKEND, ['mode', 'hosted', 'elisym.network']],
-      [SERVER_KEY, ['mode', 'hosted']],
-    ]);
+    expect(authorized).toEqual([[SERVER_KEY, ['mode', 'hosted']]]);
   });
 
   it("a PayCore layout waits for the new key's 30490 read, and a failed one is retried", async () => {
@@ -439,16 +436,14 @@ describe('finishing a move to a new secret key (K21)', () => {
     await click(buttonNamed(container, 'Sign with my new key'));
     await settle(() => vi.mocked(api.storeEvents).mock.calls.length > 0);
     const signed = vi.mocked(api.storeEvents).mock.calls[0]?.[0] ?? [];
-    const storeAuth = signed.find(
-      (event) =>
-        event.kind === KIND_CATALOG_AUTH &&
-        event.tags.find((tag) => tag[0] === 'd')?.[1] === BACKEND,
-    );
-    expect(storeAuth?.tags.find((tag) => tag[0] === 'mode')).toEqual([
-      'mode',
-      'hosted',
-      'elisym.network',
-    ]);
+    // The store writes the owner catalog through the new key's 30490: no 30497 is signed for it.
+    expect(
+      signed.some(
+        (event) =>
+          event.kind === KIND_CATALOG_AUTH &&
+          event.tags.find((tag) => tag[0] === 'd')?.[1] === BACKEND,
+      ),
+    ).toBe(false);
   });
 
   it.each(['pending', 'failed'] as const)(

@@ -15,6 +15,9 @@ import {
 } from './constants';
 import { isGenuineEvent } from './events';
 
+/** The reason nostr-tools closes a `subscribeEose` with once the relay is done (or its wait ran out). */
+const EOSE_CLOSE_REASON = 'closed automatically on eose';
+
 /** Signs a NIP-42 AUTH event with the buyer key when a relay asks for one. */
 export type AuthSigner = (template: EventTemplate) => Promise<VerifiedEvent>;
 
@@ -34,6 +37,16 @@ export interface QueryOptions {
   skipUnreachable?: boolean;
 }
 
+/** A query's events, and the relays that reached the end of their stored events for every filter. */
+export interface QueryResult {
+  events: NostrEvent[];
+  /**
+   * Relays, spelled as the caller passed them, that sent EOSE for every filter
+   * before the wait ran out. A relay that timed out, closed or failed is not here.
+   */
+  eose: Set<string>;
+}
+
 export interface RelayClient {
   /**
    * Every event the relays hold for the filters, each once. Nothing is trusted:
@@ -45,6 +58,16 @@ export interface RelayClient {
     filters: readonly Filter[],
     options?: QueryOptions,
   ): Promise<NostrEvent[]>;
+  /**
+   * `query`, also telling which relays reached EOSE: what an owner-catalog read
+   * needs to know it saw everything. A client without it (an older or a test
+   * double) makes such reads refuse as `relay_unavailable`.
+   */
+  queryEose?(
+    relays: readonly string[],
+    filters: readonly Filter[],
+    options?: QueryOptions,
+  ): Promise<QueryResult>;
   publish(relays: readonly string[], event: NostrEvent): Promise<PublishResult>;
   /**
    * Keep listening on each relay for `filter`, each event handed on once. A
@@ -207,14 +230,15 @@ export function createRelayClient(options: RelayClientOptions = {}): RelayClient
     relay: string,
     filter: Filter,
     skipUnreachable: boolean,
-  ): Promise<NostrEvent[]> {
+  ): Promise<{ events: NostrEvent[]; eose: boolean }> {
     const key = poolKey(relay);
     if (key !== undefined) {
       if (skipUnreachable && unreachable.skipped(key)) {
-        return Promise.resolve([]);
+        return Promise.resolve({ events: [], eose: false });
       }
       unreachable.dialling(key);
     }
+    const startedAt = Date.now();
     return new Promise((resolve) => {
       const events: NostrEvent[] = [];
       let subscription: { close(reason?: string): void } | undefined;
@@ -222,16 +246,23 @@ export function createRelayClient(options: RelayClientOptions = {}): RelayClient
       // answer with what arrived by the deadline instead.
       const deadline = setTimeout(() => {
         subscription?.close('deadline');
-        resolve(events);
+        resolve({ events, eose: false });
       }, RELAY_QUERY_DEADLINE_MS);
       try {
         subscription = pool.subscribeEose([relay], filter, {
           maxWait: RELAY_QUERY_MAX_WAIT_MS,
           ...(options.auth === undefined ? {} : { onauth: options.auth }),
           onevent: (event) => events.push(event),
-          onclose: () => {
+          onclose: (reasons) => {
             clearTimeout(deadline);
-            resolve(events);
+            // nostr-tools closes with the same reason when its wait runs out, and
+            // that wait starts only once connected: a close before `maxWait` from
+            // the start can only be the relay's own EOSE.
+            const eose =
+              reasons.length > 0 &&
+              reasons.every((reason) => reason === EOSE_CLOSE_REASON) &&
+              Date.now() - startedAt < RELAY_QUERY_MAX_WAIT_MS;
+            resolve({ events, eose });
           },
         });
       } catch (error) {
@@ -356,6 +387,48 @@ export function createRelayClient(options: RelayClientOptions = {}): RelayClient
     };
   }
 
+  async function queryEose(
+    relays: readonly string[],
+    filters: readonly Filter[],
+    queryOptions: QueryOptions = {},
+  ): Promise<QueryResult> {
+    if (relays.length === 0) {
+      return { events: [], eose: new Set() };
+    }
+    const seen = new Map<string, NostrEvent>();
+    const missedEose = new Set<string>();
+    // One subscription per relay and filter: the pool takes a single filter, not a list.
+    const reads = filters.flatMap((filter) =>
+      relays.map((relay) => ({
+        relay,
+        read: queryRelay(relay, filter, queryOptions.skipUnreachable === true),
+      })),
+    );
+    const batches = await Promise.allSettled(reads.map((entry) => entry.read));
+    batches.forEach((batch, index) => {
+      const relay = reads[index]?.relay;
+      if (batch.status !== 'fulfilled') {
+        if (relay !== undefined) {
+          missedEose.add(relay);
+        }
+        return;
+      }
+      if (!batch.value.eose && relay !== undefined) {
+        missedEose.add(relay);
+      }
+      for (const event of batch.value.events) {
+        // As in `subscribe`: only a verified copy takes its id.
+        if (!seen.has(event.id) && isGenuineEvent(event)) {
+          seen.set(event.id, event);
+        }
+      }
+    });
+    const eose = new Set(
+      filters.length === 0 ? [] : relays.filter((relay) => !missedEose.has(relay)),
+    );
+    return { events: [...seen.values()], eose };
+  }
+
   return {
     subscribe(relays, filter, onEvent) {
       const seen = new Set<string>();
@@ -379,29 +452,9 @@ export function createRelayClient(options: RelayClientOptions = {}): RelayClient
       return { close: closeAll };
     },
     async query(relays, filters, queryOptions = {}) {
-      if (relays.length === 0) {
-        return [];
-      }
-      const seen = new Map<string, NostrEvent>();
-      // One subscription per relay and filter: the pool takes a single filter, not a list.
-      const batches = await Promise.allSettled(
-        filters.flatMap((filter) =>
-          relays.map((relay) => queryRelay(relay, filter, queryOptions.skipUnreachable === true)),
-        ),
-      );
-      for (const batch of batches) {
-        if (batch.status !== 'fulfilled') {
-          continue;
-        }
-        for (const event of batch.value) {
-          // As in `subscribe`: only a verified copy takes its id.
-          if (!seen.has(event.id) && isGenuineEvent(event)) {
-            seen.set(event.id, event);
-          }
-        }
-      }
-      return [...seen.values()];
+      return (await queryEose(relays, filters, queryOptions)).events;
     },
+    queryEose,
     async publish(relays, event) {
       // Deduplicated as the pool keys its connections: two spellings of one relay
       // share one connection, and would count as two acknowledgements.

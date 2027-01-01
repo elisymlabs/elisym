@@ -19,7 +19,7 @@ const FIRST_CHILD_TABLES = [
   'admin_requests',
 ];
 /** Every table holding a store's rows. */
-const CHILD_TABLES = [...FIRST_CHILD_TABLES, 'store_move_drafts'];
+const CHILD_TABLES = [...FIRST_CHILD_TABLES, 'store_move_drafts', 'catalog_grants'];
 
 /** One row per child table for `owner` (every column the schema requires). */
 async function seedChildRows(db: Db, owner: string): Promise<void> {
@@ -267,6 +267,11 @@ describe('0001_init check constraints', () => {
          values ($1, $1, '{}', '[]', '{}', $2)`,
         [owner, NOW],
       );
+      await db.query(
+        `insert into catalog_grants (id, owner, writer, event, committed_at)
+         values ($1, $1, $1, '{}', $2)`,
+        [owner, NOW],
+      );
     }
     await db.query('delete from stores where owner = $1', [OWNER]);
     for (const table of CHILD_TABLES) {
@@ -283,6 +288,35 @@ describe('0001_init check constraints', () => {
        order by tc.table_name`,
     );
     expect(rows.map((row) => row.table_name)).toEqual([...CHILD_TABLES].sort());
+  });
+});
+
+describe('0004_owner_catalog', () => {
+  it('applies on a 0003 database with rows: products keep their rows, based_on is null or an event id', async () => {
+    const client = await PGlite.create();
+    try {
+      const db = pgliteDb(client);
+      await db.transaction(async (tx) => {
+        await tx.script(
+          'create table paycore_migrations (id text primary key, applied_at timestamptz not null default now())',
+        );
+        for (const migration of MIGRATIONS.slice(0, 3)) {
+          await tx.script(migration.sql);
+          await tx.query('insert into paycore_migrations (id) values ($1)', [migration.id]);
+        }
+      });
+      await seedStore(db);
+      await seedChildRows(db, OWNER);
+      await migrate(db);
+      expect(await db.query('select d, based_on from products')).toEqual([
+        { d: 'p', based_on: null },
+      ]);
+      await db.query('update products set based_on = $1', ['e'.repeat(64)]);
+      await rejects(db, 'update products set based_on = $1', ['not an id']);
+      expect(await db.query('select grants from store_move_drafts')).toEqual([]);
+    } finally {
+      await client.close();
+    }
   });
 });
 

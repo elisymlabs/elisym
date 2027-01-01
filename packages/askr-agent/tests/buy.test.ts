@@ -25,6 +25,36 @@ function catalogLine(text: string, productId: string): string | undefined {
   return text.split('\n').find((line) => line.startsWith(`${productId} |`));
 }
 
+describe('addresses in the owner catalog', () => {
+  it("present_products and present_comparison name each item by its own address, the selling store's when one sells it", () => {
+    const seller = 'ab'.repeat(32);
+    const items = ITEMS.map((entry) =>
+      entry.d === 'jacket-wool'
+        ? { ...entry, address: `30402:${seller}:${entry.d}`, payable: PAYABLE }
+        : entry,
+    );
+    const shop = shopOf(items);
+    const state = newTurnState(new Set(['jacket-wool', 'jacket-rain']), [], []);
+    executeTool(
+      shop,
+      state,
+      toolCall('present_products', { picks: [{ id: 'jacket-wool' }, { id: 'jacket-rain' }] }),
+    );
+    executeTool(
+      shop,
+      state,
+      toolCall('present_comparison', { ids: ['jacket-wool', 'jacket-rain'], rows: [] }),
+    );
+    const rain = items.find((entry) => entry.d === 'jacket-rain');
+    const expected = [`30402:${seller}:jacket-wool`, rain?.address];
+    const [products, comparison] = state.components;
+    expect(products?.type === 'products' && products.picks.map((pick) => pick.address)).toEqual(
+      expected,
+    );
+    expect(comparison?.type === 'comparison' && comparison.addresses).toEqual(expected);
+  });
+});
+
 describe('the Buy marker (C8)', () => {
   it('hasBuyButton: payable and on sale only', () => {
     const [first] = ITEMS;

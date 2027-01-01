@@ -211,6 +211,7 @@ export function SettingsSection({
               previousCreatedAt: Math.max(source?.createdAt ?? 0, configUnreadableAt ?? 0),
               authorized: authorities.keys,
               relayNewestAt: authorities.newestAt,
+              authority: authorities,
             });
             const message = savedMessage(view);
             setSaved(outcome.note === undefined ? message : `${message} ${outcome.note}`);

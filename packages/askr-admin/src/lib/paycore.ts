@@ -156,6 +156,18 @@ export function detectPayCore(
 /** A discovered store with its name, from the store key's own kind 0. */
 export interface PayCoreStoreView extends PayCoreStoreAuth {
   name?: string;
+  /**
+   * Its profile declares the catalog capability and names the owner: it sells the
+   * whole owner catalog (owner catalog D1), not only its own products.
+   */
+  catalog?: boolean;
+}
+
+/** The owner's PayCore stores as read, with the events the selling store is worked out from. */
+export interface PayCoreStoresRead {
+  stores: PayCoreStoreView[];
+  /** The owner's 30490s and deletions, and the stores' profiles. */
+  events: NostrEvent[];
 }
 
 /** The store names, from each key's newest signed kind 0 on the relay. */
@@ -185,20 +197,43 @@ export async function readPayCoreStores(
   owner: string,
   now: number,
 ): Promise<PayCoreStoreView[]> {
+  return (await readPayCoreStoresWithEvents(reader, owner, now)).stores;
+}
+
+/**
+ * {@link readPayCoreStores} with the events read: the stores' profiles say
+ * which one declares the catalog capability, and so which sells the owner
+ * catalog (`sellingStore`). Profiles are best effort: without them no store
+ * reads as capable.
+ */
+export async function readPayCoreStoresWithEvents(
+  reader: RelayReader,
+  owner: string,
+  now: number,
+): Promise<PayCoreStoresRead> {
   const events = await reader.query({ kinds: [KIND_STORE_AUTH, KIND_DELETION], authors: [owner] });
   const stores = payCoreStoresOf(events, owner, now);
-  let names = new Map<string, string>();
+  let profiles: NostrEvent[] = [];
   try {
-    names = await readStoreNames(
-      reader,
-      stores.map((store) => store.key),
-      now,
-    );
+    profiles =
+      stores.length === 0
+        ? []
+        : await reader.query({ kinds: [KIND_PROFILE], authors: stores.map((store) => store.key) });
   } catch {
-    // A name is a label: the store is still offered by its npub.
+    // A name and the capability are labels: the store is still offered by its npub.
   }
-  return stores.map((store) => {
-    const name = names.get(store.key);
-    return name === undefined ? store : { ...store, name };
+  const views = stores.map((store) => {
+    const newest = newestSigned(profiles, KIND_PROFILE, store.key, now);
+    const profile = newest === undefined ? undefined : parseStoreProfile(newest);
+    const name = profile?.name?.trim();
+    const view: PayCoreStoreView = {
+      ...store,
+      catalog: profile?.catalog === true && profile.ownerPubkey === owner,
+    };
+    if (name !== undefined && name !== '') {
+      view.name = name;
+    }
+    return view;
   });
+  return { stores: views, events: [...events, ...profiles] };
 }

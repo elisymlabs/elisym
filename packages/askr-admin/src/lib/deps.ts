@@ -26,6 +26,7 @@ export type AdminClient = Pick<
   | 'enableConnector'
   | 'disableConnector'
   | 'rotateAssistant'
+  | 'rotateCatalogKey'
   | 'movedSettings'
   | 'recover'
 >;

@@ -6,6 +6,7 @@ import type { StoreView } from '../lib/types';
 import { BUTTON_SECONDARY, INPUT } from '../styles';
 import { FinishedNotice } from './FinishedNotice';
 import { Notice } from './Notice';
+import { SuspendReview } from './SuspendReview';
 
 interface Props {
   session: StoreSession;
@@ -21,6 +22,12 @@ export const SUSPEND_EXPLAINED =
 export const TYPE_TO_CONFIRM = `Type "${SUSPEND_WORD}" to confirm.`;
 export const WINDING_DOWN =
   'Your store is being suspended or is suspended: it takes no more changes.';
+/** The server sells the owner catalog but names no removal mode this page knows (D5). */
+export const NO_REMOVAL_MODE =
+  'This server does not say how your products leave your owner catalog, so the store cannot be suspended here. Message us.';
+
+/** D5: the only way a hosted store's products leave the owner catalog (`/v1/meta` `storeRemovalModes`). */
+const REMOVAL_MODE = 'compromised';
 
 export const SUSPEND_TEXTS: FinishTexts = {
   done: 'Your store is being suspended.',
@@ -50,6 +57,9 @@ export function SuspendStore({ session, view, onChanged }: Props) {
   if (view.status === 'pending') {
     return null;
   }
+  // Selling the owner catalog: the removal reviews each product and only drops the store's own (D5).
+  const reviewed = session.meta.catalog;
+  const removable = !reviewed || session.meta.storeRemovalModes.includes(REMOVAL_MODE);
 
   const suspend = async () => {
     if (typed.trim().toLowerCase() !== SUSPEND_WORD) {
@@ -104,10 +114,13 @@ export function SuspendStore({ session, view, onChanged }: Props) {
     );
   } else if (view.status === 'suspending' || view.status === 'suspended') {
     body = <p className="text-14 text-text-2">{WINDING_DOWN}</p>;
+  } else if (!removable) {
+    body = <Notice tone="warn">{NO_REMOVAL_MODE}</Notice>;
   } else {
     body = (
       <div className="flex flex-col gap-8">
         <p className="text-14 text-text-2">{SUSPEND_EXPLAINED}</p>
+        {reviewed ? <SuspendReview session={session} /> : null}
         <label className="text-14 flex flex-col gap-4">
           {TYPE_TO_CONFIRM}
           <input

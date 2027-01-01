@@ -11,7 +11,7 @@ import { chunkByBytes } from '../src/relay/chunks';
 import { readHistory } from '../src/relay/history';
 import type { RelayLike } from '../src/relay/pool';
 import type { LeasedStore } from '../src/state/types';
-import { buildStoreCatalog, isListed } from '../src/worker/catalog';
+import { buildStoreCatalog, listedAddress } from '../src/worker/catalog';
 import { intakeWrap } from '../src/worker/intake';
 import {
   HOLDER,
@@ -53,7 +53,8 @@ async function gateway(
     gatewaySecretKey: gatewaySecret,
     // As in main: only leased (active) stores have a cached config.
     configFor: (owner) => (loaded && owner === store.owner && active ? catalog?.config : undefined),
-    isListed: (owner, address) => owner === store.owner && isListed(catalog, address),
+    listedAddress: (owner, address) =>
+      owner === store.owner ? listedAddress(catalog, address) : undefined,
     isUnservable: (owner) => unservable && owner === store.owner,
     now: () => NOW,
   });

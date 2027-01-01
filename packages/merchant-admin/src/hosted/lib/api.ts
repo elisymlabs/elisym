@@ -26,8 +26,10 @@ import type {
   Network,
   OrdersView,
   OwnerEventKind,
+  ProductAnswer,
   ProductInput,
   ProductRecord,
+  ProductsAnswer,
   RequestAnswer,
   RequestView,
   StoreConfig,
@@ -61,8 +63,8 @@ export interface HostedApi {
   createStore(input: CreateStoreInput): Promise<StoreView>;
   putConfig(input: ConfigInput): Promise<{ config: StoreConfig; requestId: string | null }>;
   suspend(): Promise<RequestAnswer>;
-  products(): Promise<{ products: ProductRecord[] }>;
-  product(d: string): Promise<{ product: ProductRecord }>;
+  products(): Promise<ProductsAnswer>;
+  product(d: string): Promise<ProductAnswer>;
   putProduct(
     d: string,
     input: ProductInput,
@@ -112,7 +114,15 @@ export function parseMeta(value: unknown): Meta | undefined {
   if (!isRecord(value) || !isRecord(value.networks)) {
     return undefined;
   }
-  const { publicBase, operator, inboxRelays, pendingMaxProducts, storeMoves } = value;
+  const {
+    publicBase,
+    operator,
+    inboxRelays,
+    pendingMaxProducts,
+    storeMoves,
+    catalog,
+    storeRemovalModes,
+  } = value;
   if (
     typeof publicBase !== 'string' ||
     typeof operator !== 'string' ||
@@ -120,7 +130,9 @@ export function parseMeta(value: unknown): Meta | undefined {
     !isStringArray(inboxRelays) ||
     typeof pendingMaxProducts !== 'number' ||
     !Number.isSafeInteger(pendingMaxProducts) ||
-    (storeMoves !== undefined && typeof storeMoves !== 'boolean')
+    (storeMoves !== undefined && typeof storeMoves !== 'boolean') ||
+    (catalog !== undefined && typeof catalog !== 'boolean') ||
+    (storeRemovalModes !== undefined && !isStringArray(storeRemovalModes))
   ) {
     return undefined;
   }
@@ -139,6 +151,8 @@ export function parseMeta(value: unknown): Meta | undefined {
     inboxRelays,
     pendingMaxProducts,
     storeMoves: storeMoves === true,
+    catalog: catalog === true,
+    storeRemovalModes: storeRemovalModes ?? [],
   };
 }
 

@@ -8,7 +8,7 @@
  * later through prepare / sign / commit.
  */
 import { readFileSync } from 'node:fs';
-import { KIND_PAYTO, KIND_STORE_AUTH, readStoreAuth } from '@elisym/commerce';
+import { KIND_PAYTO, KIND_STORE_AUTH, assertNotRevoked, readStoreAuth } from '@elisym/commerce';
 import { WEBHOOK_MIN_SECRET_BYTES } from '@elisym/commerce/webhook';
 import { type MerchantConfig, loadConfig } from '@merchant-node/config';
 import { type MerchantHome, heldByRunningMerchant, merchantHome } from '@merchant-node/home';
@@ -32,6 +32,7 @@ import { type Db, STORES_CHANNEL } from './db/db';
 import { type KeyVault, MAX_SECRET_BYTES } from './db/keys';
 import { activePayouts, railConfig, storeRails } from './node/load';
 import type { OwnerEventKind } from './owner-events';
+import type { AuthorityRead } from './relay/authority';
 import { insertLedger } from './state/ledger-store';
 import { lockOwnerKey, movedAway } from './state/move-rows';
 import {
@@ -69,6 +70,13 @@ export interface ImportDeps {
   vault: KeyVault;
   config: Pick<PaycoreConfig, 'inboxRelays' | 'rpcs'>;
   readRelays: NewestOnRelays;
+  /**
+   * The owner's authorizations and their NIP-09 deletions, read in full
+   * through the EOSE gate (`relay/authority.ts`): a store key the owner
+   * revoked is never taken over (D10); a read that fails refuses the import.
+   * Unset: not read (tests).
+   */
+  readAuthority?: (owner: string) => Promise<AuthorityRead>;
   /** Seconds. */
   now: () => number;
   /** Where the store key's passphrase is read (`ELISYM_MERCHANT_PASSPHRASE(_FILE)`). */
@@ -340,6 +348,18 @@ async function relaysOwnerEvents(
     throw new ImportRefused(
       `the owner's newest authorization of this store key is ${auth.status}: the store cannot take orders`,
     );
+  }
+  if (deps.readAuthority !== undefined) {
+    // D10: a deletion of the 30490's address (or a revocation the newest read missed) revokes S for good.
+    const authority = await deps.readAuthority(owner);
+    if (!authority.ok) {
+      throw new ImportRefused(authority.problem);
+    }
+    try {
+      assertNotRevoked([...authority.events, authorization], owner, storePubkey, KIND_STORE_AUTH);
+    } catch (error) {
+      throw new ImportRefused(errorText(error));
+    }
   }
   return { payoutList, authorization };
 }

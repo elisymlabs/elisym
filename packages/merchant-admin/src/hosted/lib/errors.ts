@@ -9,6 +9,9 @@ export const GENERIC_ERROR = 'Something went wrong. Retry in a moment.';
 export const GENERIC_REQUEST_FAILURE = 'The change could not be applied. Retry, or message us.';
 /** Any call by an owner key whose store moved to another key. */
 export const MOVED_KEY = 'This store moved to another owner key.';
+/** D10: a key the owner revoked is never authorized again, by any signing path. */
+export const REVOKED_KEY =
+  'Your owner key revoked this key before, and a revoked key is never authorized again: nothing was signed. A revoked catalog key is replaced by a new key; a revoked store is replaced by a new store.';
 
 /** Why the server refused an authorization (`paycore-server/src/admin/nip98.ts`, plus replay). */
 const UNAUTHORIZED_REASONS: Readonly<Record<string, string>> = {
@@ -62,6 +65,11 @@ const CODES: Readonly<Record<string, string>> = {
     'Your store is still switching to its new owner key. Wait until that is done, then retry.',
   payouts_differ:
     "The payouts signed for the new key are not your store's active payouts. Reload the page and sign each one again.",
+  revoked: REVOKED_KEY,
+  too_many_writers:
+    'Your owner key authorizes more catalog keys than a reader reads, so nothing of the catalog is payable. Revoke the keys you no longer use (in Askr), then retry.',
+  relay_unavailable:
+    "Your owner key's authorizations could not be read in full from the relays, so nothing was signed. Retry in a moment.",
 };
 
 /** Open alert kinds (`paycore-server/src/alerts.ts`), as the merchant reads them. */
@@ -78,6 +86,8 @@ const ALERTS: Readonly<Record<string, string>> = {
   drift: 'The relays serve a store profile or payout list this server did not make.',
   setup_failed: 'A change to your store could not be applied. Retry it, or message us.',
   inbox_relays_refused: 'Some of your inbox relays are not allowed. Choose them again in Settings.',
+  foreign_reprice:
+    'Another key of your owner (Askr, an agent key or a self-host key) changed a price a lot, or many prices within an hour. Every such key sets the prices buyers pay here: check your products.',
 };
 
 /** What a failed request's whitelisted `{ code }` means (`paycore-server/src/admin/request-results.ts`). */
@@ -91,6 +101,7 @@ const REQUEST_RESULTS: Readonly<Record<string, string>> = {
   bad_refund_tx: 'The refund transaction is not valid. Check it and retry.',
   bad_refund_amount: 'The refund amount is not valid. Check it and retry.',
   bad_refund_asset: 'Choose the coin the refund was paid in.',
+  no_unmatched: 'This order holds no payment to refund any more: it was refunded or dismissed.',
   failed: GENERIC_REQUEST_FAILURE,
 };
 

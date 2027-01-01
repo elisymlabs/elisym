@@ -1,7 +1,9 @@
 import type { ChainFamily, Network } from '@elisym/pay-core';
+import type { Filter } from 'nostr-tools';
 import {
   type DomainKeys,
   type FetchLike,
+  type FetchedEvents,
   type OfferRefusal,
   type OfferWarning,
   type PayoutTarget,
@@ -13,7 +15,7 @@ import {
 } from '../index';
 import { OFFER_SNAPSHOT_MAX_AGE_SECS } from './constants';
 import { nowSecs } from './events';
-import type { RelayClient } from './relay-client';
+import type { QueryOptions, RelayClient } from './relay-client';
 import { readRelays, uniqueRelays } from './relays';
 
 /** Warnings the buyer must confirm, for the exact payout, before paying. */
@@ -131,6 +133,19 @@ export function loadOfferForAgent(
   return loadVerified(naddr, options, undefined);
 }
 
+/** A client without `queryEose` reports no EOSE: an owner-catalog read then refuses, never passes unchecked. */
+async function fetchWithEose(
+  client: RelayClient,
+  relays: readonly string[],
+  filters: Filter[],
+  queryOptions: QueryOptions,
+): Promise<FetchedEvents> {
+  if (client.queryEose !== undefined) {
+    return client.queryEose(relays, filters, queryOptions);
+  }
+  return { events: await client.query(relays, filters, queryOptions), eose: new Set() };
+}
+
 async function loadVerified(
   naddr: string,
   options: Omit<LoadOfferOptions, 'pageOrigin'>,
@@ -147,7 +162,8 @@ async function loadVerified(
     naddr,
     {
       fetchEvents: (filters) =>
-        options.client.query(
+        fetchWithEose(
+          options.client,
           relays,
           filters,
           options.skipUnreachable === true ? { skipUnreachable: true } : {},
@@ -200,7 +216,8 @@ async function loadVerified(
   return {
     ok: true,
     offer,
-    productAddress: productAddress(offer.product),
+    // From the pointer: an order names the store it is placed with, whoever wrote the listing.
+    productAddress: productAddress({ storePubkey: pointer.storePubkey, d: pointer.d }),
     payouts,
     confirm: offer.warnings.filter((warning) => CONFIRM_WARNINGS.includes(warning)),
     notices: offer.warnings.filter((warning) => !CONFIRM_WARNINGS.includes(warning)),

@@ -1,3 +1,6 @@
+import { KIND_CATALOG_AUTH, type MirrorShortfall, RelayMirror } from '@elisym/askr';
+import { KIND_DELETION, KIND_STORE_AUTH, tagValues } from '@elisym/commerce';
+import type { NostrEvent } from 'nostr-tools';
 import type { ServerPool } from './relay/pool';
 import { messageOf, publishToRelay } from './relay/publish';
 import { MAX_PUBLISH_ATTEMPTS, type StoreDirectory } from './state/stores';
@@ -21,8 +24,11 @@ export class StoreEventPublisher {
       directory: StoreDirectory;
       pool: Pick<ServerPool, 'ensureRelay'>;
       relayUrl: string;
+      /** Offer relays an owner's catalog authority is copied to once `relayUrl` took it (owner catalog). */
+      mirrorRelays?: readonly string[];
       log: (message: string) => void;
       now?: () => number;
+      sleep?: (ms: number) => Promise<void>;
     },
   ) {
     this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
@@ -38,10 +44,48 @@ export class StoreEventPublisher {
   }
 
   private async publishPending(): Promise<void> {
+    const mirror = this.mirror();
+    try {
+      await this.publishEach(mirror);
+    } finally {
+      // Copies run beside the main run; their shortfalls are logged, never marked or retried here.
+      void mirror?.drain().then((shortfalls) => this.logShortfalls(shortfalls));
+    }
+  }
+
+  private mirror(): RelayMirror | undefined {
+    const relays = (this.deps.mirrorRelays ?? []).filter((relay) => relay !== this.deps.relayUrl);
+    if (relays.length === 0) {
+      return undefined;
+    }
+    return new RelayMirror({
+      relays,
+      publish: async (relay, event) => {
+        const outcome = await publishToRelay(this.deps.pool, relay, event);
+        if (outcome.status !== 'accepted') {
+          throw new Error(outcome.reason);
+        }
+      },
+      ...(this.deps.sleep === undefined ? {} : { sleep: this.deps.sleep }),
+    });
+  }
+
+  private logShortfalls(shortfalls: readonly MirrorShortfall[]): void {
+    for (const shortfall of shortfalls) {
+      this.deps.log(
+        `${shortfall.relay} did not take ${shortfall.events} catalog authority event(s): ${shortfall.error}`,
+      );
+    }
+  }
+
+  private async publishEach(mirror: RelayMirror | undefined): Promise<void> {
     for (const { event } of await this.deps.directory.unpublishedEvents(this.now())) {
       const outcome = await publishToRelay(this.deps.pool, this.deps.relayUrl, event);
       if (outcome.status === 'accepted') {
         await this.deps.directory.markPublished(event.id);
+        if (isCatalogAuthority(event)) {
+          mirror?.add(event);
+        }
         continue;
       }
       const refused = outcome.status === 'refused';
@@ -58,4 +102,21 @@ export class StoreEventPublisher {
       );
     }
   }
+}
+
+/**
+ * An owner's word on who writes its catalog: a 30497 or 30490, or a NIP-09
+ * deletion naming one. Buyers read these on every offer relay (owner catalog).
+ */
+export function isCatalogAuthority(event: NostrEvent): boolean {
+  if (event.kind === KIND_CATALOG_AUTH || event.kind === KIND_STORE_AUTH) {
+    return true;
+  }
+  return (
+    event.kind === KIND_DELETION &&
+    tagValues(event.tags, 'a').some(
+      (address) =>
+        address.startsWith(`${KIND_CATALOG_AUTH}:`) || address.startsWith(`${KIND_STORE_AUTH}:`),
+    )
+  );
 }

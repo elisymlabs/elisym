@@ -16,6 +16,8 @@ interface Props {
   editLocked?: boolean;
   onEdit: (d: string) => void;
   onRemove: (d: string) => void;
+  /** Off for a product another writer's version shows: the server key removes only its own. */
+  canRemove?: boolean;
 }
 
 /** A row's Edit and Remove, Remove asking first; a write on its way or its failure instead. */
@@ -26,6 +28,7 @@ export function ProductRowActions({
   editLocked = false,
   onEdit,
   onRemove,
+  canRemove = true,
 }: Props) {
   const [confirming, setConfirming] = useState(false);
   if (status?.kind === 'pending') {
@@ -104,15 +107,17 @@ export function ProductRowActions({
       >
         Edit
       </button>
-      <button
-        type="button"
-        className="btn btn-ghost btn-danger btn-sm"
-        disabled={locked}
-        aria-label={`Remove ${item.title}`}
-        onClick={() => setConfirming(true)}
-      >
-        Remove
-      </button>
+      {canRemove ? (
+        <button
+          type="button"
+          className="btn btn-ghost btn-danger btn-sm"
+          disabled={locked}
+          aria-label={`Remove ${item.title}`}
+          onClick={() => setConfirming(true)}
+        >
+          Remove
+        </button>
+      ) : null}
     </>
   );
 }

@@ -73,6 +73,11 @@ export function changesOf(
   draft: readonly CatalogItemInput[],
   /** Every product ID the key has on the relay, also ones the baseline could not read. */
   listedIds: readonly string[] = [],
+  /**
+   * Products another writer's version shows (owner catalog): never removed by ID, since the
+   * server K hides only its own listings (D6). Sent when the draft changed them.
+   */
+  foreign: readonly string[] = [],
 ): CatalogChange {
   const before = new Map(baseline.map((item) => [item.d, item]));
   const kept = new Set(draft.map((item) => item.d));
@@ -86,6 +91,7 @@ export function changesOf(
     }
   }
   const gone = new Set([...baseline.map((item) => item.d), ...listedIds]);
-  change.hide = [...gone].filter((d) => !kept.has(d));
+  const others = new Set(foreign);
+  change.hide = [...gone].filter((d) => !kept.has(d) && !others.has(d));
   return change;
 }

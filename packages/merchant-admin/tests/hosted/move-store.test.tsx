@@ -25,13 +25,15 @@ import { PAYOUTS_WAIT_FOR_SWITCH } from '../../src/hosted/components/PayoutsTab'
 import { SettingsTab } from '../../src/hosted/components/SettingsTab';
 import { StoreShell } from '../../src/hosted/components/StoreShell';
 import { ApiError } from '../../src/hosted/lib/api';
-import { MOVED_KEY, errorMessage } from '../../src/hosted/lib/errors';
+import { MOVED_KEY, REVOKED_KEY, errorMessage } from '../../src/hosted/lib/errors';
 import { readHostedConfig } from '../../src/hosted/lib/hosted-config';
 import {
+  BAD_GRANT,
   BAD_REVOCATION,
   SAME_KEY,
   STORE_KEY,
   checkMoveTemplates,
+  checkedGrants,
   currentPayouts,
   moveOutcome,
   newKeyProblem,
@@ -147,10 +149,21 @@ interface MoveServer {
   api: Partial<StoreApi>;
 }
 
+/** O''s 30497 for writer key `key`, as the server prepares it. */
+function grantTemplate(key: string, mode: string[] = ['mode', 'self-host']): EventTemplate {
+  return {
+    kind: 30497,
+    created_at: NOW,
+    content: '',
+    tags: [['d', key], ['p', key], mode],
+  };
+}
+
 function moveServer(
   answer: Awaited<ReturnType<StoreApi['move']>> = { request: { id: 'r1', state: 'pending' } },
   withRevocation = true,
   createdAt = NOW,
+  grants?: EventTemplate[],
 ): MoveServer {
   const server: MoveServer = {
     prepares: [],
@@ -158,7 +171,10 @@ function moveServer(
     api: {
       prepareMove: async (input) => {
         server.prepares.push(input);
-        return prepared(input, withRevocation, createdAt);
+        return {
+          ...prepared(input, withRevocation, createdAt),
+          ...(grants === undefined ? {} : { grants }),
+        };
       },
       move: async (input, newOwner) => {
         server.moves.push({ input, newOwner });
@@ -252,6 +268,134 @@ describe('the move section', () => {
     await click(saved);
     await click(buttonNamed(container, 'Continue'));
     expect(text(container)).toContain('Sign your payouts for the new key');
+  });
+});
+
+describe('the writer grants a move carries (owner catalog)', () => {
+  it("signs O''s grant of every writer key, in the server's order, with the new key", async () => {
+    const newKey = generateSecretKey();
+    const newOwner = getPublicKey(newKey);
+    const askr = getPublicKey(generateSecretKey());
+    const agent = getPublicKey(generateSecretKey());
+    const grants = [
+      grantTemplate(askr, ['mode', 'hosted', 'askr.example']),
+      {
+        ...grantTemplate(agent),
+        tags: [...grantTemplate(agent).tags, ['expiration', String(NOW + 86_400)]],
+      },
+    ];
+    const server = moveServer(undefined, true, NOW, grants);
+    const { container } = await openSettings(activeView(), server.api);
+    await chooseNewKey(container, newKey);
+    await signPayoutFor(container, newOwner);
+    await confirmAndMove(container);
+    await settle(() => text(container).includes(MOVED_TITLE));
+    const sentGrants = server.moves[0]?.input.grants ?? [];
+    expect(sentGrants.map((event) => event.tags)).toEqual(grants.map((grant) => grant.tags));
+    for (const event of sentGrants) {
+      expect(verifyEvent(event)).toBe(true);
+      expect(event.pubkey).toBe(newOwner);
+      expect(event.kind).toBe(30497);
+    }
+  });
+
+  it('sends no grants field to a server that prepared none, and an empty list when it prepared an empty one', async () => {
+    for (const grants of [undefined, []]) {
+      const newKey = generateSecretKey();
+      const server = moveServer(undefined, true, NOW, grants);
+      const { container } = await openSettings(activeView(), server.api);
+      await chooseNewKey(container, newKey);
+      await signPayoutFor(container, getPublicKey(newKey));
+      await confirmAndMove(container);
+      await settle(() => text(container).includes(MOVED_TITLE));
+      expect(server.moves[0]?.input.grants).toEqual(grants);
+      await mounted?.unmount();
+      mounted = undefined;
+    }
+  });
+
+  it('says a key the new owner revoked is never authorized again, and signs nothing (D10)', async () => {
+    const newKey = generateSecretKey();
+    const moves: MoveInput[] = [];
+    const { container, fake } = await openSettings(activeView(), {
+      prepareMove: async () => {
+        throw new ApiError(409, 'revoked', { message: 'store x revoked' });
+      },
+      move: async (input) => {
+        moves.push(input);
+        return { request: null };
+      },
+    });
+    await chooseNewKey(container, newKey);
+    await signPayoutFor(container, getPublicKey(newKey));
+    await confirmAndMove(container);
+    await settle(() => text(container).includes(REVOKED_KEY));
+    expect(text(container)).not.toContain('store x revoked');
+    expect(moves).toEqual([]);
+    expect(fake.signEvent).not.toHaveBeenCalled();
+  });
+
+  it('signs nothing when a grant is not exactly a catalog key authorization', async () => {
+    const newKey = generateSecretKey();
+    const newOwner = getPublicKey(newKey);
+    const writer = getPublicKey(generateSecretKey());
+    const server = moveServer(undefined, true, NOW, [grantTemplate(writer, ['mode', 'revoked'])]);
+    const { container } = await openSettings(activeView(), server.api);
+    await chooseNewKey(container, newKey);
+    await signPayoutFor(container, newOwner);
+    await confirmAndMove(container);
+    await settle(() => text(container).includes(BAD_GRANT));
+    expect(server.moves).toEqual([]);
+  });
+
+  it('checks each grant: kind, tags, the key named, the date and the expiry', () => {
+    const writer = getPublicKey(generateSecretKey());
+    const to = getPublicKey(generateSecretKey());
+    const keys = { owner: OWNER, to };
+    const good = grantTemplate(writer);
+    expect(checkedGrants(undefined, keys, NOW)).toEqual([]);
+    expect(checkedGrants([good], keys, NOW)).toEqual([good]);
+    const bad: unknown[] = [
+      { ...good, kind: 30490 },
+      { ...good, content: 'x' },
+      { ...good, created_at: NOW + 3600 },
+      {
+        ...good,
+        tags: [
+          ['d', writer],
+          ['p', OWNER],
+          ['mode', 'self-host'],
+        ],
+      },
+      {
+        ...good,
+        tags: [
+          ['d', 'nope'],
+          ['p', 'nope'],
+          ['mode', 'self-host'],
+        ],
+      },
+      { ...good, tags: [...good.tags, ['x', '1']] },
+      { ...good, tags: [...good.tags, ['expiration', String(NOW - 1)]] },
+      {
+        ...good,
+        tags: [
+          ['d', writer],
+          ['p', writer],
+          ['mode', 'hosted'],
+        ],
+      },
+      grantTemplate(OWNER),
+      grantTemplate(to),
+      'grant',
+    ];
+    for (const grant of bad) {
+      expect(checkedGrants([grant], keys, NOW)).toBeUndefined();
+    }
+    expect(checkedGrants([good, good], keys, NOW)).toBeUndefined();
+    expect(checkedGrants('grants', keys, NOW)).toBeUndefined();
+    const many = Array.from({ length: 33 }, () => grantTemplate(getPublicKey(generateSecretKey())));
+    expect(checkedGrants(many, keys, NOW)).toBeUndefined();
   });
 });
 
@@ -787,7 +931,14 @@ describe('moving the store', () => {
     const payouts = [...PAYOUTS, second];
     const input = { to: OWNER, payouts };
     const reversed = { ...prepared(input), payto: payoutListTemplate([second, ...PAYOUTS]) };
-    const base = { payouts, storePubkey: STORE_PUBKEY, operator: OPERATOR, localNow: NOW };
+    const base = {
+      payouts,
+      owner: OWNER,
+      to: getPublicKey(generateSecretKey()),
+      storePubkey: STORE_PUBKEY,
+      operator: OPERATOR,
+      localNow: NOW,
+    };
     expect(checkMoveTemplates({ ...base, prepared: reversed }).ok).toBe(true);
     const missing = { ...prepared(input), payto: payoutListTemplate([second]) };
     expect(checkMoveTemplates({ ...base, prepared: missing })).toEqual({

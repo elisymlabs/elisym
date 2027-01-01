@@ -22,6 +22,7 @@ import {
   type TestStore,
   localSecs,
   makeStore,
+  paytoOf,
   sign,
   testKey,
   FakeRelay,
@@ -76,7 +77,7 @@ const ITEM = {
 };
 
 describe('a deletion dated ahead', () => {
-  it('hides a card within the clock skew, and is ignored further ahead, as the server reads it', async () => {
+  it("hides a card within the clock skew and further ahead: a writer's tombstone removes its own versions with no future limit", async () => {
     const context = setup();
     const key = context.store.catalogKey;
     publishItem(context.relay, key, { ...ITEM, d: 'near' });
@@ -100,7 +101,7 @@ describe('a deletion dated ahead', () => {
       cache: new CardCache(new MemoryStorage()),
       now: localSecs(),
     });
-    expect([...cards.keys()]).toEqual([address(key, 'far')]);
+    expect([...cards.keys()]).toEqual([]);
   });
 
   it('a far-ahead deletion does not mask one within the skew, and a tie deletes', async () => {
@@ -161,13 +162,10 @@ describe('resolveCards', () => {
     );
     expect(cards.get(address(key, 'sold-out-item'))?.visibility).toBe('sold-out');
     expect(context.queries).toHaveLength(1);
+    const ds = ['scarf', 'sold-out-item', 'pre-order-item', 'hidden', 'gone', 'missing'];
     expect(context.queries[0]?.filters).toEqual([
-      {
-        kinds: [30402],
-        authors: [key.pubkey],
-        '#d': ['scarf', 'sold-out-item', 'pre-order-item', 'hidden', 'gone', 'missing'],
-      },
-      { kinds: [5], authors: [key.pubkey], '#a': wanted },
+      { kinds: [30402], authors: [key.pubkey], '#d': ds },
+      { kinds: [5], authors: [key.pubkey], '#a': [...ds].sort().map((d) => address(key, d)) },
     ]);
   });
 
@@ -266,7 +264,7 @@ describe('resolveCards', () => {
     expect(cards.get(address(key, 'paid'))?.payable).toBeUndefined();
   });
 
-  it("a live 30490 by the owner makes the key's listing with payment terms payable; revoked, or by another signer, it does not", async () => {
+  it("a live 30490 by the owner sells the key's listing in the owner's coins; revoked, or by another signer, it does not", async () => {
     const context = setup();
     const key = context.store.catalogKey;
     context.relay.storeOnly(
@@ -293,7 +291,11 @@ describe('resolveCards', () => {
       (
         await resolveCards([address(key, 'paid')], {
           config: context.config,
-          authorityEvents: [...context.authority, ...extra],
+          authorityEvents: [
+            ...context.authority,
+            paytoOf(context.store.owner, [PAYMENT_TERM]),
+            ...extra,
+          ],
           query: context.query,
           cache: new CardCache(new MemoryStorage()),
           now: localSecs(),
@@ -310,7 +312,7 @@ describe('resolveCards', () => {
     expect(await payableWith([sign(authorization, key)])).toBeUndefined();
   });
 
-  it('a product key the owner authorized only with a 30490 gets no cards and no fetch', async () => {
+  it('a key the owner authorized only with a 30490 writes the owner catalog: its cards show', async () => {
     const context = setup();
     const key = context.store.catalogKey;
     publishItem(context.relay, key, { ...ITEM, d: 'scarf' });
@@ -334,8 +336,8 @@ describe('resolveCards', () => {
       cache: new CardCache(new MemoryStorage()),
       now: localSecs(),
     });
-    expect(cards.size).toBe(0);
-    expect(context.queries).toHaveLength(0);
+    expect([...cards.keys()]).toEqual([address(key, 'scarf')]);
+    expect(context.queries).toHaveLength(1);
   });
 
   it('caches results in sessionStorage, and fetches at most 50 addresses per answer', async () => {

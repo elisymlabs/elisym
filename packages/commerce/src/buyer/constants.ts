@@ -1,14 +1,12 @@
+import { OFFER_RELAYS } from '../constants';
+
 /**
  * Relays the widget always queries for the offer and the store's inbox list,
  * outside the cap on store-named relays: the store's own relays hold neither the
  * owner's payout list nor its authorization, and the store key must not choose
  * where those reads go.
  */
-export const DEFAULT_RELAYS: readonly string[] = [
-  'wss://relay.elisym.network',
-  'wss://relay.damus.io',
-  'wss://nos.lol',
-];
+export const DEFAULT_RELAYS: readonly string[] = OFFER_RELAYS;
 
 /** At most this many relays named by the store (its inbox list, naddr hints). */
 export const STORE_RELAY_CAP = 8;

@@ -11,6 +11,7 @@ import { type CliDeps, migratesFirst, runCli } from './cli';
 import {
   billingFromEnv,
   freeTierFromEnv,
+  mirrorRelaysFromEnv,
   freeTierWarning,
   publicBaseOf,
   serveConfigFromEnv,
@@ -40,7 +41,7 @@ import { reserveWarning } from './state/budget';
 import { PgState } from './state/pg-state';
 import { StoreDirectory } from './state/stores';
 import type { PriceSource } from './stats';
-import { isListed } from './worker/catalog';
+import { listedAddress } from './worker/catalog';
 import { readStoreConfig } from './worker/config-read';
 import { Worker } from './worker/worker';
 
@@ -133,9 +134,11 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     log,
   });
   leasedBy = worker;
-  const publisher = new StoreEventPublisher({ directory, pool, relayUrl, log });
+  // Refuses to start on a malformed ASKR_MIRROR_RELAYS.
+  const mirrorRelays = mirrorRelaysFromEnv(process.env, relayUrl);
+  const publisher = new StoreEventPublisher({ directory, pool, relayUrl, mirrorRelays, log });
   const catalogs = worker.catalogs;
-  const syncClient = poolSyncClient(pool, relayUrl);
+  const syncClient = poolSyncClient(pool, relayUrl, { mirrorRelays });
   // A trailing slash is stripped once at startup, so NIP-98 `u` compares exactly.
   const publicBase = publicBaseOf(process.env.ASKR_PUBLIC_BASE ?? ASKR_API_BASE);
   let storesChanged: () => void = () => undefined;
@@ -235,7 +238,7 @@ async function serve(db: Db, vault: KeyVault): Promise<void> {
     gatewaySecretKey,
     widget: { current: widget, earlier: (id, mayQuery) => widgetVersions.script(id, mayQuery) },
     configFor: (owner): StoreConfig | undefined => catalogs.get(owner)?.config,
-    isListed: (owner, address) => isListed(catalogs.get(owner), address),
+    listedAddress: (owner, address) => listedAddress(catalogs.get(owner), address),
     isUnservable: (owner) => worker.isUnservable(owner),
   });
   // The public store files for AI agents: from the worker's cached catalogs, never the model.

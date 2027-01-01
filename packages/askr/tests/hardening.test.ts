@@ -145,7 +145,7 @@ describe('checkTicket refuses each forgery', () => {
 describe('catalog item rules', () => {
   const key = testKey();
 
-  it('drops a listing with payment tags', () => {
+  it('keeps a listing with payment tags (any writer of the owner catalog), never payable on its own', () => {
     const paidListing = sign(
       buildProductEvent({
         d: 'p1',
@@ -159,8 +159,8 @@ describe('catalog item rules', () => {
       }),
       key,
     );
-    expect(parseCatalogItem(paidListing, { now: NOW })).toBeUndefined();
-    expect(parseCatalogItem(paidListing)).toBeUndefined();
+    expect(parseCatalogItem(paidListing, { now: NOW })?.payable).toBeUndefined();
+    expect(parseCatalogItem(paidListing, { now: NOW })?.d).toBe('p1');
   });
 
   const base = { d: 'x', title: 'X', options: [{ name: 'size', values: ['S', 'M'] }] };

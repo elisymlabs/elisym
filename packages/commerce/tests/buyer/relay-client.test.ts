@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   RELAY_PUBLISH_DEADLINE_MS,
   RELAY_QUERY_DEADLINE_MS,
+  RELAY_QUERY_MAX_WAIT_MS,
   SLOW_CONNECT_FAILURE_MAX_MS,
   SLOW_CONNECT_FAILURE_MS,
   SUBSCRIBE_STABLE_MS,
@@ -67,6 +68,52 @@ describe('query', () => {
     expect(seen.every((entry) => entry.onauth === auth)).toBe(true);
     expect(events.map((event) => event.id).sort()).toEqual([first.id, second.id].sort());
     expect(await client.query([], [{ kinds: [1] }])).toEqual([]);
+  });
+});
+
+describe('queryEose', () => {
+  const EOSE = 'closed automatically on eose';
+
+  it('names only the relays that sent EOSE for every filter, before the wait ran out', async () => {
+    vi.useFakeTimers();
+    try {
+      const pool = poolWith({
+        subscribeEose: (relays, filter, params) => {
+          const relay = relays[0];
+          const second = (filter as Filter).kinds?.[0] === 2;
+          if (relay === 'wss://slow.example.com') {
+            // nostr-tools closes with the EOSE reason when its own wait runs out too.
+            setTimeout(() => params.onclose?.([EOSE]), RELAY_QUERY_MAX_WAIT_MS + 1);
+          } else if (relay === 'wss://half.example.com' && second) {
+            params.onclose?.(['relay: closed']);
+          } else if (relay === 'wss://down.example.com') {
+            params.onclose?.(['connection failed']);
+          } else {
+            params.onclose?.([EOSE]);
+          }
+          return { close: () => undefined };
+        },
+      });
+      const client = createRelayClient({ pool });
+      if (client.queryEose === undefined) {
+        throw new Error('the client reports EOSE');
+      }
+      const pending = client.queryEose(
+        [
+          'wss://fast.example.com',
+          'wss://slow.example.com',
+          'wss://half.example.com',
+          'wss://down.example.com',
+        ],
+        [{ kinds: [1] }, { kinds: [2] }],
+      );
+      await vi.advanceTimersByTimeAsync(RELAY_QUERY_MAX_WAIT_MS + 10);
+      const result = await pending;
+      expect([...result.eose]).toEqual(['wss://fast.example.com']);
+      expect((await client.queryEose([], [{ kinds: [1] }])).eose.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

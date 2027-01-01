@@ -91,7 +91,7 @@ import {
 import { type Rpc, type SolanaRpcApi, isSignature } from '@solana/kit';
 import { hexToBytes } from 'nostr-tools/utils';
 import type { CheckoutState } from '../embed/protocol';
-import type { FollowOnly, RefusedReason } from './controller';
+import { CATALOG_REFUSALS, type FollowOnly, type RefusedReason } from './controller';
 import {
   type Eip3009WalletOption,
   type TempoWalletOption,
@@ -109,7 +109,7 @@ import {
 } from './receipts';
 import { REF_NEEDS_VERIFIED_STORE, sameRef } from './ref-scope';
 import { usableIcon } from './ui/device';
-import { FEE_HIDES_EIP3009 } from './ui/text';
+import { FEE_HIDES_EIP3009, REFUSALS } from './ui/text';
 
 export { explorerLink } from './receipts';
 
@@ -212,6 +212,8 @@ export type Problem =
   | { reason: 'wallet_cannot_batch' }
   /** The fee terms could not be read now: nothing was paid, try again. */
   | { reason: 'fee_config_unavailable' }
+  /** The re-verification read the store's relays only in part: nothing changed, try again. */
+  | { reason: 'store_unreachable' }
   /** elisym's fee configuration cannot be used right now (no retry wording). */
   | { reason: 'fee_config_invalid' }
   /** The wallet reported the batched payment failed: it was not made. */
@@ -351,6 +353,21 @@ export interface StoreInfo {
   name: string | undefined;
   level?: TrustLevel;
   domain?: string;
+  /** The listing's author when it is not the store: another writer key of the owner catalog. */
+  listedBy?: string;
+}
+
+/** The store of a verified offer as the header names it, with its trust level. */
+export function storeInfoOf(offer: ReadyOffer['offer']): StoreInfo {
+  const { profile, level, domain, storePubkey } = offer;
+  // An order's snapshot from before the owner catalog names no listing author.
+  const author = offer.listing?.author;
+  return {
+    name: profile.name,
+    level,
+    ...(domain === undefined ? {} : { domain }),
+    ...(author === undefined || author === storePubkey ? {} : { listedBy: author }),
+  };
 }
 
 /** What a progress view is about: the store, the product (the order's own once it is paid on), the email sent. */
@@ -3104,11 +3121,10 @@ export class CheckoutSession {
    * order's old snapshot (follow-only), so no trust level is shown it no longer has.
    */
   private storeInfo(): StoreInfo {
-    const { profile, level, domain } = this.offer.offer;
     if (this.deps.followOnly !== undefined || this.refusedHere !== undefined) {
-      return { name: profile.name };
+      return { name: this.offer.offer.profile.name };
     }
-    return { name: profile.name, level, ...(domain === undefined ? {} : { domain }) };
+    return storeInfoOf(this.offer.offer);
   }
 
   private aboutOf(terms: OrderRecord | undefined): About {
@@ -5106,9 +5122,13 @@ export class CheckoutSession {
     if (this.stale(press)) {
       return undefined;
     }
+    if (!reloaded.ok && reloaded.refusal === 'relay_unavailable') {
+      return this.unreachableOnReload();
+    }
     if (!reloaded.ok) {
       const reason = reloaded.refusal === 'product_not_on_sale' ? 'sold_out' : 'offer_refused';
-      return this.refusedOnReload(reason, reloaded.message);
+      const owned = CATALOG_REFUSALS[reloaded.refusal];
+      return this.refusedOnReload(reason, owned === undefined ? reloaded.message : REFUSALS[owned]);
     }
     if (this.customerRef !== undefined && reloaded.offer.level !== 'A') {
       return this.refusedOnReload('offer_refused', REF_NEEDS_VERIFIED_STORE);
@@ -5137,6 +5157,21 @@ export class CheckoutSession {
       this.render({ problem: { reason: 'offer_changed' } });
     } else {
       this.showOffer({ reason: 'offer_changed' });
+    }
+    return undefined;
+  }
+
+  /**
+   * The re-verification could not read the store's relays in full: what was
+   * missed may be a revocation, so nothing is paid on the old snapshot - but
+   * nothing is refused either. The buyer stays where they were and may press again.
+   */
+  private unreachableOnReload(): undefined {
+    const live = this.record;
+    if (live !== undefined && live.state !== 'created' && live.state !== 'ordered') {
+      this.render({ problem: { reason: 'store_unreachable' } });
+    } else {
+      this.showOffer({ reason: 'store_unreachable' });
     }
     return undefined;
   }

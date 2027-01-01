@@ -8,8 +8,26 @@
  * transaction. The store keeps selling on O's terms until a setup pass gets
  * O''s 10133 and 30490 out and then a profile naming O' (`switched_at`);
  * only then is O's 30490 revoked (the publisher).
+ *
+ * The move carries every writer grant of O (the owner catalog): O' signs a
+ * 30497 for each key O's active 30497s authorize, committed with the move
+ * (`catalog_grants`), and the switch waits until each reached the required
+ * relay, so products those keys wrote never drop out at the switch. Neither
+ * O''s 30490 for S nor a grant is prepared or committed for a key O' revoked
+ * (D10).
  */
-import { KIND_PAYTO, KIND_STORE_AUTH, buildStoreRevocationEvent } from '@elisym/commerce';
+import {
+  KIND_CATALOG_AUTH,
+  KIND_PAYTO,
+  KIND_STORE_AUTH,
+  assertNotRevoked,
+  buildStoreAuthEvent,
+  buildStoreRevocationEvent,
+  catalogWriters,
+  newestSigned,
+  readStoreAuth,
+  tagValue,
+} from '@elisym/commerce';
 import { clockProblem } from '@merchant-node/setup-ledger';
 import { ownerEventTemplates } from '@merchant-node/store-events';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
@@ -18,7 +36,13 @@ import { insertRequest } from '../admin/requests';
 import { ALERT_KINDS } from '../alerts';
 import { type Db, type Queryable, STORES_CHANNEL } from '../db/db';
 import { WINDING_DOWN_STATUSES, activePayouts } from '../node/load';
-import { DRAFT_TTL_SECS, SignedEventSchema, sameTemplate } from '../owner-events';
+import {
+  DRAFT_TTL_SECS,
+  SignedEventSchema,
+  SignedGrantSchema,
+  revokedStore,
+  sameTemplate,
+} from '../owner-events';
 import type { StoreStatus } from './leases';
 import { parseLedger } from './ledger-store';
 import { isSwitching, lockOwnerKey } from './move-rows';
@@ -46,7 +70,9 @@ export type MoveError =
   | 'mismatch'
   | 'malformed'
   | 'signature'
-  | 'author';
+  | 'author'
+  | 'revoked'
+  | 'too_many_writers';
 
 export interface MoveRefusal {
   ok: false;
@@ -75,6 +101,14 @@ export interface MoveRelayFacts {
   newestPaytoByTo?: number;
   /** `created_at` of O's newest 30490 at the store's address (undefined: none, or not read). */
   newestAuthByOwner?: number;
+  /**
+   * O's 30497 and 30490 and their deletions, read in full (`readOwnerAuthority`):
+   * the writer grants the move carries are the keys O's active 30497s name.
+   * Absent: not read, no grant is carried (the admin API always reads them).
+   */
+  ownerAuthority?: readonly NostrEvent[];
+  /** The same for the new key: a store or catalog key O' revoked is never authorized again (D10). */
+  toAuthority?: readonly NostrEvent[];
 }
 
 export interface MoveTemplates {
@@ -85,6 +119,8 @@ export interface MoveTemplates {
   auth: EventTemplate;
   /** O's revocation of its authorization, unsigned: signed by O; null when O never published one. */
   revocation: EventTemplate | null;
+  /** O''s catalog-key authorizations (30497), unsigned, one per writer grant of O: signed by O', in this order. */
+  grants: EventTemplate[];
   expiresAt: number;
 }
 
@@ -95,6 +131,8 @@ export interface MoveInput {
   payto: unknown;
   auth: unknown;
   revocation?: unknown;
+  /** O''s signed grants, in the order prepare gave their templates. */
+  grants?: readonly unknown[];
 }
 
 export type MoveResult =
@@ -194,6 +232,63 @@ async function ownerAuthorizations(
   return { newest: row?.newest ?? undefined, wentOut: row?.went_out === true };
 }
 
+/**
+ * O''s 30497 for each key O's active 30497s authorize (the move carries every
+ * writer grant), keeping the grant's mode, operator and expiry, dated after
+ * any 30497 O' has for that key; a key O' already authorizes is not granted
+ * again. Refused for a key O' revoked (D10), or more writers than a reader reads.
+ */
+export function moveGrants(
+  facts: Pick<MoveRelayFacts, 'ownerAuthority' | 'toAuthority'>,
+  owner: string,
+  to: string,
+  now: number,
+): { ok: true; grants: EventTemplate[] } | MoveRefusal {
+  if (facts.ownerAuthority === undefined) {
+    return { ok: true, grants: [] };
+  }
+  const writers = catalogWriters(facts.ownerAuthority, owner, now);
+  if (!writers.ok) {
+    return refuse('too_many_writers', {
+      message: `the owner authorizes ${writers.count} catalog writers, more than a reader reads: revoke some before the move`,
+    });
+  }
+  const toEvents = facts.toAuthority ?? [];
+  const grants: EventTemplate[] = [];
+  for (const key of [...writers.catalogKeys].sort()) {
+    try {
+      assertNotRevoked(toEvents, to, key, KIND_CATALOG_AUTH);
+    } catch (error) {
+      return refuse('revoked', { message: error instanceof Error ? error.message : String(error) });
+    }
+    const held = newestSigned(toEvents, KIND_CATALOG_AUTH, to, now, key);
+    if (
+      held !== undefined &&
+      readStoreAuth(held, key, now, KIND_CATALOG_AUTH).status === 'active'
+    ) {
+      continue;
+    }
+    const grant = newestSigned(facts.ownerAuthority, KIND_CATALOG_AUTH, owner, now, key);
+    const state =
+      grant === undefined ? undefined : readStoreAuth(grant, key, now, KIND_CATALOG_AUTH);
+    if (grant === undefined || state?.status !== 'active') {
+      continue;
+    }
+    const expiration = Number(tagValue(grant.tags, 'expiration'));
+    grants.push(
+      buildStoreAuthEvent({
+        storePubkey: key,
+        mode: state.mode,
+        ...(state.operator === undefined ? {} : { operator: state.operator }),
+        ...(Number.isSafeInteger(expiration) && expiration > now ? { expiresAt: expiration } : {}),
+        createdAt: Math.max(now, (held?.created_at ?? 0) + 1),
+        kind: KIND_CATALOG_AUTH,
+      }),
+    );
+  }
+  return { ok: true, grants };
+}
+
 interface LockedStore extends Record<string, unknown> {
   status: StoreStatus;
   store_pubkey: string;
@@ -273,6 +368,14 @@ export async function prepareMove(
     if (problem !== undefined) {
       return refuse('clock', { message: problem });
     }
+    const revoked = revokedStore(relays.toAuthority, to, store.store_pubkey);
+    if (revoked !== undefined) {
+      return refuse('revoked', revoked.message === undefined ? {} : { message: revoked.message });
+    }
+    const carriedGrants = moveGrants(relays, owner, to, now);
+    if (!carriedGrants.ok) {
+      return carriedGrants;
+    }
     let templates: ReturnType<typeof ownerEventTemplates>;
     try {
       templates = ownerEventTemplates(
@@ -292,10 +395,11 @@ export async function prepareMove(
     const expiresAt = now + DRAFT_TTL_SECS;
     await tx.query(
       `insert into store_move_drafts (owner, to_owner, payto, payouts_string, auth, revocation,
-         revocation_after, expires_at)
-       values ($1, $2, $3::jsonb, $4, $5::jsonb, $6::jsonb, $7, $8)
+         revocation_after, expires_at, grants)
+       values ($1, $2, $3::jsonb, $4, $5::jsonb, $6::jsonb, $7, $8, $9::jsonb)
        on conflict (owner) do update set to_owner = $2, payto = $3::jsonb, payouts_string = $4,
-         auth = $5::jsonb, revocation = $6::jsonb, revocation_after = $7, expires_at = $8`,
+         auth = $5::jsonb, revocation = $6::jsonb, revocation_after = $7, expires_at = $8,
+         grants = $9::jsonb`,
       [
         owner,
         to,
@@ -305,6 +409,7 @@ export async function prepareMove(
         revocation === null ? null : JSON.stringify(revocation),
         needsRevocation ? revocationAfter : null,
         expiresAt,
+        JSON.stringify(carriedGrants.grants),
       ],
     );
     return {
@@ -313,6 +418,7 @@ export async function prepareMove(
       payto: templates.payoutList,
       auth: templates.authorization,
       revocation,
+      grants: carriedGrants.grants,
       expiresAt,
     };
   });
@@ -335,6 +441,23 @@ interface SignedMove {
   payto: NostrEvent;
   auth: NostrEvent;
   revocation: NostrEvent | undefined;
+  grants: NostrEvent[];
+}
+
+/** A signed 30497 by `author`, or why not. */
+function signedGrant(
+  raw: unknown,
+  author: string,
+): NostrEvent | 'malformed' | 'signature' | 'author' {
+  const parsed = SignedGrantSchema.safeParse(raw);
+  if (!parsed.success) {
+    return 'malformed';
+  }
+  const event: NostrEvent = parsed.data;
+  if (!verifyEvent(event)) {
+    return 'signature';
+  }
+  return event.pubkey === author ? event : 'author';
 }
 
 function signedMove(owner: string, input: MoveInput): SignedMove | MoveRefusal {
@@ -353,7 +476,15 @@ function signedMove(owner: string, input: MoveInput): SignedMove | MoveRefusal {
   if (typeof revocation === 'string') {
     return refuse(revocation);
   }
-  return { payto, auth, revocation };
+  const grants: NostrEvent[] = [];
+  for (const raw of input.grants ?? []) {
+    const grant = signedGrant(raw, input.to);
+    if (typeof grant === 'string') {
+      return refuse(grant);
+    }
+    grants.push(grant);
+  }
+  return { payto, auth, revocation, grants };
 }
 
 interface DraftRow extends Record<string, unknown> {
@@ -362,6 +493,7 @@ interface DraftRow extends Record<string, unknown> {
   payouts_string: string;
   auth: EventTemplate | string;
   revocation: EventTemplate | string | null;
+  grants: EventTemplate[] | string;
   expires_at: number;
 }
 
@@ -473,7 +605,7 @@ async function commitMove(
       return refuse('key_in_use');
     }
     const [draft] = await tx.query<DraftRow>(
-      `select to_owner, payto, payouts_string, auth, revocation, expires_at
+      `select to_owner, payto, payouts_string, auth, revocation, grants, expires_at
        from store_move_drafts where owner = $1`,
       [owner],
     );
@@ -485,15 +617,40 @@ async function commitMove(
     }
     const revocationTemplate =
       draft.revocation === null ? undefined : parsedJson<EventTemplate>(draft.revocation);
+    const grantTemplates = parsedJson<EventTemplate[]>(draft.grants);
     const matches =
       sameTemplate(signed.payto, parsedJson<EventTemplate>(draft.payto), to) &&
       sameTemplate(signed.auth, parsedJson<EventTemplate>(draft.auth), to) &&
+      signed.grants.length === grantTemplates.length &&
+      signed.grants.every((grant, index) => {
+        const template = grantTemplates[index];
+        return template !== undefined && sameTemplate(grant, template, to);
+      }) &&
       (revocationTemplate === undefined
         ? signed.revocation === undefined
         : signed.revocation !== undefined &&
           sameTemplate(signed.revocation, revocationTemplate, owner));
     if (!matches) {
       return refuse('mismatch');
+    }
+    // D10 again on what the relays serve now: a key O' revoked since the prepare is not authorized.
+    const revoked = revokedStore(relays.toAuthority, to, store.store_pubkey);
+    if (revoked !== undefined) {
+      return refuse('revoked', revoked.message === undefined ? {} : { message: revoked.message });
+    }
+    for (const grant of signed.grants) {
+      try {
+        assertNotRevoked(
+          relays.toAuthority ?? [],
+          to,
+          tagValue(grant.tags, 'd') ?? '',
+          KIND_CATALOG_AUTH,
+        );
+      } catch (error) {
+        return refuse('revoked', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
     const auths = events.filter((event) => event.kind === KIND_STORE_AUTH);
     const authWentOut =
@@ -562,6 +719,14 @@ async function commitMove(
           event.kind === KIND_PAYTO ? draft.payouts_string : null,
           now,
         ],
+      );
+    }
+    // O''s writer grants: published by the setup pass, the switch waits for the required relay to take them.
+    for (const grant of signed.grants) {
+      await tx.query(
+        `insert into catalog_grants (id, owner, writer, event, committed_at)
+         values ($1, $2, $3, $4::jsonb, $5) on conflict (id) do nothing`,
+        [grant.id, to, tagValue(grant.tags, 'd') ?? '', JSON.stringify(grant), now],
       );
     }
     await tx.query(

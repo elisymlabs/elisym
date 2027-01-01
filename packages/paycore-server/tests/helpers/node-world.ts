@@ -18,7 +18,7 @@ function matches(filter: Filter, event: NostrEvent): boolean {
   if (filter.ids !== undefined && !filter.ids.includes(event.id)) {
     return false;
   }
-  for (const name of ['d', 'p'] as const) {
+  for (const name of ['d', 'p', 'a'] as const) {
     const wanted = filter[`#${name}`];
     if (wanted !== undefined && !tagValues(event, name).some((value) => wanted.includes(value))) {
       return false;
@@ -43,6 +43,8 @@ export class RelayWorld {
   readonly events: NostrEvent[] = [];
   readonly pools: WorldPool[] = [];
   refuse: (event: NostrEvent, relay: string) => boolean = () => false;
+  /** Relays whose EOSE-tracked reads close before EOSE (`subscribeEose`). */
+  readonly eoseRefused = new Set<string>();
   /** Runs before each read is answered (tests record what the database held then). */
   beforeQuery: (() => Promise<void>) | undefined;
   queries = 0;
@@ -112,8 +114,39 @@ export class WorldPool implements ListenerPool, PublishPool, QueryPool {
     };
   }
 
-  subscribeEose() {
-    return { close: () => undefined };
+  /**
+   * Every stored event the filter matches, then the close nostr-tools reports
+   * at EOSE (`closed automatically on eose`), as a relay that read through.
+   * `eoseRefused` relays close without it (a read cut short).
+   */
+  subscribeEose(
+    relays: string[],
+    filter: Filter,
+    params: {
+      onevent?: (event: NostrEvent) => void;
+      onclose?: (reasons: string[]) => void;
+    },
+  ) {
+    let closed = false;
+    queueMicrotask(() => {
+      if (closed || this.destroyed) {
+        return;
+      }
+      const cut = relays.some((relay) => this.world.eoseRefused.has(relay));
+      if (!cut) {
+        for (const event of this.world.events.filter((stored) => matches(filter, stored))) {
+          params.onevent?.(event);
+        }
+      }
+      params.onclose?.(
+        relays.map(() => (cut ? 'connection closed' : 'closed automatically on eose')),
+      );
+    });
+    return {
+      close: () => {
+        closed = true;
+      },
+    };
   }
 
   ensureRelay(url: string): Promise<PublishRelay> {

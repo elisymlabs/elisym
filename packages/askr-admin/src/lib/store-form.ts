@@ -1,6 +1,7 @@
 import {
   type CatalogAuthInput,
   type ConnectorPlatform,
+  KIND_CATALOG_AUTH,
   type ProductSourceKind,
   type StoreConfig,
   type StoreConfigInput,
@@ -10,6 +11,7 @@ import {
   buildConfigEventWith,
   normalizeShopUrl,
 } from '@elisym/askr';
+import { assertNotRevoked } from '@elisym/commerce';
 import type { NostrEvent } from 'nostr-tools';
 import { DEFAULT_CURRENCY, DEFAULT_LANGUAGE } from '../constants';
 import type { PayCoreStoreAuth } from './paycore';
@@ -227,32 +229,30 @@ export interface NeededAuthorization {
 
 /**
  * The 30497s the source needs, one per key: `hosted` for the server K;
- * `self-host` for a merchant K; for a PayCore store S the mode of its 30490
- * (the operator only when `hosted`). The server K is also needed whenever it
- * holds the policies of another catalog key (a PayCore store, read back as a
- * catalog or carried over by an owner move), so a save, a rotation or a move
- * keeps both.
+ * `self-host` for a merchant K. A PayCore store S with an active 30490 needs
+ * none: it already writes the owner catalog through PayCore (owner catalog,
+ * P1), and Askr writes as the server K, which the source always authorizes
+ * (it holds the policies, and the admin's products are signed by it). A
+ * PayCore store whose 30490 is not active (revoked, expired or deleted) is
+ * listed with no `mode`: it cannot be linked. The server K is also needed
+ * whenever it holds the policies of another catalog key (carried over by an
+ * owner move), so a save, a rotation or a move keeps both.
  */
 export function authorizationsOf(
   form: Pick<StoreForm, 'source' | 'merchantKey' | 'payCore' | 'keptPolicy'>,
   serverKey: string,
 ): NeededAuthorization[] {
   const { catalogKey, policyKey } = sourceKeysOf(form, serverKey);
+  const server: NeededAuthorization = { key: serverKey, mode: 'hosted' };
   if (catalogKey === serverKey) {
-    return [{ key: serverKey, mode: 'hosted' }];
+    return [server];
   }
   const link = form.source === 'paycore' ? form.payCore : undefined;
-  const product: NeededAuthorization =
-    link === undefined
-      ? { key: catalogKey, mode: 'self-host' }
-      : {
-          key: catalogKey,
-          mode: link.active ? link.mode : undefined,
-          ...(link.mode === 'hosted' && link.operator !== undefined
-            ? { operator: link.operator }
-            : {}),
-        };
-  return policyKey === serverKey ? [product, { key: serverKey, mode: 'hosted' }] : [product];
+  if (link !== undefined) {
+    return link.active ? [server] : [{ key: catalogKey, mode: undefined }, server];
+  }
+  const product: NeededAuthorization = { key: catalogKey, mode: 'self-host' };
+  return policyKey === serverKey ? [product, server] : [product];
 }
 
 /** The config input for `buildConfigEventWith`, checked field by field. */
@@ -333,6 +333,12 @@ export interface SignOptions {
   authorized?: ReadonlySet<string>;
   /** The date of a 30497 signed here for a key: after its newest one (default: the config's date). */
   authCreatedAt?: (key: string) => number;
+  /**
+   * The owner's authorizations and their deletions as read (`readAuthority`'s
+   * `events`): a key the owner revoked is never authorized again (D10).
+   * Required: without them nothing is signed (a missing read never fails open).
+   */
+  authorityEvents: readonly NostrEvent[];
 }
 
 /**
@@ -341,6 +347,12 @@ export interface SignOptions {
  * unless already in force, the 30497 of the source's key.
  */
 export async function signStoreEvents(options: SignOptions): Promise<NostrEvent[]> {
+  // Typed as required; checked here too, so a caller that lost its read signs nothing.
+  if (!Array.isArray(options.authorityEvents)) {
+    throw new FormError(
+      'Your catalog key authorizations are not read yet, so nothing is signed. Retry in a moment.',
+    );
+  }
   const createdAt = Math.max(options.now, (options.previousCreatedAt ?? 0) + 1);
   const input = configInputOf(options.form, options.keys, createdAt);
   let template;
@@ -359,6 +371,13 @@ export async function signStoreEvents(options: SignOptions): Promise<NostrEvent[
     if (mode === undefined) {
       throw new FormError(
         'PayCore store: its authorization is not active, so it cannot be linked. Re-authorize it in PayCore, or choose another store.',
+      );
+    }
+    try {
+      assertNotRevoked(options.authorityEvents, options.signer.pubkey, key, KIND_CATALOG_AUTH);
+    } catch {
+      throw new FormError(
+        `Catalog key ${npubOf(key)}: you revoked it, and a revoked key is never authorized again. Use a new key.`,
       );
     }
     return buildCatalogAuth({

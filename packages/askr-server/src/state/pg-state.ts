@@ -67,6 +67,7 @@ interface StoreRow extends Record<string, unknown> {
   assistant_key: Uint8Array;
   catalog_key: string;
   catalog_key_secret: Uint8Array;
+  catalog_key_compromised: boolean;
   tier: string | null;
   messages_per_session_per_day: number | null;
   monthly_budget_usd: string | null;
@@ -77,7 +78,8 @@ interface StoreRow extends Record<string, unknown> {
 }
 
 const STORE_COLUMNS = `
-  s.owner, s.status, s.assistant, s.assistant_key, s.catalog_key, s.catalog_key_secret, s.tier,
+  s.owner, s.status, s.assistant, s.assistant_key, s.catalog_key, s.catalog_key_secret,
+  s.catalog_key_compromised, s.tier,
   t.messages_per_session_per_day, t.monthly_budget_usd,
   t.tickets_per_store_per_minute, t.max_products, t.sync_interval_minutes, t.branding`;
 const STORE_FROM = 'from stores s left join tiers t on t.name = s.tier';
@@ -137,6 +139,7 @@ export function storeOf(row: StoreRow, vault: KeyVault): StoreRecord {
     assistantSecretKey: vault.open(row.assistant_key, row.owner, 'assistant'),
     catalogKey: row.catalog_key,
     catalogSecretKey: vault.open(row.catalog_key_secret, row.owner, 'catalog'),
+    catalogKeyCompromised: row.catalog_key_compromised,
     tier: tierOf(row),
   };
 }

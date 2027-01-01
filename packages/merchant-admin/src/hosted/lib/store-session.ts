@@ -12,6 +12,7 @@ export type StoreApi = Pick<
   | 'createStore'
   | 'putConfig'
   | 'products'
+  | 'product'
   | 'putProduct'
   | 'deleteProduct'
   | 'prepareOwnerEvent'

@@ -30,6 +30,14 @@ export interface Meta {
   pendingMaxProducts: number;
   /** Moving a store to a new owner key is on (`PAYCORE_STORE_MOVES`); false when the server does not say. */
   storeMoves: boolean;
+  /** The stores sell their owner's catalog, every writer's products (`PAYCORE_CATALOG`, D11); false when not said. */
+  catalog: boolean;
+  /**
+   * How a store's products leave the owner catalog when it is removed (D5):
+   * only `compromised` (a review, then its own events are dropped). Empty
+   * when the server does not say.
+   */
+  storeRemovalModes: string[];
 }
 
 export interface StoreConfig {
@@ -101,6 +109,8 @@ export interface ProductRecord {
   url?: string;
   priceUsd: string;
   onSale: boolean;
+  /** The owner catalog's version this draft was saved from (D6), when the admin named one. */
+  basedOn?: string;
   updatedAt: number;
 }
 
@@ -111,6 +121,81 @@ export interface ProductInput {
   url?: string;
   priceUsd: string;
   onSale?: boolean;
+  /** The owner catalog's version the edit was made from (D6): its effective event id. */
+  basedOn?: string;
+}
+
+/** The fields of a version PayCore does not edit: shown read-only, kept by every edit. */
+export interface CatalogReadOnly {
+  images: string[];
+  topics: string[];
+  links: string[];
+  attrs: { name: string; value: string }[];
+  sku?: string;
+  sourceId?: string;
+  options: number;
+  variants: number;
+  priceFrom: boolean;
+}
+
+/**
+ * One `d` of the owner catalog as the server read it (`relays`: from the offer
+ * relays; `watcher`: the catalog watcher's cache, fewer fields): its effective
+ * version or what removes it, by whichever key of the owner wrote it.
+ */
+export interface CatalogEntry {
+  d: string;
+  /** The effective event; absent in the watcher's cache once no writer has a word on it. */
+  id?: string;
+  author?: string;
+  createdAt?: number;
+  /** The store's own version. */
+  own: boolean;
+  status?: 'listed' | 'removed';
+  removal?: string;
+  title?: string;
+  summary?: string;
+  description?: string;
+  price?: { amount: string; currency: string };
+  visibility?: string;
+  payable?: boolean;
+  /** The watcher's cache: its USD price when last payable, and whether the store offers it now. */
+  priceUsd?: string;
+  onSale?: boolean;
+  readOnly?: CatalogReadOnly;
+}
+
+/** Another writer's version dated beyond the skew window: it replaces the store's edit once its date comes. */
+export interface PendingVersion {
+  d: string;
+  author: string;
+  createdAt: number;
+}
+
+export interface CatalogView {
+  /** The stores sell the owner catalog (D11). */
+  enabled: boolean;
+  source: 'relays' | 'watcher';
+  entries: CatalogEntry[];
+  pending?: PendingVersion[];
+}
+
+/** `GET /v1/admin/products`: the store's drafts and the owner catalog they sit in. */
+export interface ProductsAnswer {
+  products: ProductRecord[];
+  /** Absent from a server older than the owner catalog. */
+  catalog?: CatalogView;
+}
+
+/** `GET /v1/admin/products/<d>`: the draft (if any) and the product's effective version. */
+export interface ProductAnswer {
+  product: ProductRecord | null;
+  catalog?: {
+    enabled: boolean;
+    source: 'relays' | 'watcher';
+    effective: CatalogEntry | null;
+    pending?: PendingVersion[];
+  };
 }
 
 export type RequestState = 'pending' | 'applied' | 'failed';
@@ -159,15 +244,34 @@ export interface OrderView {
   deliveredAt?: number;
 }
 
+/**
+ * A payment to the owner that matched no terms (D11: a buyer whose client read
+ * a retired price): refund it, then answer the order by hand as refunded, or
+ * dismiss it once refunded some other way.
+ */
+export interface RefundableView {
+  key: string;
+  buyerPubkey: string;
+  orderId: string;
+  product: string;
+  reference: string;
+  createdAt: number;
+  payments: { tx: string; caip19: string; at: number }[];
+}
+
 export interface OrdersView {
   orders: OrderView[];
   answeredByHand: Record<string, { kind: string; tx?: string; amount?: string; caip19?: string }>;
   unresolvedPayments: { key: string; tx: string; at: number }[];
+  /** Absent from a server older than the owner catalog. */
+  refundable?: RefundableView[];
 }
 
 export type HandInput =
   | { kind: 'complete' }
-  | { kind: 'refunded'; tx: string; amount: string; asset?: string };
+  | { kind: 'refunded'; tx: string; amount: string; asset?: string }
+  /** D11: stop listing the order's unmatched payments as refundable (refunded some other way). */
+  | { kind: 'dismiss' };
 
 /** `POST /v1/admin/store/move/prepare`: what the move asks for. */
 export interface MovePrepareInput {
@@ -186,6 +290,12 @@ export interface MoveTemplates {
   payto: EventTemplate;
   auth: EventTemplate;
   revocation?: EventTemplate | null;
+  /**
+   * O''s catalog-key authorizations (30497), one per writer key O authorizes:
+   * signed by O', in this order, so the keys that write the owner catalog keep
+   * writing it after the move. Absent from a server older than the owner catalog.
+   */
+  grants?: EventTemplate[];
   expiresAt: number;
 }
 
@@ -195,6 +305,8 @@ export interface MoveInput {
   payto: NostrEvent;
   auth: NostrEvent;
   revocation?: NostrEvent;
+  /** O''s signed writer grants, in the order prepare gave their templates. */
+  grants?: NostrEvent[];
 }
 
 /**

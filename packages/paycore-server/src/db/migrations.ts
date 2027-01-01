@@ -181,6 +181,24 @@ create table store_move_drafts (
 );
 `,
   },
+  {
+    id: '0004_owner_catalog',
+    sql: `
+set local lock_timeout = '5s';
+alter table products add column based_on text   -- D6: the owner catalog's effective version id the draft was saved from (null: none named)
+  check (based_on is null or based_on ~ '^[0-9a-f]{64}$');
+alter table store_move_drafts add column grants jsonb not null default '[]';  -- O' 30497 templates: the move carries every active writer grant
+create table catalog_grants (
+  id text primary key,                          -- the 30497 event id
+  owner text not null references stores (owner) on delete cascade on update cascade,
+  writer text not null,                         -- the key the 30497 authorizes (its d)
+  event jsonb not null,                         -- the owner-signed 30497
+  committed_at bigint not null,
+  required_at bigint                            -- when the required relay took it (null: not yet; a switching move waits for it)
+);
+create index catalog_grants_owner on catalog_grants (owner);
+`,
+  },
 ];
 
 const LOCK_ID = 7_302_101;
