@@ -11,11 +11,13 @@ export {
   type TransportResponse,
   FetchGuardError,
   checkUrl,
+  defaultTransport,
   guardedFetch,
   isPublicAddress,
   nodeTransport,
   systemResolver,
 } from './fetch-guard';
+export { type CurlTransportOptions, createCurlTransport, curlTransport } from './curl-transport';
 export {
   type GoogleFeedItem,
   FeedFormatError,

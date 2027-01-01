@@ -5,6 +5,7 @@ import { BlockList, type LookupFunction, isIP } from 'node:net';
 import { type Readable, type Transform, pipeline } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { CONNECTOR_USER_AGENT, MAX_REDIRECTS } from './constants';
+import { curlTransport } from './curl-transport';
 
 export type FetchGuardErrorCode =
   | 'invalid_url'
@@ -298,8 +299,41 @@ export function createNodeTransport(options: NodeTransportOptions = {}): Transpo
     });
 }
 
-/** The default transport: system trust store, pinned connection. */
+/** The Node transport with the system trust store. */
 export const nodeTransport: Transport = createNodeTransport();
+
+function isMissingBinary(error: unknown): boolean {
+  return error instanceof Error && Reflect.get(error, 'code') === 'ENOENT';
+}
+
+/** `curl` while its binary is there; `fallback` from the first read that finds it missing. */
+export function withCurlFallback(
+  curl: Transport,
+  fallback: Transport,
+  warn: (message: string) => void = console.warn,
+): Transport {
+  let curlMissing = false;
+  return async (request) => {
+    if (!curlMissing) {
+      try {
+        return await curl(request);
+      } catch (error) {
+        if (!isMissingBinary(error)) {
+          throw error;
+        }
+        curlMissing = true;
+        warn('askr-server: curl is not installed, connectors read shops with Node https');
+      }
+    }
+    return fallback(request);
+  };
+}
+
+/**
+ * The default transport: curl (the server image installs it), pinned and with the system trust
+ * store; the Node transport where curl is not installed.
+ */
+export const defaultTransport: Transport = withCurlFallback(curlTransport, nodeTransport);
 
 function abortError(): FetchGuardError {
   return new FetchGuardError('timeout', 'The request took too long');
@@ -377,7 +411,7 @@ export async function guardedFetch(
   deps: FetchGuardDeps = {},
 ): Promise<GuardedResponse> {
   const resolve = deps.resolve ?? systemResolver;
-  const transport = deps.transport ?? nodeTransport;
+  const transport = deps.transport ?? defaultTransport;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), request.timeoutMs);
   const outer = request.signal;
