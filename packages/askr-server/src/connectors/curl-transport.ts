@@ -26,7 +26,7 @@ interface Head {
   headers: Record<string, string | undefined>;
 }
 
-function hostForResolve(address: TransportRequest['address']): string {
+function hostForConnect(address: TransportRequest['address']): string {
   return address.family === 6 ? `[${address.address}]` : address.address;
 }
 
@@ -49,8 +49,6 @@ function headerArgs(headers: Record<string, string>): string[] {
 /** The curl arguments for one GET: no config file, no proxy, https only, no redirects followed. */
 export function curlArgs(request: TransportRequest, options: CurlTransportOptions = {}): string[] {
   const { url, address } = request;
-  const host = url.hostname.replace(/^\[|\]$/gu, '');
-  const literal = host === address.address;
   const port = url.port === '' ? '443' : url.port;
   return [
     // `-q` must come first: it stops curl from reading a .curlrc.
@@ -69,7 +67,10 @@ export function curlArgs(request: TransportRequest, options: CurlTransportOption
     '--output',
     '-',
     // The connection goes to the checked address and nowhere else (no second DNS lookup).
-    ...(literal ? [] : ['--resolve', `${host}:${port}:${hostForResolve(address)}`]),
+    // `--connect-to` with an empty source matches any host, so the hostname is never parsed
+    // here (`--resolve` reads a leading `-`, `+` or `*` in it as syntax, not as a name).
+    '--connect-to',
+    `::${hostForConnect(address)}:${port}`,
     ...(options.caFile === undefined ? [] : ['--cacert', options.caFile]),
     ...headerArgs(request.headers),
     '--url',
@@ -100,7 +101,7 @@ export function parseHead(block: string): Head | undefined {
 
 /**
  * The curl transport: each read is a `curl` process pinned to the checked address with
- * `--resolve`, so the DNS answer that passed the check is the one connected to. TLS verifies the
+ * `--connect-to`, so the DNS answer that passed the check is the one connected to. TLS verifies the
  * certificate against the URL's hostname (SNI is the hostname), with the system trust store.
  *
  * Why curl: some shops' bot protection (Shopify's storefronts among them) answers 429 to the

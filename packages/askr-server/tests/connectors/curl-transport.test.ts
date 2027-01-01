@@ -45,6 +45,7 @@ let server: Server;
 let port = 0;
 const seen: Seen[] = [];
 let bombProduced = 0;
+let tcpConnections = 0;
 let streamClosed: Promise<void> = Promise.resolve();
 let scratch = '';
 
@@ -109,6 +110,9 @@ function handle(request: IncomingMessage, response: ServerResponse): void {
 
 beforeAll(async () => {
   server = createServer({ key: KEY, cert: CERT }, handle);
+  server.on('connection', () => {
+    tcpConnections += 1;
+  });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (address === null || typeof address === 'string') {
@@ -161,7 +165,7 @@ function fakeCurl(name: string, stdout: string, stderr: string, code: number): s
 
 describe('curlTransport (a real TLS connection to a local server)', () => {
   it('connects to the pinned address for a hostname DNS cannot resolve, with our user agent', async () => {
-    // `.test` never resolves (RFC 6761): the only way to reach the server is `--resolve`.
+    // `.test` never resolves (RFC 6761): the only way to reach the server is `--connect-to`.
     const response = await get(testTransport, `https://shop.test:${port}/`, {
       'user-agent': CONNECTOR_USER_AGENT,
     });
@@ -209,6 +213,24 @@ describe('curlTransport (a real TLS connection to a local server)', () => {
     expect(response.headers['location']).toBe('/elsewhere');
     await read(response);
     expect(seen.slice(before).map((entry) => entry.url)).toEqual(['/moved']);
+  });
+
+  it('pins a hostname starting with a dash, which --resolve would read as a removal', async () => {
+    const before = tcpConnections;
+    const response = await createCurlTransport({ caFile: CERT_FILE })({
+      url: new URL(`https://-x.shop.test:${port}/`),
+      address: LOOPBACK,
+      headers: {},
+      signal: AbortSignal.timeout(10_000),
+    }).then(
+      (answer) => answer,
+      (error: unknown) => error,
+    );
+    // The fixture certificate is for shop.test only: reaching the TLS check proves the connection
+    // went to the pinned local server instead of failing DNS.
+    expect(response).toBeInstanceOf(Error);
+    expect(String(response)).not.toMatch(/resolve host/iu);
+    expect(tcpConnections).toBe(before + 1);
   });
 
   it('refuses a header that would break the curl argument', async () => {
@@ -402,28 +424,32 @@ describe('curlArgs and parseHead', () => {
     );
     expect(args).not.toContain('-L');
     expect(args).not.toContain('--location');
-    expect(args[args.indexOf('--resolve') + 1]).toBe(`shop.test:443:${PUBLIC_IP.address}`);
+    expect(args[args.indexOf('--connect-to') + 1]).toBe(`::${PUBLIC_IP.address}:443`);
+    expect(args).not.toContain('--resolve');
     expect(args).toContain(`user-agent: ${CONNECTOR_USER_AGENT}`);
     expect(args.some((arg) => arg.startsWith('accept-encoding'))).toBe(false);
     expect(args.at(-1)).toBe('https://shop.test/products.json?limit=250&page=1');
   });
 
-  it('brackets an IPv6 address and skips --resolve for an address literal', () => {
+  it('brackets an IPv6 address and pins a literal host too', () => {
     const v6: ResolvedAddress = { address: '2606:4700::1', family: 6 };
-    const pinned = curlArgs({
-      url: new URL('https://shop.test/'),
-      address: v6,
-      headers: {},
-      signal,
-    });
-    expect(pinned[pinned.indexOf('--resolve') + 1]).toBe('shop.test:443:[2606:4700::1]');
-    const literal = curlArgs({
-      url: new URL('https://[2606:4700::1]/'),
-      address: v6,
-      headers: {},
-      signal,
-    });
-    expect(literal).not.toContain('--resolve');
+    for (const url of ['https://shop.test/', 'https://[2606:4700::1]/']) {
+      const args = curlArgs({ url: new URL(url), address: v6, headers: {}, signal });
+      expect(args[args.indexOf('--connect-to') + 1]).toBe('::[2606:4700::1]:443');
+    }
+  });
+
+  it('never puts the hostname in the pinning argument, whatever it starts with', () => {
+    for (const host of ['-x.shop.test', '+x.shop.test', 'x-.shop.test']) {
+      const args = curlArgs({
+        url: new URL(`https://${host}/`),
+        address: PUBLIC_IP,
+        headers: {},
+        signal,
+      });
+      expect(args[args.indexOf('--connect-to') + 1]).toBe(`::${PUBLIC_IP.address}:443`);
+      expect(args.filter((arg) => arg.includes(host))).toEqual([`https://${host}/`]);
+    }
   });
 
   it('parses a head and refuses what is not one', () => {
